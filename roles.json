@@ -1,0 +1,133 @@
+{
+  "schema_version": 3,
+  "default_implementer_mode": "self",
+  "families": {
+    "gemini": {
+      "family": "gemini",
+      "t3_target": {
+        "providerInstanceId": "antigravity",
+        "model": "gemini-4-neon",
+        "options": {
+          "thought_level": "high"
+        }
+      },
+      "t3_orchestrator_target": {
+        "providerInstanceId": "antigravity",
+        "model": "gemini-4-neon",
+        "options": {
+          "thought_level": "xhigh"
+        }
+      },
+      "quota_sources": [
+        {
+          "provider": "agy-cli",
+          "kind": "subscription",
+          "pool": "Gemini"
+        }
+      ]
+    },
+    "claude": {
+      "family": "claude",
+      "t3_target": {
+        "providerInstanceId": "claudeAgent",
+        "model": "claude-opus-5-5",
+        "options": {
+          "effort": "high"
+        }
+      },
+      "quota_sources": [
+        {
+          "provider": "claude",
+          "kind": "subscription"
+        }
+      ]
+    },
+    "gpt": {
+      "family": "gpt",
+      "t3_target": {
+        "providerInstanceId": "codex",
+        "model": "gpt-6.2-sol",
+        "options": {
+          "reasoningEffort": "medium"
+        }
+      },
+      "t3_high_target": {
+        "providerInstanceId": "codex",
+        "model": "gpt-6.2-sol",
+        "options": {
+          "reasoningEffort": "high"
+        }
+      },
+      "quota_sources": [
+        {
+          "provider": "codex",
+          "kind": "subscription"
+        }
+      ]
+    }
+  },
+  "review_order_by_author_family": {
+    "gemini": ["gpt", "claude"],
+    "claude": ["gpt", "gemini"],
+    "gpt": ["claude", "gemini"]
+  },
+  "quota_policy": {
+    "ignored_windows": [
+      "Image generation"
+    ],
+    "role_floors": {
+      "orchestrator": { "5h": 10.0, "7d": 8.0 },
+      "implementer": { "5h": 10.0, "7d": 8.0 },
+      "reviewer": { "5h": 10.0, "7d": 8.0 }
+    },
+    "balance_floors": {
+      "USD": 2.0,
+      "CNY": 15.0,
+      "credits": 50.0,
+      "default": 0.0
+    },
+    "provider_overrides": {},
+    "wakeup_buffer_seconds": 120,
+    "fallback_wakeup_offset_seconds": 3600,
+    "max_single_wait_seconds": 21600
+  },
+  "review_policy": {
+    "max_code_review_rounds": 3,
+    "p2_default_reviewers": 2,
+    "p2_high_risk_reviewers": 2,
+    "max_dispute_rechecks": 2,
+    "max_hard_rejects": 2
+  },
+  "sensitive_globs": [
+    "**/auth/**",
+    "**/auth.*",
+    "**/*_auth.*",
+    "**/*-auth.*",
+    "**/*auth_*",
+    "**/*oauth*",
+    "**/rbac/**",
+    "**/*rbac*",
+    "**/permission*/**",
+    "**/*permission*.*",
+    "**/security/**",
+    "**/*security*.*",
+    "**/billing/**",
+    "**/*billing*.*",
+    "**/payment*/**",
+    "**/*payment*.*",
+    "**/stripe/**",
+    "**/*stripe*.*",
+    "**/migrations/**",
+    "**/migration/**",
+    "**/.github/workflows/**",
+    "**/.gitlab-ci.yml",
+    "**/Dockerfile*",
+    "**/deploy/**",
+    "**/terraform/**",
+    "**/k8s/**"
+  ],
+  "budget": {
+    "max_tasks_per_run": 1,
+    "max_wall_time_seconds": 28800
+  }
+}
