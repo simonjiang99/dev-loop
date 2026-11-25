@@ -191,6 +191,7 @@ def load_state(repo: Path, run_id: str, allow_old_rev: bool = False) -> dict[str
         for name, slot in task["slots"].items():
             slot.setdefault("p2_round", 2 if legacy_p2_done and name in p2_slots else int(slot.get("p2_done", False)))
             slot.setdefault("p2_round_cap", 2)
+            slot.setdefault("p2_snap", None)
             slot.setdefault("p2_fp", task["p2_reviewed_fp"] if slot.get("p2_done") else None)
         state.setdefault("authorized_task_dirs", [task["task_dir"]] + list(state.get("queue") or []))
         if is_v4(state):
@@ -205,7 +206,7 @@ V4_TASK_DEFAULTS: dict[str, Any] = {
     "p2_credential": None, "plan_advice": [], "advice": [], "budgets": {}, "metrics": {}, "terminal_state": None,
     "product_diff": None, "split": None, "split_parent": None, "sensitive_scope": {"globs": [], "cli": [], "errors": []},
     "manifest": None, "acceptance": None, "acceptance_pre": None, "check_sources": {}, "attempt": 0, "suppression": None,
-    "harness": None, "shortcuts": [], "followups": [], "p2_split_rework_used": 0, "batch_rework_granted": {},
+    "harness": None, "shortcuts": [], "followups": [], "p2_split_rework_used": 0, "batch_rework_granted": {}, "plan_snap_seq": 0,
 }
 
 def is_v4(state: dict[str, Any]) -> bool:
@@ -460,32 +461,111 @@ def acc_key(spec: dict[str, Any] | None) -> str:
     s = spec or {}
     return json.dumps([s.get("block_digest"), s.get("files"), s.get("harness")], sort_keys=True)
 
+_IGNORED_SKIP_PARTS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".venv", "venv", "node_modules"}
+_IGNORED_HARNESS_EXTS = {".py", ".pyi", ".pth", ".so", ".pyd"}
+_IGNORED_HARNESS_NAMES = {"pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py"}
+
+def ignored_python_files(repo: Path) -> dict[str, str | None]:
+    """Git-ignored Python/pytest harness files in `repo` (outside runtime/venv/cache dirs)."""
+    r = run_cmd([
+        "git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ".",
+        ":(exclude).trellis/.runtime", ":(exclude).devloop/.runtime",
+        ":(exclude)node_modules", ":(exclude)**/node_modules",
+        ":(exclude).venv", ":(exclude)venv",
+        ":(exclude)__pycache__", ":(exclude)**/__pycache__",
+        ":(exclude).pytest_cache", ":(exclude)**/.pytest_cache",
+        ":(exclude).mypy_cache", ":(exclude).ruff_cache", ":(exclude).tox",
+    ], cwd=repo)
+    if r.returncode != 0:
+        return {}
+    out: dict[str, str | None] = {}
+    for p in r.stdout.split("\0"):
+        if not p or p.startswith((".trellis/.runtime/", ".devloop/.runtime/")):
+            continue
+        parts = p.split("/")
+        if any(seg in _IGNORED_SKIP_PARTS for seg in parts):
+            continue
+        name = parts[-1]
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        if name in _IGNORED_HARNESS_NAMES or ext in _IGNORED_HARNESS_EXTS:
+            out[p] = file_sha(repo / p)
+    return out
+
 def harness_snapshot_files(repo: Path, acc: dict[str, Any] | None, results: list[dict[str, Any]]) -> dict[str, str | None]:
-    """Disk hashes of every static harness candidate plus dynamically loaded probe files at run time."""
+    """Disk hashes of static harness candidates, higher-priority shadow slots, and dynamically loaded probe files."""
     if not any(r.get("kind") == "pytest" for r in results):
         return {}
     out: dict[str, str | None] = {p: file_sha(repo / p) for p in sorted(set((acc or {}).get("harness") or ()) | {".pytest.ini"})}
     for r in results:
         if r.get("kind") == "pytest":
-            for p, sha in ((r.get("probe") or {}).get("files") or {}).items():
+            pr = r.get("probe") or {}
+            for p, sha in (pr.get("shadow") or {}).items():
+                out.setdefault(p, sha)
+            for p, sha in (pr.get("files") or {}).items():
                 out[p] = sha
     return out
 
-def probe_drifted_files(repo: Path, results: list[dict[str, Any]], snapshot: dict[str, str | None] | None = None) -> list[str]:
-    """Any dynamically observed or ignored harness file whose disk content changed since the recorded run."""
+def probe_drifted_files(
+    repo: Path, results: list[dict[str, Any]], snapshot: dict[str, str | None] | None = None,
+    ignored: dict[str, str | None] | None = None, *, work_sha: str | None = None,
+    task_dir: str | None = None, arch_rel: str | None = None, require_snapshot: bool = False,
+) -> list[str]:
+    """Any dynamically observed, shadowed, external, or git-ignored harness file that changed since the recorded run."""
+    has_pytest = any(r.get("kind") == "pytest" for r in results)
+    if has_pytest and require_snapshot and (snapshot is None or ignored is None):
+        return ["<legacy_credential_missing_harness_snapshot>"]
     drifted: set[str] = set()
+    archived = bool(work_sha and task_dir and not (repo / task_dir).exists())
+
+    def check_repo_path(p: str, expected: str | None) -> None:
+        if work_sha and task_dir and is_under_any(p, [task_dir]):
+            blob = git_blob(repo, work_sha, p)
+            rel_sub = p[len(task_dir):]
+            if not archived:
+                if file_sha(repo / p) != expected:
+                    drifted.add(p)
+                if blob is not None and sha256_hex(blob) != expected:
+                    drifted.add(p)
+            else:
+                if blob is not None:
+                    bsha = sha256_hex(blob)
+                    if bsha != expected:
+                        drifted.add(p)
+                    elif arch_rel and file_sha(repo / (arch_rel + rel_sub)) != expected:
+                        drifted.add(p)
+                else:
+                    cur = file_sha(repo / (arch_rel + rel_sub)) if arch_rel else None
+                    if cur != expected:
+                        drifted.add(p)
+        else:
+            if file_sha(repo / p) != expected:
+                drifted.add(p)
+
     for p, sha in (snapshot or {}).items():
-        if file_sha(repo / p) != sha:
-            drifted.add(p)
+        check_repo_path(p, sha)
     for r in results:
         if r.get("kind") == "pytest":
-            for p, sha in ((r.get("probe") or {}).get("files") or {}).items():
-                if file_sha(repo / p) != sha:
-                    drifted.add(p)
+            pr = r.get("probe") or {}
+            for p, sha in (pr.get("files") or {}).items():
+                check_repo_path(p, sha)
+            for p, sha in (pr.get("shadow") or {}).items():
+                check_repo_path(p, sha)
+            for abs_p, sha in (pr.get("external") or {}).items():
+                if file_sha(Path(abs_p)) != sha:
+                    drifted.add(abs_p)
+    if has_pytest and ignored is not None:
+        raw_ign = ignored_python_files(repo)
+        if archived and arch_rel and task_dir:
+            cur_ign = {(task_dir + p[len(arch_rel):]) if is_under_any(p, [arch_rel]) else p: s for p, s in raw_ign.items()}
+        else:
+            cur_ign = raw_ign
+        for p in sorted(set(ignored) | set(cur_ign)):
+            if cur_ign.get(p) != ignored.get(p):
+                drifted.add(p)
     return sorted(drifted)
 
 def base_probe_fresh(repo: Path, pre: dict[str, Any] | None) -> bool:
-    """True when a pre-verified base run still matches current disk content for all probe-observed files."""
+    """True when a pre-verified base run still matches current disk content for all probe-observed & ignored files."""
     if not pre:
         return False
     has_red = any(it["kind"] == "red" for it in pre.get("items") or [])
@@ -494,7 +574,8 @@ def base_probe_fresh(repo: Path, pre: dict[str, Any] | None) -> bool:
         return False
     if not base:
         return True
-    return not probe_drifted_files(repo, base.get("results") or [], base.get("harness_snapshot"))
+    return not probe_drifted_files(repo, base.get("results") or [], base.get("harness_snapshot"),
+                                   base.get("ignored_files"), require_snapshot=True)
 
 def red_at_base(repo: Path, state: dict[str, Any], spec: dict[str, Any]) -> tuple[str | None, Any]:
     """Run the red items on the current tree (== base + authorized task dirs). Fills spec["base"]."""
@@ -517,7 +598,8 @@ def red_at_base(repo: Path, state: dict[str, Any], spec: dict[str, Any]) -> tupl
         detail = [{k: r.get(k) for k in ("cmd", "outcome", "per_node", "log")} for r in results]
         return ("ACCEPTANCE_EXEC_ERROR_AT_BASE" if "exec_error" in outs else "ACCEPTANCE_NOT_RED_AT_BASE"), detail
     spec["base"] = {"attempt_dir": str(adir), "tree": tree, "outcome": "red", "results": results,
-                    "harness_snapshot": harness_snapshot_files(repo, spec, results)}
+                    "harness_snapshot": harness_snapshot_files(repo, spec, results),
+                    "ignored_files": ignored_python_files(repo)}
     return None, None
 
 def freeze_acceptance(repo: Path, state: dict[str, Any], frozen_at: str) -> tuple[str | None, Any]:
@@ -576,17 +658,18 @@ def credential_missing(task: dict[str, Any]) -> list[str]:
     ok = passed_checks(task)
     return [r["cmd"] for r in required_checks(task) if (r["kind"], r["cmd"]) not in ok]
 
-def credential_drifted_files(repo: Path, task: dict[str, Any]) -> list[str]:
+def credential_drifted_files(repo: Path, task: dict[str, Any], *, work_sha: str | None = None, arch_rel: str | None = None) -> list[str]:
     v = task.get("verification") or {}
-    return probe_drifted_files(repo, v.get("checks") or [], v.get("harness_snapshot"))
+    return probe_drifted_files(repo, v.get("checks") or [], v.get("harness_snapshot"), v.get("ignored_files"),
+                               work_sha=work_sha, task_dir=task.get("task_dir"), arch_rel=arch_rel, require_snapshot=True)
 
-def credential_ok(task: dict[str, Any], repo: Path | None = None) -> bool:
+def credential_ok(task: dict[str, Any], repo: Path | None = None, *, work_sha: str | None = None, arch_rel: str | None = None) -> bool:
     """Coverage containment, not digest equality: a new required check or drifted dynamic harness file voids the credential."""
     v = task.get("verification") or {}
     if not (v.get("status") == "passed" and bool(task.get("candidate_tree")) and v.get("tree") == task["candidate_tree"]
             and v.get("contract_digest") == contract_digest(task) and not credential_missing(task)):
         return False
-    if repo is not None and credential_drifted_files(repo, task):
+    if repo is not None and credential_drifted_files(repo, task, work_sha=work_sha, arch_rel=arch_rel):
         return False
     return True
 
@@ -602,7 +685,12 @@ def probe_fingerprint(repo: Path, records: list[dict[str, Any]], tree: str, acc_
     auth_list = list(auth or [])
     # Capture ignored/untracked imports outside the pinned tree AND helper modules inside authorized task dirs (F3).
     files.update({p: s for p, s in loaded.items() if p not in in_tree or is_under_any(p, auth_list)})
-    return {"env": {k: env.get(k) for k in ("executable", "version", "pytest", "deps")} if env else None, "files": files}
+    return {
+        "env": {k: env.get(k) for k in ("executable", "version", "pytest", "deps")} if env else None,
+        "files": files,
+        "external": dict(har.get("external") or {}),
+        "shadow": dict(har.get("shadow") or {}),
+    }
 
 def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], adir: Path, expect_tree: str,
                phase: str = "candidate", acc_files: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -661,17 +749,23 @@ def harness_state(repo: Path, state: dict[str, Any], cand: str, results: list[di
     changed = diff_files(repo, base_tree, cand)[0] or []
     auth = auth_dirs(state)
     cmds = [g["cmd"] for g in man.get("gate") or []] + [it["cmd"] for it in acc.get("items") or [] if it["kind"] == "pass"]
-    words = {w for c in cmds for w in policy._shell_words(c)}
+    exes = policy.command_executables(cmds)
     globs = list(policy.HARNESS_GLOBS)
     indirect: list[str] = []
-    if words & {"npm", "pnpm", "yarn"}:  # `"test": "true"` in package.json would turn the gate green
+    if exes & {"npm", "pnpm", "yarn"}:  # `"test": "true"` in package.json would turn the gate green
         indirect.append("**/package.json")
-    if words & {"make", "gmake"}:
+    if exes & {"make", "gmake"}:
         indirect += ["**/Makefile", "**/makefile", "**/GNUmakefile"]
     frozen = acc.get("harness") or {}
     # Gate indirect configs (package.json/Makefile) match the full candidate diff so auth_dirs never masks them (F7).
     paths = {p for p in match_globs(changed, globs) if not is_under_any(p, auth)} | set(match_globs(changed, indirect))
-    paths |= {p for p, (t, _) in tree_entries(repo, task["base_sha"], sorted(policy.harness_command_paths(cmds))).items() if t == "blob"}
+    cmd_exact, cmd_globs = policy.harness_command_specs(cmds)
+    paths |= {p for p, (t, _) in tree_entries(repo, task["base_sha"], sorted(cmd_exact)).items() if t == "blob"}
+    if cmd_globs:
+        ls = run_cmd(["git", "ls-tree", "-r", "--name-only", "-z", task["base_sha"]], cwd=repo)
+        if ls.returncode == 0:
+            base_blobs = [p for p in ls.stdout.split("\0") if p]
+            paths |= set(match_globs(base_blobs, sorted(cmd_globs)))
     paths -= set(frozen)
     base_ids, cand_ids = tree_entries(repo, task["base_sha"], sorted(paths)), tree_entries(repo, cand, sorted(paths))
     drift: dict[str, dict[str, Any]] = {}
@@ -695,6 +789,10 @@ def harness_state(repo: Path, state: dict[str, Any], cand: str, results: list[di
         for p in sorted(set(bp["files"]) | set(cp["files"])):
             if bp["files"].get(p) != cp["files"].get(p):
                 drift.setdefault(p, {"path": p, "kind": "probe", "candidate": cp["files"].get(p) or "absent"})
+        bext, cext = bp.get("external") or {}, cp.get("external") or {}
+        for p in sorted(set(bext) | set(cext)):
+            if bext.get(p) != cext.get(p):
+                drift.setdefault(p, {"path": p, "kind": "probe", "candidate": cext.get(p) or "absent"})
     items = sorted(drift.values(), key=lambda d: d["path"])
     digest = sha256_hex(json.dumps(sorted([d["path"], d["candidate"]] for d in items)).encode())[:12] if items else None
     return {"drift": items, "digest": digest}
@@ -712,7 +810,7 @@ def scan_suppressions(repo: Path, state: dict[str, Any], cand: str) -> tuple[dic
     shortcuts: list[dict[str, Any]] = []
     if files:
         r = run_cmd(["git", "-c", "core.quotePath=false", "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-renames",
-                     base_tree, cand, "--", *(f":(literal){p}" for p in sorted(files))], cwd=repo)
+                     "--src-prefix=a/", "--dst-prefix=b/", base_tree, cand, "--", *(f":(literal){p}" for p in sorted(files))], cwd=repo)
         if r.returncode != 0:  # fail closed: an unscannable diff needs a human look
             hits.append({"file": "*", "token": "scan-failed:*", "net": 1, "lines": [], "detail": r.stderr.strip()[:200]})
         for path, (rem, add) in sorted(policy.hunk_lines(r.stdout if r.returncode == 0 else "").items()):
@@ -728,15 +826,27 @@ def scan_suppressions(repo: Path, state: dict[str, Any], cand: str) -> tuple[dic
                 (allowed if ok else hits).append(rec)
     return {"hits": hits, "allowed": allowed, "audit": audit, "digest": policy.suppression_digest(hits) if hits else None}, shortcuts
 
-def close_guard(repo: Path, state: dict[str, Any]) -> list[str]:
-    """Everything a PASS needs, re-checked right before any commit: no write may precede a failed guard."""
+def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = None) -> list[str]:
+    """Everything a PASS needs, re-checked before commit, on archive/journal resume, and before writing PASS."""
     task = state["task"]
     cand, ap = task.get("candidate_tree"), task.get("approvals") or {}
     probs = list(kernel.check_invariants(task))
     if live := [f["id"] for f in task["findings"] if f["status"] in kernel.LIVE]:
         probs.append(f"live findings {live}")
-    if not credential_ok(task, repo):
-        drifted = credential_drifted_files(repo, task)
+    arch_rel: str | None = None
+    if work_sha is not None:
+        fin = task.get("finish") or {}
+        apaths = fin.get("archive_paths") or []
+        if len(apaths) >= 2 and isinstance(apaths[1], str):
+            arch_rel = apaths[1]
+        if not work_sha or git_out(repo, "rev-parse", f"{work_sha}^") != task["base_sha"]:
+            probs.append(f"work commit {work_sha!r} does not sit on base {task['base_sha']}")
+        elif git_out(repo, "rev-parse", f"{work_sha}^{{tree}}") != cand:
+            probs.append(f"work commit {work_sha} tree does not match candidate {cand}")
+        elif run_cmd(["git", "merge-base", "--is-ancestor", work_sha, "HEAD"], cwd=repo).returncode != 0:
+            probs.append(f"work commit {work_sha} is not an ancestor of HEAD")
+    if not credential_ok(task, repo, work_sha=work_sha, arch_rel=arch_rel):
+        drifted = credential_drifted_files(repo, task, work_sha=work_sha, arch_rel=arch_rel)
         detail = f"drifted harness files: {drifted}" if drifted else f"missing: {credential_missing(task)}"
         probs.append(f"verification credential does not cover candidate {cand} ({detail})")
     hits, _ = unauthorized_hits(repo, state)
@@ -1164,23 +1274,32 @@ def eval_quota_gate(state: dict[str, Any], needed_slots: list[str]) -> dict[str,
 # Prompt rendering & relaxed ingest
 # ---------------------------------------------------------------------------
 
-def plan_snapshot_dir(repo: Path, state: dict[str, Any], rnd: int) -> Path:
-    return rt_dir(repo) / state["run_id"] / state["task"]["task_uid"] / f"plan-r{rnd}"
+def plan_snapshot_dir(repo: Path, state: dict[str, Any], snap_id: str | int) -> Path:
+    seg = f"plan-r{snap_id}" if isinstance(snap_id, int) else f"plan-{snap_id}"
+    return rt_dir(repo) / state["run_id"] / state["task"]["task_uid"] / seg
 
-def snapshot_plan(repo: Path, state: dict[str, Any], rnd: int) -> None:
-    src, dst = repo / state["task"]["task_dir"], plan_snapshot_dir(repo, state, rnd)
+def snapshot_plan(repo: Path, state: dict[str, Any], snap_id: str | int) -> None:
+    src, dst = repo / state["task"]["task_dir"], plan_snapshot_dir(repo, state, snap_id)
     for name in policy.P2_CONTRACT_DOCS:
         if (src / name).is_file():
             atomic_write(dst / name, (src / name).read_text(encoding="utf-8", errors="replace"))
         elif (dst / name).exists():
             (dst / name).unlink()
 
-def plan_changes(repo: Path, state: dict[str, Any], base_round: int = 1) -> tuple[dict[str, set[int]], str]:
-    """Contract docs changed since the `base_round` snapshot -> changed line numbers, plus a unified diff."""
+def plan_changes(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> tuple[dict[str, set[int]], str]:
+    """Contract docs changed since the job's bound baseline snapshot -> changed line numbers, plus a unified diff."""
     task = state["task"]
-    snap = plan_snapshot_dir(repo, state, base_round)
-    if not snap.is_dir() and base_round > 1:
-        base_round = 1
+    snap_id: str | int | None = job.get("base_plan_snap")
+    label_r = int(job.get("base_plan_round") or max(1, int(job.get("round") or 2) - 1))
+    if snap_id is not None:
+        snap = plan_snapshot_dir(repo, state, snap_id)
+        if not snap.is_dir():
+            halt("PLAN_SNAPSHOT_MISSING", job_id=job.get("job_id"), base_plan_snap=snap_id,
+                 recovery="Required baseline plan snapshot is missing; abort and restart the run.")
+    elif rev2(state):
+        halt("PLAN_SNAPSHOT_MISSING", job_id=job.get("job_id"), base_plan_snap=None,
+             recovery="Delta plan job has no bound baseline snapshot; abort and restart the run.")
+    else:
         snap = plan_snapshot_dir(repo, state, 1)
     changed: dict[str, set[int]] = {}
     chunks: list[str] = []
@@ -1191,7 +1310,7 @@ def plan_changes(repo: Path, state: dict[str, Any], base_round: int = 1) -> tupl
         if old != new:
             rel = f"{task['task_dir']}/{name}"
             changed[rel] = policy.changed_lines(old, new)
-            chunks.extend(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{rel} (R{base_round})", f"b/{rel}"))
+            chunks.extend(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{rel} (R{label_r})", f"b/{rel}"))
     return changed, "".join(chunks)
 
 def job_target(state: dict[str, Any], slot: str, mode: str, rnd: int, scope: str) -> dict[str, Any]:
@@ -1310,8 +1429,8 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
             atomic_write(spill, r.stdout)
             out["{{inline_diff_block}}"] = f"\n## Diff\nDiff exceeds 40KB; read it from `{spill}`.\n"
     elif job["mode"] == "plan" and job["scope"] == "delta":
-        prev_r = max(1, int(job["round"]) - 1)
-        _, udiff = plan_changes(repo, state, prev_r)
+        prev_r = int(job.get("base_plan_round") or max(1, int(job["round"]) - 1))
+        _, udiff = plan_changes(repo, state, job)
         out["{{inline_diff_block}}"] = f"\n## Plan Changes Since R{prev_r} (`diff -u`)\n```diff\n{udiff or '(no contract-doc changes)'}\n```\n"
     return out
 
@@ -1520,7 +1639,7 @@ def apply_new_v4(repo: Path, state: dict[str, Any], job: dict[str, Any], raw_new
     next_num, next_adv = next_finding_num(task, prefix), next_finding_num(task, aprefix)
     entries = base_ledger(repo, task)  # only rules committed at base_sha may settle findings (REVIEW.md trust boundary)
     base_has = lambda p: git_has(repo, task["base_sha"], p)  # noqa: E731
-    changed = plan_changes(repo, state, max(1, int(job["round"]) - 1))[0] if plan and job["round"] >= 2 else None
+    changed = plan_changes(repo, state, job)[0] if plan and job["scope"] == "delta" else None
     rework: set[str] | None = None
     if not plan:  # None = fail closed (treated as rework-anchored)
         files, _err = diff_files(repo, job["from_tree"] or git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}"), job["fingerprint"])
@@ -1802,6 +1921,8 @@ def parse_and_apply_reply(repo: Path, state: dict[str, Any], job: dict[str, Any]
         slot_st["p2_done"] = True
         slot_st["p2_round"] = max(int(slot_st.get("p2_round", 0)), int(job["round"]))
         slot_st["p2_fp"] = job["fingerprint"]
+        if job.get("plan_snap"):
+            slot_st["p2_snap"] = job["plan_snap"]
         task["p2_reviewed_fp"] = job["fingerprint"]
     elif job["mode"] == "code":
         slot_st["covered"] = job["fingerprint"]
@@ -2088,6 +2209,11 @@ def mint_jobs(repo: Path, state: dict[str, Any], specs: list[dict[str, Any]]) ->
     tuid = task["task_uid"]
     jdir = rt_dir(repo) / state["run_id"] / tuid / "jobs"
     jdir.mkdir(parents=True, exist_ok=True)
+    plan_snap_id: str | None = None
+    if is_v4(state) and any(sp["mode"] == "plan" and sp["scope"] != "recheck" for sp in specs):
+        task["plan_snap_seq"] = int(task.get("plan_snap_seq") or 0) + 1
+        plan_snap_id = f"s{task['plan_snap_seq']}"
+        snapshot_plan(repo, state, plan_snap_id)
     minted = []
     for sp in specs:
         task["job_seq"] = int(task.get("job_seq", 0)) + 1
@@ -2104,7 +2230,11 @@ def mint_jobs(repo: Path, state: dict[str, Any], specs: list[dict[str, Any]]) ->
             if sp.get("impact"):
                 job["impact"] = sp["impact"]
             if sp["mode"] == "plan" and sp["scope"] != "recheck":
-                snapshot_plan(repo, state, sp["round"])
+                job["plan_snap"] = plan_snap_id
+                if sp["scope"] == "delta":
+                    slot_st = task["slots"][sp["slot"]]
+                    job["base_plan_snap"] = slot_st.get("p2_snap")
+                    job["base_plan_round"] = int(slot_st.get("p2_round") or max(1, int(sp["round"]) - 1))
         atomic_write(pp, render_job_prompt(repo, state, job))
         if rev2(state):  # machine-readable replay input: no prompt scraping, real filters even after GC
             rework = diff_files(repo, sp.get("from_tree"), sp["fingerprint"])[0] if sp["mode"] == "code" and sp.get("from_tree") else None
@@ -2190,6 +2320,10 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             "recovery": f"git reset --mixed {task['base_sha']} && re-run loop.py snapshot so hook edits are verified & reviewed.",
         }, EXIT_HALT
     if fin["stage"] in ("commit", "archive", "journal"):
+        wsha = fin.get("work_sha") if fin["stage"] != "commit" else None
+        if rev2(state) and (probs := close_guard(repo, state, work_sha=wsha)):
+            return {"status": "HALT", "action": "TIER2_HALT", "reason": "CLOSE_GUARD_FAILED",
+                    "run_id": run_id, "resume_stage": fin["stage"], "work_sha": wsha, "problems": probs}, EXIT_HALT
         return {"status": "OK", "action": "FINISH_TASK", "run_id": run_id, "resume_stage": fin["stage"]}, EXIT_OK
 
     # P2 Plan review (v4: Risk Gate)
@@ -2249,11 +2383,12 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                     return stop
                 return {"status": "OK", "action": "REVISE_PLAN", "run_id": run_id, "task_dir": task["task_dir"], "open_findings": open_plan}, EXIT_OK
             if revisit:
-                # v4: a clean slot that only saw the old plan re-checks the revision too, so the credential covers every slot.
+                # v4: a clean slot that only saw the old plan re-checks the revision too, without exceeding its round cap.
                 stale = [s for s in p2_slots if s not in revisit and slots[s]["p2_fp"] != cur_fp] if v4 else []
                 delta = [
-                    {"mode": "plan", "scope": "delta", "slot": s, "round": int(slots[s]["p2_round"]) + 1, "fingerprint": cur_fp,
-                     "required_ids": [f["id"] for f in open_plan if f["slot"] == s]}
+                    {"mode": "plan", "scope": "delta", "slot": s,
+                     "round": (int(slots[s]["p2_round"]) + 1 if s in revisit else min(int(slots[s]["p2_round"]) + 1, int(slots[s].get("p2_round_cap", 2)))),
+                     "fingerprint": cur_fp, "required_ids": [f["id"] for f in open_plan if f["slot"] == s]}
                     for s in [*revisit, *stale]
                 ]
                 return dispatch_review_specs(repo, state, "plan", delta, peek, {})
@@ -2335,6 +2470,7 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                 for s in task["p2_slots"]:
                     task["slots"][s]["p2_round"] = 0
                     task["slots"][s]["p2_round_cap"] = 2
+                    task["slots"][s]["p2_snap"] = None
                 save_state(repo, state)
                 return _route(repo, state, peek)
             plan_items = [{k: a.get(k) for k in ("id", "file", "summary", "fix", "reason")} for a in task.get("plan_advice") or []]
@@ -2523,7 +2659,7 @@ def init_task_state(repo: Path, task_uid: str, task_dir: str, risk: str, state_o
         "needs_p2": needs_p2, "p2_slots": p2_slots, "p2_reviewed_fp": None, "schema_halted": None,
         "round": 0, "round_extensions": 0, "candidate_tree": None, "code_reviewed_trees": [],
         "registered_checks": [], "verification": None, "sensitive_hits": [], "rule_or_test_hits": [],
-        "slots": {s: {"covered": None, "p2_done": False, "p2_round": 0, "p2_round_cap": 2, "p2_fp": None, "active_job_id": None} for s in rev_names},
+        "slots": {s: {"covered": None, "p2_done": False, "p2_round": 0, "p2_round_cap": 2, "p2_snap": None, "p2_fp": None, "active_job_id": None} for s in rev_names},
         "jobs": {}, "job_seq": 0, "findings": [], "approvals": {}, "hard_rejects": {},
         "finish": {"stage": None, "title": None, "summary": None, "branch": None, "work_sha": None, "idempotency_key": None},
     }
@@ -2582,7 +2718,9 @@ def verify_snapshot_rev2(repo: Path, state: dict[str, Any], args: argparse.Names
               "missing": [r["cmd"] for r in failed] + [r["cmd"] for r in required[len(results):]],
               "droppable": [f"drop-check:{sha256_hex(r['cmd'].encode())[:12]}/{s}" for r in failed for s in r["sources"] if not s.startswith(("gate:", "acceptance:"))],
               "warnings": warnings})
-    return {**base_v, "status": "passed", "checks": results, "harness_snapshot": harness_snapshot_files(repo, acc, results)}, warnings
+    return {**base_v, "status": "passed", "checks": results,
+            "harness_snapshot": harness_snapshot_files(repo, acc, results),
+            "ignored_files": ignored_python_files(repo)}, warnings
 
 def check_clean_except(repo: Path, allowed_dirs: list[str], v4: bool = False) -> None:
     if has_staged_changes(repo):
@@ -3020,6 +3158,11 @@ def dispute_proof(repo: Path, state: dict[str, Any], f: dict[str, Any], args: ar
             task["verification"] = {**(task.get("verification") or {}), "status": "failed", "reason": "CHECK_MUTATED_WORKTREE"}
             save_state(repo, state)
             halt(problem["reason"], EXIT_TAMPERED, **{k: v for k, v in problem.items() if k != "reason"}, dir=str(adir))
+        if was_valid and (drifted := credential_drifted_files(repo, task)):  # check rewrote an ignored/dynamic harness file
+            task["verification"] = {**(task.get("verification") or {}), "status": "failed", "reason": "CHECK_MUTATED_HARNESS", "drifted_files": drifted}
+            save_state(repo, state)
+            halt("CHECK_MUTATED_WORKTREE", EXIT_TAMPERED, cmd=", ".join(it["cmd"] for it in items),
+                 mutated_files=drifted, detail="Dispute check mutated dynamic/ignored harness files", dir=str(adir))
         if bad := [r for r in results if r["outcome"] != "pass"]:  # no dispute_count, no council budget, not registered
             halt("DISPUTE_CHECK_FAILED", id=f["id"], checks=[{k: r[k] for k in ("cmd", "rc", "log")} for r in bad])
         for r in results:
@@ -3028,7 +3171,7 @@ def dispute_proof(repo: Path, state: dict[str, Any], f: dict[str, Any], args: ar
                 srcs.append(f"dispute:{f['id']}")
             checks.append({"cmd": r["cmd"], "rc": r["rc"], "log": r["log"], "tree_before": cand, "tree_after": cand})
         task["registered_checks"] = check_cmds(task)
-        if was_valid:  # same tree, verified before and after: extend the credential instead of forcing a full re-run
+        if was_valid and not credential_drifted_files(repo, task):  # same tree and unchanged dynamic harness: extend in place
             task["verification"]["checks"] = [*task["verification"]["checks"], *results]
     cites = []
     for raw in args.cite or []:
@@ -3344,6 +3487,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
 
         work_sha, task_name, auto_on = fin["work_sha"], Path(task["task_dir"]).name, trellis_auto_commit_enabled(repo)
         if fin["stage"] == "archive":
+            if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha)):
+                halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
             if (repo / task["task_dir"]).exists():
                 ar = run_cmd([sys.executable, "./.trellis/scripts/task.py", "archive", task_name], cwd=repo,
                              env={"TRELLIS_CONTEXT_ID": state["owner_thread_id"]})
@@ -3384,6 +3529,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             save_state(repo, state)
 
         if fin["stage"] == "journal":
+            if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha)):
+                halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
             add_sess_py = repo / ".trellis" / "scripts" / "add_session.py"
             has_idem = add_sess_py.is_file() and "--idempotency-key" in add_sess_py.read_text(encoding="utf-8", errors="ignore")
             jst = inspect_journal_state(repo, work_sha, auto_on, is_v4(state))
@@ -3423,6 +3570,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                 halt("JOURNAL_VERIFICATION_FAILED", short_sha=work_sha[:7], state=jst2, dirty=list_dirty_paths(repo, is_v4(state)))
             if auto_on:
                 fin["journal_sha"] = git_out(repo, "rev-parse", "HEAD")
+            if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha)):
+                halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
             fin["stage"] = "done"
 
         cleanup_refs(repo, state["run_id"], task["task_uid"])

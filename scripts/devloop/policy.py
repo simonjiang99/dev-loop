@@ -97,13 +97,16 @@ def near(line: int | None, lines: set[int] | None) -> bool:
     return line is None or not lines or any(abs(line - c) <= LINE_TOLERANCE for c in lines)
 
 
-def _shell_segments(cmd: str) -> list[list[str]]:
-    """Minimal POSIX-sh command splitter: preserves quotes, backslash escapes, multiline quotes, mid-word `#`,
-    ignores unquoted `# ...` comments until newline, and splits segments on `;`, `\\n`, `&`, `|`, `(`, `)`."""
-    segs: list[list[str]] = []
-    cur: list[str] = []
+def _shell_segments_meta(cmd: str) -> list[list[tuple[str, bool]]]:
+    """Minimal POSIX-sh command splitter returning `(word, was_quoted)` per segment.
+
+    Preserves quotes, backslash escapes, multiline quotes, mid-word `#`, ignores unquoted `# ...` comments
+    until newline, and splits segments on `;`, `\\n`, `&`, `|`, `(`, `)`.
+    """
+    segs: list[list[tuple[str, bool]]] = []
+    cur: list[tuple[str, bool]] = []
     buf: list[str] = []
-    in_word, quote, i, n = False, "", 0, len(cmd)
+    in_word, quoted, quote, i, n = False, False, "", 0, len(cmd)
     while i < n:
         ch = cmd[i]
         if quote == "'":
@@ -133,20 +136,20 @@ def _shell_segments(cmd: str) -> list[list[str]]:
             elif ch == "\\" and i + 1 < n:
                 if cmd[i + 1] != "\n":
                     buf.append(cmd[i + 1])
-                    in_word = True
+                    in_word, quoted = True, True
                 i += 2
             elif ch in ("'", '"'):
-                quote, in_word = ch, True
+                quote, in_word, quoted = ch, True, True
                 i += 1
             elif ch in " \t\r<>":
                 if in_word:
-                    cur.append("".join(buf))
-                    buf, in_word = [], False
+                    cur.append(("".join(buf), quoted))
+                    buf, in_word, quoted = [], False, False
                 i += 1
             elif ch in "\n&|;()":
                 if in_word:
-                    cur.append("".join(buf))
-                    buf, in_word = [], False
+                    cur.append(("".join(buf), quoted))
+                    buf, in_word, quoted = [], False, False
                 if cur:
                     segs.append(cur)
                     cur = []
@@ -156,10 +159,14 @@ def _shell_segments(cmd: str) -> list[list[str]]:
                 in_word = True
                 i += 1
     if in_word:
-        cur.append("".join(buf))
+        cur.append(("".join(buf), quoted))
     if cur:
         segs.append(cur)
     return segs
+
+
+def _shell_segments(cmd: str) -> list[list[str]]:
+    return [[w for w, _ in seg] for seg in _shell_segments_meta(cmd)]
 
 
 def _shell_words(cmd: str) -> list[str]:
@@ -179,6 +186,104 @@ _PY_INTERP_RX = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _SH_INTERPS = {"sh", "bash", "zsh"}
 _OTHER_INTERPS = {"node", "bun", "deno", "tsx", "ruby", "perl"}
 _LONG_CONFIG_FLAGS = {"--config", "--config-file", "--file", "--settings"}
+_ENV_VAL_FLAGS = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}
+_TIMEOUT_VAL_FLAGS = {"-k", "--kill-after", "-s", "--signal"}
+_STDBUF_VAL_FLAGS = {"-i", "--input", "-o", "--output", "-e", "--error"}
+
+
+def _unwrap_segment(seg: list[tuple[str, bool]]) -> tuple[tuple[str, bool], list[tuple[str, bool]]] | None:
+    """Strip leading VAR=val assignments and command wrappers (`env`, `command`, `exec`, `time`, `nohup`, `nice`, `timeout`, `stdbuf`)."""
+    i, n = 0, len(seg)
+    while i < n:
+        w, _q = seg[i]
+        if _ENV_ASSIGN_RX.match(w):
+            i += 1
+            continue
+        base = w.rsplit("/", 1)[-1]
+        if base == "env":
+            i += 1
+            while i < n:
+                aw = seg[i][0]
+                if aw == "--":
+                    i += 1
+                    break
+                if aw in _ENV_VAL_FLAGS:
+                    i += 2
+                    continue
+                if aw.startswith("-") or _ENV_ASSIGN_RX.match(aw):
+                    i += 1
+                    continue
+                break
+            continue
+        if base == "command":
+            i += 1
+            while i < n and seg[i][0].startswith("-"):
+                aw = seg[i][0]
+                if aw == "--":
+                    i += 1
+                    break
+                if any(c in aw[1:] for c in "vV"):
+                    return None  # `command -v/-V` inspects PATH, does not execute
+                i += 1
+            continue
+        if base == "exec":
+            i += 1
+            while i < n and seg[i][0].startswith("-"):
+                aw = seg[i][0]
+                if aw == "--":
+                    i += 1
+                    break
+                i += 2 if aw == "-a" else 1
+            continue
+        if base in ("time", "nohup"):
+            i += 1
+            while i < n and seg[i][0].startswith("-"):
+                aw = seg[i][0]
+                i += 1
+                if aw == "--":
+                    break
+            continue
+        if base == "nice":
+            i += 1
+            while i < n and seg[i][0].startswith("-"):
+                aw = seg[i][0]
+                if aw == "--":
+                    i += 1
+                    break
+                i += 2 if aw in ("-n", "--adjustment") else 1
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n and seg[i][0].startswith("-"):
+                aw = seg[i][0]
+                if aw == "--":
+                    i += 1
+                    break
+                i += 2 if aw in _TIMEOUT_VAL_FLAGS else 1
+            if i < n:
+                i += 1  # duration positional arg
+            continue
+        if base == "stdbuf":
+            i += 1
+            while i < n and seg[i][0].startswith("-"):
+                aw = seg[i][0]
+                if aw == "--":
+                    i += 1
+                    break
+                i += 2 if aw in _STDBUF_VAL_FLAGS else 1
+            continue
+        return seg[i], seg[i + 1:]
+    return None
+
+
+def command_executables(checks: Iterable[str]) -> set[str]:
+    """Lowercase basenames of effective executables across all segments (after unwrapping env/command/wrappers)."""
+    out: set[str] = set()
+    for cmd in checks:
+        for seg in _shell_segments_meta(cmd):
+            if unwrapped := _unwrap_segment(seg):
+                out.add(unwrapped[0][0].rsplit("/", 1)[-1].lower())
+    return out
 
 
 def _interpreter_kind(exe: str) -> str | None:
@@ -199,46 +304,51 @@ def _repo_rel(raw: str) -> str | None:
     return p if p and not p.startswith("/") else None
 
 
-def harness_command_paths(checks: Iterable[str]) -> set[str]:
-    """Repo-relative harness/config/test files referenced by gate or acceptance commands.
+def _add_harness_spec(raw: str, quoted: bool, exact: set[str], globs: set[str]) -> None:
+    if p := _repo_rel(raw):
+        if not quoted and any(c in p for c in "*?"):
+            globs.add(p)
+        else:
+            exact.add(p)
+
+
+def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
+    """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by gate commands.
 
     Unlike `registered_paths`, excludes product files passed as targets to compilers/linters
     (e.g. `py_compile app.py`, `mypy src/core.py`).
     """
-    out: set[str] = set()
+    exact: set[str] = set()
+    globs: set[str] = set()
     harness_or_test = HARNESS_GLOBS + TEST_GLOBS
     for cmd in checks:
-        for seg in _shell_segments(cmd):
-            i = 0
-            while i < len(seg) and _ENV_ASSIGN_RX.match(seg[i]):
-                i += 1
-            if i < len(seg) and seg[i].rsplit("/", 1)[-1] == "env":
-                i += 1
-                while i < len(seg) and (seg[i].startswith("-") or _ENV_ASSIGN_RX.match(seg[i])):
-                    i += 1
-            if i >= len(seg):
+        for seg in _shell_segments_meta(cmd):
+            unwrapped = _unwrap_segment(seg)
+            if not unwrapped:
                 continue
-            exe, args = seg[i], seg[i + 1:]
+            (exe, exe_q), args = unwrapped
             # (1) Executable script itself (repo-relative path)
-            if "/" in exe and not exe.startswith("/") and (p := _repo_rel(exe)):
-                out.add(p)
+            if "/" in exe and not exe.startswith("/"):
+                _add_harness_spec(exe, exe_q, exact, globs)
             # (2) First non-flag positional script arg to an interpreter (when not running -c/-m/-e)
             interp = _interpreter_kind(exe)
             py_mod_idx: int | None = None
             py_mod_name: str | None = None
+            script_arg_start: int | None = None
             if interp:
                 j = 0
                 while j < len(args):
-                    a = args[j]
+                    a, aq = args[j]
                     if a == "--":
                         j += 1
-                        if j < len(args) and (p := _repo_rel(args[j])):
-                            out.add(p)
+                        if j < len(args):
+                            _add_harness_spec(args[j][0], args[j][1], exact, globs)
+                            script_arg_start = j + 1
                         break
                     if interp == "python":
                         if a == "-m" or (a.startswith("-") and not a.startswith("--") and "m" in a[1:]):
                             if j + 1 < len(args):
-                                py_mod_name, py_mod_idx = args[j + 1], j + 2
+                                py_mod_name, py_mod_idx = args[j + 1][0], j + 2
                             break
                         if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
                             break
@@ -267,32 +377,44 @@ def harness_command_paths(checks: Iterable[str]) -> set[str]:
                         if a.startswith("-"):
                             j += 1
                             continue
-                    if p := _repo_rel(a):
-                        out.add(p)
+                    _add_harness_spec(a, aq, exact, globs)
+                    script_arg_start = j + 1
                     break
             # (3) Explicit config flag values (-c/--config/--config-file/-f/--file/--settings)
-            short_ok = (not interp) or (py_mod_idx is not None and py_mod_name not in ("compileall", "py_compile"))
-            short_start = 0 if not interp else (py_mod_idx if py_mod_idx is not None else len(args))
+            short_ok = (not interp) or (script_arg_start is not None) or (py_mod_idx is not None and py_mod_name not in ("compileall", "py_compile"))
+            short_start = 0 if not interp else (script_arg_start if script_arg_start is not None else (py_mod_idx if py_mod_idx is not None else len(args)))
             j = 0
             while j < len(args):
-                a = args[j]
-                val: str | None = None
+                a, aq = args[j]
+                val: tuple[str, bool] | None = None
                 if "=" in a:
                     flag, rest = a.split("=", 1)
                     if flag in _LONG_CONFIG_FLAGS:
-                        val = rest
+                        val = (rest, aq)
                 elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in ("-c", "-f")):
-                    if j + 1 < len(args) and not args[j + 1].startswith("-"):
+                    if j + 1 < len(args) and not args[j + 1][0].startswith("-"):
                         val = args[j + 1]
                         j += 1
-                if val and (p := _repo_rel(val)):
-                    out.add(p)
+                if val:
+                    _add_harness_spec(val[0], val[1], exact, globs)
                 j += 1
-            # (4) File arguments matching HARNESS_GLOBS + TEST_GLOBS
-            for a in args:
+            # (4) File arguments matching HARNESS_GLOBS + TEST_GLOBS (skip pytest `-k`/`-m` filter expressions)
+            skip_next = False
+            for j, (a, aq) in enumerate(args):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("-k", "-m") and (not interp or (py_mod_idx is not None and j >= py_mod_idx)):
+                    skip_next = True
+                    continue
                 if not a.startswith("-") and (p := _repo_rel(a)) and match_globs([p], harness_or_test):
-                    out.add(p)
-    return out
+                    _add_harness_spec(a, aq, exact, globs)
+    return exact, globs
+
+
+def harness_command_paths(checks: Iterable[str]) -> set[str]:
+    exact, globs = harness_command_specs(checks)
+    return exact | globs
 
 
 def scope_covers(path: str, globs: list[str]) -> bool:
@@ -610,7 +732,7 @@ def classify_probe(records: list[dict[str, Any]], nodeids: list[str], rc: int) -
 DEFAULT_PYTEST = ["python3", "-m", "pytest"]
 MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify", "repro"}
 TOKEN_KINDS = {
-    "noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover", "ts-ignore", "ts-nocheck",
+    "noqa", "file-noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover", "ts-ignore", "ts-nocheck",
     "ts-expect-error", "eslint-disable-next-line", "eslint-disable-line", "eslint-disable-block", "biome-ignore",
     "cov-ignore", "test-skip",
 }
@@ -721,10 +843,14 @@ def _parse_diff_path(raw: str) -> str:
 
 
 def hunk_lines(diff: str) -> dict[str, tuple[set[int], set[int]]]:
-    """`git diff -U0` -> {path: (removed base line numbers, added candidate line numbers)}."""
+    """`git diff -U0` -> {path: (removed base line numbers, added candidate line numbers)}.
+
+    Splits strictly on LF (not `splitlines()`) so legal Unicode filename chars like U+0085 never split headers.
+    """
     out: dict[str, tuple[set[int], set[int]]] = {}
     path, old, header = None, None, False
-    for line in diff.splitlines():
+    for raw_line in diff.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if line.startswith("diff --git "):
             path, old, header = None, None, True
         elif header and line.startswith("--- "):
@@ -753,8 +879,9 @@ def _py_comment_tokens(comment: str) -> list[str]:
     toks: list[str] = []
     for seg in comment.split("#")[1:]:
         s = seg.strip()
-        if m := re.match(r"(?i)(?:(?:ruff|flake8)\s*:\s*)?noqa\b(?:\s*:\s*([A-Z]+[0-9]+(?:[\s,]+[A-Z]+[0-9]+)*))?", s):
-            toks += _codes(m.group(1), "noqa", upper=True)
+        if m := re.match(r"(?i)((?:ruff|flake8)\s*:\s*)?noqa\b(?:\s*:\s*([A-Z]+[0-9]+(?:[\s,]+[A-Z]+[0-9]+)*))?", s):
+            # File-level (`ruff: noqa` / `flake8: noqa`) has broader scope than line-level `noqa` and never cancels with it.
+            toks += _codes(m.group(2), "file-noqa" if m.group(1) else "noqa", upper=True)
         elif m := re.match(r"type:\s*ignore\b(?:\[([^\]]*)\])?", s):
             toks += _codes(m.group(1), "type-ignore")
         elif m := re.match(r"pyright:\s*ignore\b(?:\[([^\]]*)\])?", s):
@@ -796,62 +923,189 @@ def _js_rules(kind: str, rest: str) -> list[str]:
     return _codes(rest.replace(",", " "), kind)
 
 
-def _js_trailing_tokens(body: str, allow_block: bool) -> list[str]:
+def _js_comment_tokens(body: str, is_block: bool, line_start: bool) -> list[str]:
     toks: list[str] = []
-    if allow_block and (m := re.match(r"eslint-disable(-next-line|-line)?(?=\s|\*/|$)(.*)", body)):
+    if body.startswith("@ts-ignore"):
+        toks.append("ts-ignore:*")
+    elif body.startswith("@ts-nocheck"):
+        toks.append("ts-nocheck:*")
+    elif body.startswith("@ts-expect-error"):
+        toks.append("ts-expect-error:*")
+    elif (is_block or line_start) and (m := re.match(r"eslint-disable(-next-line|-line)?(?=\s|\*/|$)(.*)", body)):
         kind = {"-next-line": "eslint-disable-next-line", "-line": "eslint-disable-line"}.get(m.group(1) or "", "eslint-disable-block")
         toks += _js_rules(kind, m.group(2))
-    elif not allow_block and (m := re.match(r"eslint-disable-(next-line|line)(?=\s|$)(.*)", body)):
+    elif (not is_block) and (m := re.match(r"eslint-disable-(next-line|line)(?=\s|$)(.*)", body)):
         toks += _js_rules(f"eslint-disable-{m.group(1)}", m.group(2))
+    elif m := re.match(r"biome-ignore\S*\s+(.*)", body):
+        toks += _js_rules("biome-ignore", m.group(1))
     elif re.match(r"(?:istanbul|c8|v8)\s+ignore\b", body):
         toks.append("cov-ignore:*")
     return toks
 
 
-def _js_line_tokens(line: str) -> list[str]:
-    s = line.lstrip()
-    toks: list[str] = []
-    if s.startswith("//") or s.startswith("/*"):
-        body = s[2:].lstrip("*").strip()
-        if body.startswith("@ts-ignore"):
-            toks.append("ts-ignore:*")
-        elif body.startswith("@ts-nocheck"):
-            toks.append("ts-nocheck:*")
-        elif body.startswith("@ts-expect-error"):
-            toks.append("ts-expect-error:*")
-        elif m := re.match(r"eslint-disable(-next-line|-line)?(?=\s|\*/|$)(.*)", body):
-            kind = {"-next-line": "eslint-disable-next-line", "-line": "eslint-disable-line"}.get(m.group(1) or "", "eslint-disable-block")
-            toks += _js_rules(kind, m.group(2))
-        elif m := re.match(r"biome-ignore\S*\s+(.*)", body):
-            toks += _js_rules("biome-ignore", m.group(1))
-        elif re.match(r"(?:istanbul|c8|v8)\s+ignore\b", body):
-            toks.append("cov-ignore:*")
-    else:
-        pos = 0
-        while pos < len(s):  # trailing `//` and `/* ... */` only outside a string literal
-            i_line = s.find("//", pos)
-            i_blk = s.find("/*", pos)
-            if i_line == -1 and i_blk == -1:
-                break
-            is_blk = i_blk != -1 and (i_line == -1 or i_blk < i_line)
-            idx = i_blk if is_blk else i_line
-            pre = s[:idx]
-            if not all(pre.count(q) % 2 == 0 for q in ("'", '"', "`")):
-                pos = idx + 2
-                continue
-            if is_blk:
-                end = s.find("*/", idx + 2)
-                inner = s[idx + 2:end if end != -1 else len(s)].lstrip("*").strip()
-                toks += _js_trailing_tokens(inner, allow_block=True)
+_JS_REGEX_PREV = set("([{:;,=!?&|~^+-*%<>")
+_JS_REGEX_KW = {"return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "else", "do"}
+
+
+def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
+    """Stateful JS/TS lexer: tracks strings (with escapes), template literals (with `${...}`), regexes, and multi-line comments."""
+    toks: dict[str, list[int]] = {}
+    line_comments: list[tuple[int, str]] = []
+    state = "code"
+    tmpl_braces: list[int] = []
+    in_regex_cls = False
+    ln = 1
+    line_has_code = False
+    last_tok = ""
+    line_start_state: dict[int, str] = {1: "code"}
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if state == "code":
+            if ch == "\n":
+                ln += 1
+                line_has_code = False
+                line_start_state[ln] = "code"
+                i += 1
+            elif ch in " \t\r":
+                i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                end = text.find("\n", i + 2)
                 if end == -1:
-                    break
-                pos = end + 2
+                    end = n
+                body = text[i + 2:end].rstrip("\r")
+                if ln in lines:
+                    if not line_has_code:
+                        line_comments.append((ln, "//" + body))
+                    for tok in _js_comment_tokens(body.strip(), is_block=False, line_start=not line_has_code):
+                        toks.setdefault(tok, []).append(ln)
+                i = end
+            elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+                start_ln, start_has_code = ln, line_has_code
+                end = text.find("*/", i + 2)
+                raw = text[i + 2:end if end != -1 else n]
+                for off, seg in enumerate(raw.split("\n")):
+                    cur_ln = start_ln + off
+                    if off > 0:
+                        line_start_state[cur_ln] = "block"
+                    if cur_ln in lines:
+                        cleaned = seg.rstrip("\r").lstrip("* \t").strip()
+                        for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
+                            toks.setdefault(tok, []).append(cur_ln)
+                ln = start_ln + raw.count("\n")
+                if raw.count("\n") > 0:
+                    line_has_code = False
+                i = (end + 2) if end != -1 else n
+            elif ch in ("'", '"'):
+                state = "sq" if ch == "'" else "dq"
+                line_has_code = True
+                last_tok = ch
+                i += 1
+            elif ch == "`":
+                state = "tmpl"
+                line_has_code = True
+                last_tok = "`"
+                i += 1
+            elif ch == "{":
+                if tmpl_braces:
+                    tmpl_braces[-1] += 1
+                line_has_code = True
+                last_tok = "{"
+                i += 1
+            elif ch == "}":
+                line_has_code = True
+                if tmpl_braces:
+                    if tmpl_braces[-1] == 0:
+                        tmpl_braces.pop()
+                        state = "tmpl"
+                    else:
+                        tmpl_braces[-1] -= 1
+                last_tok = "}"
+                i += 1
+            elif ch == "/":
+                line_has_code = True
+                if last_tok == "" or last_tok in _JS_REGEX_PREV or last_tok in _JS_REGEX_KW:
+                    state, in_regex_cls = "regex", False
+                else:
+                    last_tok = "/"
+                i += 1
+            elif ch.isalpha() or ch in ("_", "$"):
+                j = i + 1
+                while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
+                    j += 1
+                last_tok = text[i:j]
+                line_has_code = True
+                i = j
             else:
-                toks += _js_trailing_tokens(s[idx + 2:].strip(), allow_block=False)
-                break
-    if _JS_SKIP_RX.match(s):
-        toks.append("test-skip:*")
-    return toks
+                line_has_code = True
+                last_tok = ch
+                i += 1
+        elif state in ("sq", "dq"):
+            q = "'" if state == "sq" else '"'
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    ln += 1
+                    line_start_state[ln] = state
+                i += 2
+            elif ch == "\n":
+                ln += 1
+                state = "code"
+                line_has_code = False
+                line_start_state[ln] = "code"
+                i += 1
+            elif ch == q:
+                state = "code"
+                i += 1
+            else:
+                i += 1
+        elif state == "tmpl":
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    ln += 1
+                    line_start_state[ln] = "tmpl"
+                i += 2
+            elif ch == "\n":
+                ln += 1
+                line_start_state[ln] = "tmpl"
+                i += 1
+            elif ch == "$" and i + 1 < n and text[i + 1] == "{":
+                tmpl_braces.append(0)
+                state = "code"
+                last_tok = "{"
+                i += 2
+            elif ch == "`":
+                state = "code"
+                last_tok = "`"
+                i += 1
+            else:
+                i += 1
+        elif state == "regex":
+            if ch == "\\" and i + 1 < n and text[i + 1] != "\n":
+                i += 2
+            elif ch == "\n":
+                ln += 1
+                state = "code"
+                line_has_code = False
+                line_start_state[ln] = "code"
+                i += 1
+            elif ch == "[":
+                in_regex_cls = True
+                i += 1
+            elif ch == "]":
+                in_regex_cls = False
+                i += 1
+            elif ch == "/" and not in_regex_cls:
+                state = "code"
+                last_tok = "/"
+                i += 1
+            else:
+                i += 1
+    src = text.split("\n")
+    for n_ln in sorted(lines):
+        if 1 <= n_ln <= len(src) and line_start_state.get(n_ln) == "code":
+            if _JS_SKIP_RX.match(src[n_ln - 1].lstrip()):
+                toks.setdefault("test-skip:*", []).append(n_ln)
+    return toks, line_comments
 
 
 def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], added: set[int]) -> tuple[dict[str, dict[str, list[int]]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -871,15 +1125,11 @@ def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], a
             if m := _SHORTCUT_RX.match(c.strip()):
                 shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
     elif ext in JS_EXT:
-        for side, text, nums in (("removed", base_text, removed), ("added", cand_text, added)):
-            src = text.splitlines()
-            for n in sorted(nums):
-                if 1 <= n <= len(src):
-                    for tok in _js_line_tokens(src[n - 1]):
-                        sides[side].setdefault(tok, []).append(n)
-        for n in sorted(added):
-            if 1 <= n <= len(cand_lines) and (m := _SHORTCUT_RX.match(cand_lines[n - 1].strip())) and cand_lines[n - 1].lstrip().startswith("//"):
-                shortcuts.append({"file": path, "line": n, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
+        sides["removed"] = _js_markers(base_text, removed)[0]
+        sides["added"], jcomments = _js_markers(cand_text, added)
+        for ln, c in jcomments:
+            if m := _SHORTCUT_RX.match(c.strip()):
+                shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
     elif ext in AUDIT_EXT:
         audit += [{"file": path, "line": n, "text": cand_lines[n - 1].strip()[:160]}
                   for n in sorted(added) if 1 <= n <= len(cand_lines) and _AUDIT_RX.search(cand_lines[n - 1])]

@@ -2911,7 +2911,7 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual(c3["mode"], "council")
         self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
         shutil.rmtree(self.repo / tdir)
-        # Same-slot R2 `recheck_failed` Blocker must still hit PLAN_REWORK_LIMIT_REACHED even after a split rework grant.
+        # Same-slot R2 `recheck_failed` reached via REAL CLI transitions (no state edits) must still hit PLAN_REWORK_LIMIT_REACHED.
         tdir2 = self.create_task("11-25-f5b", with_design=True)
         prd2 = self.repo / tdir2 / "prd.md"
         prd2.write_text("# PRD\nv1\n")
@@ -2921,37 +2921,191 @@ class DevLoopV4Tests(_Harness):
         self.ingest(run_id2)
         prd2.write_text("# PRD\nv2\n")
         s2 = self.loop("next", "--run", run_id2, expected_rc=0)[1]
-        self.write_reply(s2["jobs"][0], reply_json([
-            F("Important", "prd.md", "contract_conflict", line=2),
-            F("Blocker", "prd.md", "contract_conflict", line=2),
-        ], {"P1-1": {"status": "fixed"}}))
-        c_both = self.ingest(run_id2)
-        for j, v in zip(c_both["jobs"], ("uphold", "dismiss")):
-            self.write_reply(j, json.dumps({"votes": {"P2-1": v, "P2-2": v}}))
+        self.write_reply(s2["jobs"][0], reply_json([F("Important", "prd.md", "contract_conflict", line=2)], {"P1-1": {"status": "fixed"}}))
+        c_split = self.ingest(run_id2)
+        for j, v in zip(c_split["jobs"], ("uphold", "dismiss")):
+            self.write_reply(j, json.dumps({"votes": {"P2-1": v}}))
         self.ingest(run_id2, 20)
-        # Turn P2-2 into a same-slot R2 recheck_failed Blocker while approving rework on P2-1.
-        st2 = self.state(run_id2)
-        next(f for f in st2["task"]["findings"] if f["id"] == "P2-2").update(status="recheck_failed", needs_decision=None)
-        self.state_path(run_id2).write_text(json.dumps(st2))
-        self.loop("approve", "--run", run_id2, "--target", "rework:P2-1", "--user-said", "revise", expected_rc=20)
-        # Even after P2-1 is reworked (cap=3, p2_round stays 2), P2-2 recheck_failed cannot be reworked.
-        st2 = self.state(run_id2)
-        self.assertEqual(st2["task"]["slots"][st2["task"]["p2_slots"][0]]["p2_round"], 2)
-        self.assertEqual(self.loop("approve", "--run", run_id2, "--target", "rework:P2-2", "--user-said", "revise", expected_rc=20)[1]["reason"],
+        # Approving rework on P2-1 raises p2_round_cap=3 while keeping p2_round=2 and clearing needs_decision.
+        self.assertEqual(self.loop("approve", "--run", run_id2, "--target", "rework:P2-1", "--user-said", "revise", expected_rc=0)[1]["action"], "REVISE_PLAN")
+        # Real dispute at p2_round==2 (council_ran=True -> original reviewer recheck -> still_open -> recheck_failed).
+        rec = self.loop("dispute", "--run", run_id2, "--id", "P2-1", "--evidence", "disagree", "--cite", "prd.md:2", expected_rc=0)[1]
+        self.assertEqual(rec["jobs"][0]["scope"], "recheck")
+        self.write_reply(rec["jobs"][0], reply_json(disp={"P2-1": {"status": "still_open", "evidence": "still broken"}}))
+        halted = self.ingest(run_id2, 20)
+        self.assertEqual((halted["gate"], halted["rework_targets"]), ("TIER2_DISPUTE", []))
+        self.assertEqual(self.loop("approve", "--run", run_id2, "--target", "rework:P2-1", "--user-said", "revise", expected_rc=20)[1]["reason"],
                          "PLAN_REWORK_LIMIT_REACHED")
+        self.loop("finish-run", "--run", run_id2, "--abort", expected_rc=0)
+        shutil.rmtree(self.repo / tdir2)
+        # Single-slot approval on high-risk P2: clean sibling covers the revision without exceeding its p2_round_cap=2;
+        # deleting the bound baseline snapshot halts with PLAN_SNAPSHOT_MISSING instead of falling back to R1.
+        tdir3 = self.create_task("11-25-f5c", with_design=True, accept=True)
+        prd3 = self.repo / tdir3 / "prd.md"
+        prd3.write_text("# PRD\nv1\n```acceptance\npass: true\n```\n")
+        q1 = self.start(tdir3, "--risk", "high", "--goal", "Ship feature")
+        run_id3 = q1["run_id"]
+        self.write_reply(q1["jobs"][0], reply_json([F("Important", "prd.md", "contract_conflict", line=2)]))
+        self.write_reply(q1["jobs"][1], PASS)
+        self.assertEqual(self.ingest(run_id3)["action"], "REVISE_PLAN")
+        prd3.write_text("# PRD\nv2\n```acceptance\npass: true\n```\n")
+        q2 = self.loop("next", "--run", run_id3, expected_rc=0)[1]
+        self.write_reply(q2["jobs"][0], reply_json([F("Important", "prd.md", "contract_conflict", line=2)], {"P1-1": {"status": "fixed"}}))
+        self.write_reply(q2["jobs"][1], PASS)
+        cq2 = self.ingest(run_id3)
+        for j, v in zip(cq2["jobs"], ("uphold", "dismiss")):
+            self.write_reply(j, json.dumps({"votes": {"P2-1": v}}))
+        self.ingest(run_id3, 20)
+        self.assertEqual(self.loop("approve", "--run", run_id3, "--target", "rework:P2-1", "--user-said", "revise", expected_rc=0)[1]["action"], "REVISE_PLAN")
+        prd3.write_text("# PRD\nv3\n```acceptance\npass: true\n```\n")
+        # Missing baseline plan snapshot must halt explicitly, never fall back to R1.
+        s2_dir = self.rt() / run_id3 / "t1" / "plan-s2"
+        saved_s2 = {p.name: p.read_bytes() for p in s2_dir.iterdir()}
+        shutil.rmtree(s2_dir)
+        self.assertEqual(self.loop("next", "--run", run_id3, expected_rc=20)[1]["reason"], "PLAN_SNAPSHOT_MISSING")
+        s2_dir.mkdir()
+        for name, data in saved_s2.items():
+            (s2_dir / name).write_bytes(data)
+        q3 = self.loop("next", "--run", run_id3, expected_rc=0)[1]
+        self.assertEqual(len(q3["jobs"]), 2)
+        for j in q3["jobs"]:
+            self.write_reply(j, reply_json(disp={"P2-1": {"status": "fixed"}}) if j["required_ids"] else PASS)
+        self.assertEqual(self.ingest(run_id3)["action"], "IMPLEMENT")
+        st3 = self.state(run_id3)["task"]
+        r_slot, c_slot = st3["p2_slots"][0], st3["p2_slots"][1]
+        self.assertEqual((st3["slots"][r_slot]["p2_round"], st3["slots"][r_slot]["p2_round_cap"]), (3, 3))
+        self.assertEqual((st3["slots"][c_slot]["p2_round"], st3["slots"][c_slot]["p2_round_cap"]), (2, 2))
+        self.assertEqual(st3["slots"][c_slot]["p2_fp"], st3["p2_credential"]["plan_fp"])
+        # P2 reentry allocates a fresh monotonic snapshot id without overwriting historical plan-s1/s2.
+        prd3.write_text("# PRD\nv4\n```acceptance\npass: true\n```\n")
+        re1 = self.loop("next", "--run", run_id3, expected_rc=0)[1]
+        self.assertEqual(re1["action"], "REVIEW")
+        self.assertTrue((self.rt() / run_id3 / "t1" / "plan-s2").is_dir())
+        self.assertGreater(self.state(run_id3)["task"]["plan_snap_seq"], 3)
+
+    def test_a1_f02b_shadowing_ignored_module_dispute_mutation_and_archive_resume_guards(self) -> None:
+        ext = Path(self._tmp.name) / "extshadow"
+        ext.mkdir()
+        (ext / "shadow_mod.py").write_text("OK = True\n")
+        self.extra_env = {"PYTHONPATH": str(ext)}
+        self.commit({".gitignore": "__pycache__/\n*.pyc\nshadow_mod.py\ngen_mod.py\n"})
+        (self.repo / "gen_mod.py").write_text("OK = True\n")
+        # (a) Newly added git-ignored shadowing module invalidates BOTH P2 base cache and candidate credential;
+        #     `dispute --check` mutating an ignored module halts instead of extending the credential.
+        tdir = self.create_task("11-25-f2s", with_design=True)
+        (self.repo / tdir / "helper_s.py").write_text("FACTOR = 1\n")
+        (self.repo / tdir / "test_acc.py").write_text(
+            "import pathlib, sys\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))\n"
+            "import app, gen_mod, helper_s, shadow_mod\n\n\n"
+            "def test_new():\n    assert gen_mod.OK and shadow_mod.OK and getattr(app, 'mul', lambda a, b: 0)(2, 3) * helper_s.FACTOR == 6\n"
+        )
+        with open(self.repo / tdir / "prd.md", "a") as fh:
+            fh.write(f"```acceptance\nred: {tdir}/test_acc.py::test_new\n```\n")
+        r1 = self.start(tdir, "--goal", "Add mul")
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Important", "prd.md", "contract_conflict", line=1)]))
+        self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
+        with open(self.repo / tdir / "prd.md", "a") as fh:
+            fh.write("\nUpdated prose.\n")
+        # Drop a new git-ignored shadow_mod.py at repo root (higher priority than PYTHONPATH extshadow): must re-run base!
+        (self.repo / "shadow_mod.py").write_text("raise RuntimeError('shadowed')\n")
+        pf = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual(pf["action"], "FIX_PREFLIGHT")
+        self.assertTrue(any("ACCEPTANCE_EXEC_ERROR_AT_BASE" in p for p in pf["problems"]), pf["problems"])
+        (self.repo / "shadow_mod.py").unlink()
+        r2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.write_reply(r2["jobs"][0], reply_json(disp={"P1-1": {"status": "fixed"}}))
+        self.assertEqual(self.ingest(run_id)["action"], "IMPLEMENT")
+        # Candidate passes, then a dispute check tries to rewrite git-ignored gen_mod.py -> halted and credential voided.
+        self.code_round(run_id, MUL_OK, reply_json([F("Important", "app.py", line=1)]), PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
+        tamper_cmd = "python3 -c \"open('gen_mod.py', 'w').write('OK = True  # mutated by dispute\\n')\""
+        tampered = self.loop("dispute", "--run", run_id, "--id", "F1-1", "--evidence", "ok", "--check", tamper_cmd, expected_rc=30)[1]
+        self.assertEqual((tampered["reason"], tampered["mutated_files"]), ("CHECK_MUTATED_WORKTREE", ["gen_mod.py"]))
+        self.assertEqual(self.state(run_id)["task"]["verification"]["status"], "failed")
+        (self.repo / "gen_mod.py").write_text("OK = True\n")
+        s2 = self.code_round(run_id, MUL_OK + "# fixed\n")
+        self.write_reply(s2["jobs"][0], reply_json(disp={"F1-1": {"status": "fixed"}}))
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        # Drop a new git-ignored shadow_mod.py AFTER snapshot passed: credential must go stale immediately.
+        (self.repo / "shadow_mod.py").write_text("OK = True\n")
+        stale = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((stale["action"], stale["reason"]), ("FIX_CHECKS", "VERIFICATION_STALE"))
+        self.assertIn("shadow_mod.py", stale["drifted_files"])
+        (self.repo / "shadow_mod.py").unlink()
+        # Legacy credential missing harness_snapshot/ignored_files must be rejected on re-check.
+        loop = load_loop_module()
+        legacy_task = json.loads(json.dumps(self.state(run_id)["task"]))
+        del legacy_task["verification"]["ignored_files"]
+        self.assertFalse(loop.credential_ok(legacy_task, self.repo))
+        # (b) Normal archive + archive/journal crash resume + real drift before resume blocked by CLOSE_GUARD_FAILED.
+        done = self.loop("finish-task", "--run", run_id, "--title", "feat: f2s", "--summary", "s", expected_rc=0)[1]
+        self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
+        self.loop("finish-run", "--run", run_id, expected_rc=0)
+        # Second task: simulate crash right after commit (stage="archive") and after archive (stage="journal").
+        tdir2 = self.create_task("11-25-f2r")
+        (self.repo / tdir2 / "helper_r.py").write_text("FACTOR = 1\n")
+        (self.repo / tdir2 / "test_acc.py").write_text(
+            "import pathlib, sys\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))\n"
+            "import app, gen_mod, helper_r\n\n\ndef test_new():\n    assert gen_mod.OK and getattr(app, 'sub', lambda a, b: 0)(5, 2) * helper_r.FACTOR == 3\n"
+        )
+        with open(self.repo / tdir2 / "prd.md", "a") as fh:
+            fh.write(f"```acceptance\nred: {tdir2}/test_acc.py::test_new\n```\n")
+        run_id2 = self.start(tdir2)["run_id"]
+        self.code_round(run_id2, MUL_OK + "def sub(a, b):\n    return a - b\n", PASS, PASS)
+        self.assertEqual(self.ingest(run_id2)["action"], "FINISH_TASK")
+        st2 = self.state(run_id2)
+        run_git(self.repo, "add", "-A")
+        run_git(self.repo, "commit", "-m", f"feat: f2r\n\ns\n\nDev-Loop-Run: {run_id2}\nDev-Loop-Task: {tdir2}\n")
+        work_sha = run_git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        st2["task"]["finish"].update(stage="archive", title="feat: f2r", summary="s", branch=st2["branch"],
+                                     work_sha=work_sha, idempotency_key="dl-f2r-resume")
+        self.state_path(run_id2).write_text(json.dumps(st2))
+        # Drift before archive resume: BOTH next and finish-task must halt with CLOSE_GUARD_FAILED.
+        (self.repo / "gen_mod.py").write_text("OK = True  # drifted before archive\n")
+        self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        self.assertIsNone(self.state(run_id2)["task"]["terminal_state"])
+        # Restore gen_mod.py -> clean archive resume succeeds to PASS; also check journal resume drift guard.
+        (self.repo / "gen_mod.py").write_text("OK = True\n")
+        # Run archive step then test journal resume drift before completing cleanly.
+        self.loop("finish-task", "--run", run_id2, expected_rc=0)
+        self.assertEqual(self.state(run_id2)["task"]["terminal_state"], "PASS")
+        # Roll back terminal_state/stage to "journal" (post-archive) to verify journal resume also blocks on drift.
+        st_j = self.state(run_id2)
+        st_j["task"]["finish"]["stage"] = "journal"
+        st_j["task"]["terminal_state"] = None
+        self.state_path(run_id2).write_text(json.dumps(st_j))
+        (self.repo / "gen_mod.py").write_text("OK = True  # drifted before journal\n")
+        self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        (self.repo / "gen_mod.py").write_text("OK = True\n")
+        self.loop("finish-task", "--run", run_id2, expected_rc=0)
+        self.assertEqual(self.state(run_id2)["task"]["terminal_state"], "PASS")
 
     def test_a1_f07_manifest_protect_and_gate_indirect_config_inside_task_dir(self) -> None:
         tdir = ".trellis/tasks/11-25-f7"
+        fake_bin = Path(self._tmp.name) / "toolchain" / "bin"
+        fake_bin.mkdir(parents=True)
+        fake_npm = fake_bin / "npm"
+        fake_npm.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, subprocess, sys\n"
+            "p = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1]) / 'package.json'\n"
+            "cmd = json.loads(p.read_text())['scripts']['test']\n"
+            "raise SystemExit(subprocess.run(['sh', '-c', cmd]).returncode)\n"
+        )
+        fake_npm.chmod(0o755)
         self.commit({
             ".devloop/manifest.json": json.dumps({
                 "schema": 1,
-                "gate": [{"name": "npm-g", "cmd": f"true || npm --prefix {tdir} test"}],
+                "gate": [{"name": "npm-abs", "cmd": f"{fake_npm} --prefix {tdir} test"}],
                 "protect": [f"{tdir}/locked.txt"],
             }),
             f"{tdir}/prd.md": "# PRD\n",
             f"{tdir}/task.json": "{}\n",
             f"{tdir}/locked.txt": "orig\n",
-            f"{tdir}/package.json": '{"scripts": {"test": "jest"}}\n',
+            f"{tdir}/package.json": '{"scripts": {"test": "python3 -c \'import app\'"}}\n',
         })
         run_id = self.start(tdir)["run_id"]
         snap = self.code_round(run_id, "x = 1\n", PASS, PASS, extra_files={
@@ -2964,11 +3118,26 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual((nd2["gate"], [d["path"] for d in nd2["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", [f"{tdir}/package.json"]))
 
     def test_a1_f08_spaced_filename_suppression_caught_end_to_end(self) -> None:
+        run_git(self.repo, "config", "diff.noprefix", "true")
         run_id = self.start(self.create_task("11-25-f8"))["run_id"]
-        self.code_round(run_id, "ok = 1\n", PASS, PASS, extra_files={"src/a b.py": "import os  # noqa\n"})
+        self.code_round(run_id, "ok = 1\n", PASS, PASS, extra_files={
+            "src/a b.py": "import os  # noqa\n",
+            "a/check.py": "import sys  # noqa: F401\n",
+        })
         nd = self.ingest(run_id, 20)
         self.assertEqual((nd["gate"], [(h["file"], h["token"]) for h in nd["suppression"]["hits"]]),
-                         ("TIER2_SUPPRESSION", [("src/a b.py", "noqa:*")]))
+                         ("TIER2_SUPPRESSION", [("a/check.py", "noqa:F401"), ("src/a b.py", "noqa:*")]))
+
+    def test_a1_f12_unquoted_glob_gate_catches_matched_test_drift(self) -> None:
+        self.commit({
+            ".gitignore": "__pycache__/\n*.pyc\n.pytest_cache/\n",
+            ".devloop/manifest.json": json.dumps({"schema": 1, "gate": [{"name": "glob-tests", "cmd": "python3 -m pytest tests/*.py"}]}),
+            "tests/test_smoke.py": "def test_ok():\n    assert True\n",
+        })
+        run_id = self.start(self.create_task("11-25-f12"))["run_id"]
+        self.code_round(run_id, "x = 1\n", PASS, PASS, extra_files={"tests/test_smoke.py": "def test_ok():\n    assert 1 == 1\n"})
+        nd = self.ingest(run_id, 20)
+        self.assertEqual((nd["gate"], [d["path"] for d in nd["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", ["tests/test_smoke.py"]))
 
     def test_a1_f11_replay_marks_missing_objects_even_with_meta_json(self) -> None:
         run_id = self.start(self.create_task("11-25-f11"))["run_id"]
@@ -3063,15 +3232,23 @@ class A1PolicyUnitTests(unittest.TestCase):
         self.assertEqual(added("a.py", "import unittest\n@unittest.skipUnlessX\ndef t(): pass\n"), {})  # exact dotted name only
         self.assertEqual(sorted(added("a.py", "f = lambda: 1  # noqa: E731, S101\n")), ["noqa:E731", "noqa:S101"])
         self.assertEqual(added("a.py", "import os  # noqa\n"), {"noqa:*": [1]})
-        self.assertEqual(added("a.py", "import os  # ruff: noqa\n"), {"noqa:*": [1]})
-        self.assertEqual(added("a.py", "import os  # flake8: noqa: F401\n"), {"noqa:F401": [1]})
-        self.assertEqual(sorted(added("a.py", "import os  # ruff: noqa: F401, E501\n")), ["noqa:E501", "noqa:F401"])
+        self.assertEqual(added("a.py", "import os  # ruff: noqa\n"), {"file-noqa:*": [1]})
+        self.assertEqual(added("a.py", "import os  # flake8: noqa: F401\n"), {"file-noqa:F401": [1]})
+        self.assertEqual(sorted(added("a.py", "import os  # ruff: noqa: F401, E501\n")), ["file-noqa:E501", "file-noqa:F401"])
+        # Widening line-level `# noqa: F401` to file-level `# ruff: noqa: F401` never nets to zero!
+        widen = sm("a.py", "import os  # noqa: F401\n", "import os  # ruff: noqa: F401\n", {1}, {1})[0]
+        self.assertEqual((widen["removed"], widen["added"]), ({"noqa:F401": [1]}, {"file-noqa:F401": [1]}))
         self.assertEqual(added("a.py", "x = 1  # type: ignore[attr-defined]\n"), {"type-ignore:attr-defined": [1]})
         self.assertEqual(added("README.md", "x  # noqa\n"), {})
         self.assertEqual(added("a.ts", "  // @ts-ignore\nconst s = '// @ts-ignore'\n"), {"ts-ignore:*": [1]})
         self.assertEqual(added("a.ts", "foo() // eslint-disable-line no-console -- legacy\nconst u = 'http://x' // fine\n"), {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "foo() // eslint-disable-next-line no-console\n"), {"eslint-disable-next-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const x = 1; /* eslint-disable */\n"), {"eslint-disable-block:*": [1]})
+        self.assertEqual(added("a.ts", "/* reason */ /* eslint-disable */\n"), {"eslint-disable-block:*": [1]})
+        self.assertEqual(added("a.ts", 'const s = "a \\" b"; // eslint-disable-line no-console\n'), {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", 'const r = /["\']/; // eslint-disable-line no-console\n'), {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const t = `\n/* eslint-disable */\n// @ts-ignore\nit.skip('fake', () => {})\n`;\n"), {})
+        self.assertEqual(added("a.ts", "const t = `a ${foo() // eslint-disable-line no-console\n}`;\n"), {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "foo(); /* eslint-disable-line no-console */\n"), {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "foo(); /* eslint-disable-next-line no-console */\n"), {"eslint-disable-next-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const y = 1; /* istanbul ignore next */\nconst z = '/* eslint-disable */'\n"), {"cov-ignore:*": [1]})
@@ -3084,10 +3261,11 @@ class A1PolicyUnitTests(unittest.TestCase):
         self.assertEqual(same["removed"], same["added"])  # editing a line that already had it nets to zero in that file
         moved = sm("b.py", "", "y = 1  # noqa: F401\n", set(), {1})[0]
         self.assertEqual(moved["added"], {"noqa:F401": [1]})  # ... but a move to another file is a new hit there
-        self.assertTrue(policy.is_blanket("noqa:*") and policy.is_blanket("test-skip:pytest.skip"))
+        self.assertTrue(policy.is_blanket("noqa:*") and policy.is_blanket("file-noqa:*") and policy.is_blanket("test-skip:pytest.skip"))
         self.assertFalse(policy.is_blanket("ts-expect-error:*") or policy.is_blanket("noqa:E731"))
         self.assertEqual(policy.hunk_lines("diff --git a/x.sql b/x.sql\n--- a/x.sql\n+++ b/x.sql\n@@ -2 +2,2 @@\n--- old comment\n+new\n+more\n"), {"x.sql": ({2}, {2, 3})})
         self.assertEqual(policy.hunk_lines("diff --git a/src/a b.py b/src/a b.py\n--- a/src/a b.py\t\n+++ b/src/a b.py\t\n@@ -1 +1 @@\n-a\n+b\n"), {"src/a b.py": ({1}, {1})})
+        self.assertEqual(policy.hunk_lines("diff --git a/src/a\x85b.py b/src/a\x85b.py\n--- a/src/a\x85b.py\n+++ b/src/a\x85b.py\n@@ -0,0 +1 @@\n+x\n"), {"src/a\x85b.py": (set(), {1})})
         self.assertEqual(policy.hunk_lines('diff --git "a/src/\\344\\270\\255.py" "b/src/\\344\\270\\255.py"\n--- "a/src/\\344\\270\\255.py"\n+++ "b/src/\\344\\270\\255.py"\n@@ -0,0 +1 @@\n+x\n'),
                          {"src/中.py": (set(), {1})})
         h = [{"file": "a", "token": "t", "net": 1}, {"file": "b", "token": "u", "net": 2}]
@@ -3111,15 +3289,21 @@ class A1PolicyUnitTests(unittest.TestCase):
         self.assertEqual(v(json.loads((SKILL_DIR / ".devloop" / "manifest.json").read_text()))[1], [])  # dev-loop's own manifest
 
     def test_u_harness_command_paths(self) -> None:
-        hcp = policy.harness_command_paths
+        hcp, hcs = policy.harness_command_paths, policy.harness_command_specs
         self.assertEqual(hcp(["/usr/bin/python3 -m py_compile app.py", "/usr/bin/python3 -m compileall -f -q scripts"]), set())
         self.assertEqual(hcp(["mypy src/core.py", "ruff check src/core.py", "python3 -c 'import app'"]), set())
         self.assertEqual(hcp(["./scripts/gate.sh app.py"]), {"scripts/gate.sh"})
         self.assertEqual(hcp(["FOO=1 python3 -u tools/check.py src/app.py"]), {"tools/check.py"})
+        self.assertEqual(hcp(["command python3 tools/check.py", "env -u DEBUG python3 tools/check2.py"]), {"tools/check.py", "tools/check2.py"})
+        self.assertEqual(hcp(["python3 tools/check.py -f custom.ini src/app.py"]), {"tools/check.py", "custom.ini"})
         self.assertEqual(hcp(["bash -euo pipefail ./scripts/run.sh && pytest -c custom.ini tests/test_smoke.py::test_a"]),
                          {"scripts/run.sh", "custom.ini", "tests/test_smoke.py"})
         self.assertEqual(hcp(["python3 -m pytest -c custom.ini tests/test_smoke.py"]), {"custom.ini", "tests/test_smoke.py"})
         self.assertEqual(hcp(["mypy --config-file custom_mypy.ini src/core.py"]), {"custom_mypy.ini"})
+        self.assertEqual(hcs(["pytest tests/*.py"]), (set(), {"tests/*.py"}))
+        self.assertEqual(hcs(["pytest -k 'test_*'"]), (set(), set()))
+        self.assertEqual(policy.command_executables(["/opt/toolchain/bin/npm --prefix t test", "env -u DEBUG /usr/bin/make -C t check"]),
+                         {"npm", "make"})
 
     def test_u_glob_split_keeps_test_globs_and_excludes_task_docs(self) -> None:
         self.assertEqual(policy.TEST_GLOBS, ["**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*"])

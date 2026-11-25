@@ -70,18 +70,71 @@ def pytest_exception_interact(node, call, report):
             "assertion": bool(exc and exc.errisinstance((AssertionError, pytest.fail.Exception)))})
 
 
+def _in_dir(path, d):
+    return path == d or path.startswith(d + os.sep)
+
+
+def _owns_mod(sp, mod_name, rf):
+    parts = mod_name.split(".")
+    base = os.path.join(sp, *parts)
+    if os.path.realpath(base + ".py") == rf or os.path.realpath(os.path.join(base, "__init__.py")) == rf:
+        return True
+    parent = os.path.realpath(os.path.join(sp, *parts[:-1])) if len(parts) > 1 else sp
+    return os.path.dirname(rf) == parent and os.path.basename(rf).split(".", 1)[0] == parts[-1]
+
+
 def pytest_sessionfinish(session, exitstatus):
     root = _root(session.config)
-    conftests, loaded = {}, {}
+    probe_dir = os.path.realpath(os.path.dirname(__file__))
+    pypath_dirs = [os.path.realpath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and os.path.isdir(p)]
+    pypath_dirs = [p for p in pypath_dirs if p != probe_dir and not _in_dir(p, root)]
+    sys_path_real = [os.path.realpath(p or root) for p in sys.path]
+    repo_sys_dirs = []
+    for rp in sys_path_real:
+        if _in_dir(rp, root) and rp not in repo_sys_dirs:
+            rel_d = "" if rp == root else _rel(rp, root)
+            if not any(part in _SKIP_DIRS for part in rel_d.split("/") if part):
+                repo_sys_dirs.append(rp)
+    conftests, loaded, external, shadow = {}, {}, {}, {}
     for plugin in session.config.pluginmanager.get_plugins():
         f = getattr(plugin, "__file__", None)
         if f and os.path.basename(f) == "conftest.py":
-            conftests[_rel(f, root)] = _sha(f)
-    for mod in list(sys.modules.values()):
+            rf = os.path.realpath(f)
+            if _in_dir(rf, root):
+                conftests[_rel(rf, root)] = _sha(rf)
+            else:
+                external[rf] = _sha(rf)
+    for mod_name, mod in list(sys.modules.items()):
         f = getattr(mod, "__file__", None)
-        if not f or not os.path.realpath(f).startswith(root + os.sep):
+        if not f:
             continue
-        rel = _rel(f, root)
-        if not any(part in _SKIP_DIRS for part in rel.split("/")):
-            loaded[rel] = _sha(f)
-    _write({"kind": "harness", "conftests": conftests, "loaded": loaded, "exitstatus": int(exitstatus)})
+        rf = os.path.realpath(f)
+        if _in_dir(rf, probe_dir):
+            continue
+        in_root = _in_dir(rf, root)
+        in_pypath = (not in_root) and any(_in_dir(rf, d) for d in pypath_dirs)
+        if in_root:
+            rel = _rel(rf, root)
+            if any(part in _SKIP_DIRS for part in rel.split("/")):
+                continue
+            loaded[rel] = _sha(rf)
+        elif in_pypath:
+            external[rf] = _sha(rf)
+        else:
+            continue
+        if not mod_name or mod_name.startswith("_"):
+            continue
+        top = mod_name.split(".", 1)[0]
+        mod_rel = mod_name.replace(".", os.sep)
+        src_idx = next((idx for idx, sp in enumerate(sys_path_real) if _owns_mod(sp, mod_name, rf)), len(sys_path_real))
+        for sp in sys_path_real[:src_idx]:
+            if sp not in repo_sys_dirs:
+                continue
+            for stem in (top, mod_rel):
+                for cand_f in (os.path.join(sp, stem + ".py"), os.path.join(sp, stem, "__init__.py")):
+                    if not os.path.exists(cand_f):
+                        crel = _rel(cand_f, root)
+                        if not any(part in _SKIP_DIRS for part in crel.split("/")):
+                            shadow[crel] = None
+    _write({"kind": "harness", "conftests": conftests, "loaded": loaded, "external": external,
+            "shadow": shadow, "exitstatus": int(exitstatus)})
