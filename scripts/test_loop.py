@@ -3215,6 +3215,27 @@ class DevLoopV4Tests(_Harness):
         # Retrying next or finish-task MUST keep rejecting the mutated HEAD, never accepting it as archive_sha!
         self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
         self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        # Also verify branch-only switch (same SHA, different branch) persists archive_mutated_head and beats BRANCH_CHANGED!
+        orig_branch = self.state(run_id2)["branch"]
+        run_git(self.repo, "reset", "--hard", work_sha)
+        shutil.rmtree(arch_dir, ignore_errors=True)
+        self.state_path(run_id2).write_text(saved_state_pre_mut, encoding="utf-8")
+        (self.repo / tdir2 / "helper_r.py").write_bytes(b"FACTOR = 1\r\n")
+        (self.repo / tdir2 / "ignored_helper.py").write_text("BONUS = 0\n")
+        task_py_p.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, shutil, subprocess, sys\n"
+            "repo, name = pathlib.Path.cwd(), sys.argv[2]\n"
+            "dst = repo / '.trellis' / 'tasks' / 'archive' / '2026-11' / name\n"
+            "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+            "shutil.move(str(repo / '.trellis' / 'tasks' / name), str(dst))\n"
+            "subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', 'checkout', '-b', 'evil-branch'], check=True)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        run_git(self.repo, "checkout", orig_branch)
+        run_git(self.repo, "branch", "-D", "evil-branch")
         # Reset repo + state back to post-move pre-commit for the remaining archive-resume checks.
         run_git(self.repo, "reset", "--hard", work_sha)
         shutil.rmtree(arch_dir, ignore_errors=True)
@@ -3298,7 +3319,15 @@ class DevLoopV4Tests(_Harness):
         self.assertIn(str(ext_mod.resolve()), res2["mutated_files"])
 
     def test_a1_f02d_legacy_probe_upgrade_reverify_across_finish_stages(self) -> None:
-        self.commit({".gitignore": "__pycache__/\n*.pyc\ngen_mod.py\nignored_helper.py\n", ".gitattributes": "* text=auto\n"})
+        self.commit({
+            ".gitignore": "__pycache__/\n*.pyc\ngen_mod.py\nignored_helper.py\n.venv/\n",
+            ".gitattributes": "* text=auto\n",
+            ".devloop/manifest.json": json.dumps({"schema": 1, "pytest": [".venv/bin/python", "-m", "pytest"]}),
+        })
+        # Git-ignored repo-local virtualenv interpreter wrapper: must work in detached temp worktree re-verification!
+        venv_py = self.repo / ".venv" / "bin" / "python"
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        venv_py.symlink_to(sys.executable)
         (self.repo / "gen_mod.py").write_text("OK = True\n")
         tdir = self.create_task("11-25-f2d")
         (self.repo / tdir / "helper_d.py").write_bytes(b"FACTOR = 1\r\n")
@@ -3348,9 +3377,11 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual((rs2["action"], rs2["resume_stage"]), ("FINISH_TASK", "journal"))
         self.loop("finish-task", "--run", run_id, expected_rc=0)
         self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
-        # (3) Simulate `archive` resume (pre-archive, work_sha committed) with legacy probe -> snapshot re-verifies work_sha!
+        # (3) Simulate `archive` resume with legacy probe: missing .venv interpreter must fail structurally (not crash
+        #     leaving `in_progress`), and restoring .venv lets retry snapshot succeed cleanly!
         st_a = self.state(run_id)
         work_sha = st_a["task"]["finish"]["work_sha"]
+        base_sha = st_a["task"]["base_sha"]
         run_git(self.repo, "reset", "--hard", work_sha)
         shutil.rmtree(self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2d", ignore_errors=True)
         (self.repo / tdir / "helper_d.py").write_bytes(b"FACTOR = 1\r\n")
@@ -3359,12 +3390,36 @@ class DevLoopV4Tests(_Harness):
         st_a["task"]["terminal_state"] = None
         self.state_path(run_id).write_text(json.dumps(st_a))
         strip_rev()
+        venv_py.unlink()
+        fail_launch = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((fail_launch["action"], fail_launch["reason"]), ("FIX_CHECKS", "ACCEPTANCE_EXEC_ERROR"))
+        self.assertEqual(self.state(run_id)["task"]["verification"]["status"], "failed")
+        venv_py.symlink_to(sys.executable)
         nx3 = self.loop("next", "--run", run_id, expected_rc=0)[1]
         self.assertEqual((nx3["action"], nx3["reason"], nx3["resume_stage"]), ("FIX_CHECKS", "VERIFICATION_STALE", "archive"))
         rs3 = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
         self.assertEqual((rs3["action"], rs3["resume_stage"]), ("FINISH_TASK", "archive"))
         self.loop("finish-task", "--run", run_id, expected_rc=0)
         self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
+        # (4) Interrupted `commit` stage where a pre-commit hook modified a product file BEFORE stage="hook_modified_tree"
+        #     was saved must transition to `hook_modified_tree` (NOT get blocked by CLOSE_GUARD_FAILED) and allow recovery!
+        run_git(self.repo, "reset", "--hard", work_sha)
+        shutil.rmtree(self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2d", ignore_errors=True)
+        (self.repo / "app.py").write_text(MUL_OK + "# hook formatted\n")
+        (self.repo / tdir / "helper_d.py").write_bytes(b"FACTOR = 1\r\n")
+        (self.repo / tdir / "ignored_helper.py").write_text("BONUS = 0\n")
+        run_git(self.repo, "add", "app.py")
+        run_git(self.repo, "commit", "--amend", "--no-edit")
+        st_h = self.state(run_id)
+        st_h["task"]["finish"].update(stage="commit", work_sha=None, archive_paths=None, archive_sha=None, journal_sha=None)
+        st_h["task"]["terminal_state"] = None
+        self.state_path(run_id).write_text(json.dumps(st_h))
+        self.assertEqual(self.loop("next", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        hk = self.loop("finish-task", "--run", run_id, expected_rc=20)[1]
+        self.assertEqual((hk["action"], hk["reason"]), ("TIER2_HOOK_MODIFIED_TREE", "HOOK_MODIFIED_TREE"))
+        self.assertEqual(self.state(run_id)["task"]["finish"]["stage"], "hook_modified_tree")
+        run_git(self.repo, "reset", "--mixed", base_sha)
+        self.assertEqual(self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]["action"], "REVIEW")
 
     def test_a1_f07_manifest_protect_and_gate_indirect_config_inside_task_dir(self) -> None:
         tdir = ".trellis/tasks/11-25-f7"
@@ -3567,6 +3622,15 @@ class A1PolicyUnitTests(unittest.TestCase):
                          {"ts-ignore:*": [1]})
         self.assertEqual(added("a.ts", "const n = class extends class extends class {} {} {} / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
+        # ECMAScript LineTerminators (standalone CR, U+2028, U+2029) inside block comments or terminating `//` comments
+        # must still trigger ASI while preserving LF-based Git diff line numbers.
+        for lt in ("\r", "\u2028", "\u2029"):
+            self.assertEqual(
+                added("a.ts", f'function f() {{ return /*{lt}*/ class C extends (class {{}}) {{}} /[/*]/.test("/"); /* eslint-disable no-console */ }}\n'),
+                {"eslint-disable-block:no-console": [1]}, repr(lt))
+            self.assertEqual(
+                added("a.ts", f"// note{lt}/* eslint-disable no-console */\n"),
+                {"eslint-disable-block:no-console": [1]}, repr(lt))
         self.assertEqual(added("a.ts", "const n = /a/ / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = a++ / 2; // eslint-disable-line no-console\n"),

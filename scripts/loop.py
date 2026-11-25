@@ -738,10 +738,15 @@ def collect_watched_harness(repo: Path, task: dict[str, Any]) -> tuple[dict[str,
 def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], adir: Path, expect_tree: str,
                phase: str = "candidate", acc_files: dict[str, Any] | None = None,
                watched: tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]] | None = None,
-               expect_head: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+               expect_head: str | None = None, origin_repo: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Run every item; after EACH one (whatever its rc) branch, snapshot tree, and dynamic/ignored/external harness files must be unchanged."""
     task = state["task"]
     runner = list((task.get("manifest") or {}).get("pytest") or policy.DEFAULT_PYTEST)
+    if (origin_repo is not None and runner and not os.path.isabs(runner[0])
+            and ("/" in runner[0] or "\\" in runner[0])
+            and not (repo / runner[0]).exists() and (origin_repo / runner[0]).exists()):
+        # Preserve symlink path (no `.resolve()`) so virtualenv interpreters still locate pyvenv.cfg.
+        runner[0] = os.path.abspath(str(origin_repo / runner[0]))
     ign_before, repo_before, ext_before = (
         (dict(watched[0]), dict(watched[1]), dict(watched[2])) if watched is not None else collect_watched_harness(repo, task)
     )
@@ -762,6 +767,8 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
             rc, out, er = r.returncode, r.stdout, r.stderr
         except subprocess.TimeoutExpired:
             rc, out, er = 124, "", f"Timed out after {CHECK_TIMEOUT_S}s"
+        except OSError as e:
+            rc, out, er = 127, "", f"Failed to launch check command: {e}"
         dur = round(time.monotonic() - t0, 2)
         log = adir / f"{i}.log"
         atomic_write(log, f"$ {it['cmd']} (rc={rc}, {dur}s)\n{out}\n{er}\n")
@@ -935,6 +942,19 @@ def find_finish_work_sha(repo: Path, state: dict[str, Any]) -> str | None:
         )
         return found or None
     return None
+
+
+def commit_hook_modified_tree(repo: Path, state: dict[str, Any], work_sha: str | None) -> str | None:
+    """When resuming `commit` after a work commit whose hook modified the tree, return its committed_tree."""
+    task = state["task"]
+    if not work_sha or task["finish"].get("stage") != "commit":
+        return None
+    if git_out(repo, "rev-parse", f"{work_sha}^") != task["base_sha"]:
+        return None
+    if run_cmd(["git", "merge-base", "--is-ancestor", work_sha, "HEAD"], cwd=repo).returncode != 0:
+        return None
+    ctree = git_out(repo, "rev-parse", f"{work_sha}^{{tree}}")
+    return ctree if ctree and ctree != task["candidate_tree"] else None
 
 
 def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = None,
@@ -2485,6 +2505,8 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
         }, EXIT_TAMPERED
     if fin["stage"] in ("commit", "archive", "journal"):
         wsha = find_finish_work_sha(repo, state)
+        if fin["stage"] == "commit" and commit_hook_modified_tree(repo, state, wsha):
+            return {"status": "OK", "action": "FINISH_TASK", "run_id": run_id, "resume_stage": "commit"}, EXIT_OK
         if rev2(state) and (probs := close_guard(repo, state, work_sha=wsha)):
             if (fin.get("legacy_probe_reverify") and not close_guard(repo, state, work_sha=wsha, skip_verification=True)) or (
                     not close_guard(repo, state, work_sha=wsha, allow_legacy_probe=True)):
@@ -3136,7 +3158,7 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
                     dict(watched_before[2]),
                 )
                 results, problem = run_checks(wt, state, required, adir, cand, "candidate", acc.get("files"),
-                                              watched=wt_watched, expect_head=wsha)
+                                              watched=wt_watched, expect_head=wsha, origin_repo=repo)
                 new_hsnap = harness_snapshot_files(wt, acc, results)
                 new_ign = mapped_ign
                 new_har = harness_state(wt, state, cand, results)
@@ -3714,6 +3736,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
         if state["pause"].get("active"):
             halt("RUN_IS_PAUSED")
         task, fin = state["task"], state["task"]["finish"]
+        if fin["stage"] == "archive_mutated_head":
+            emit(*route(repo, state))
         if git_out(repo, "rev-parse", "--abbrev-ref", "HEAD") != state["branch"]:
             halt("BRANCH_CHANGED")
         if fin["stage"] == "done":
@@ -3731,9 +3755,9 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
 
         if fin["stage"] == "commit":
             work_sha = find_finish_work_sha(repo, state) or ""
-            # OBL-A1-3: also on a resumed `commit` stage (crash after commit, before the state save) the full
-            # close guard re-runs; an existing commit must further sit on base_sha with the candidate tree (below).
-            if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha or None)):
+            # OBL-A1-3: on resumed `commit`, let an existing hook-modified commit reach the hook_modified_tree
+            # transition below; when tree matches (or no commit yet), run the full close guard first.
+            if rev2(state) and not commit_hook_modified_tree(repo, state, work_sha or None) and (probs := close_guard(repo, state, work_sha=work_sha or None)):
                 halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha or None)
             if not work_sha:
                 reuse_index = False

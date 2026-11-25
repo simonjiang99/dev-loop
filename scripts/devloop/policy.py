@@ -1171,6 +1171,8 @@ _JS_CTRL_PAREN_KW = {"if", "while", "for", "with", "switch", "catch"}
 _JS_BLOCK_KW = {"else", "do", "try", "finally", "catch", "static"}
 _JS_EXPR_OP = set("([,=!?&|~^+-*%<>/") | {"${", "??"}
 _JS_EXPR_KW = {"return", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "case", "extends"}
+_JS_LT_RX = re.compile(r"[\n\r\u2028\u2029]")
+_JS_NON_LF_LT_RX = re.compile(r"[\r\u2028\u2029]")
 
 
 def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
@@ -1211,13 +1213,17 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 seen_nl = True
                 line_start_state[ln] = "code"
                 i += 1
-            elif ch in " \t\r":
+            elif ch in ("\r", "\u2028", "\u2029"):
+                seen_nl = True
+                if ch != "\r" or i + 1 >= n or text[i + 1] != "\n":
+                    line_has_code = False
+                i += 1
+            elif ch in " \t":
                 i += 1
             elif ch == "/" and i + 1 < n and text[i + 1] == "/":
-                end = text.find("\n", i + 2)
-                if end == -1:
-                    end = n
-                body = text[i + 2:end].rstrip("\r")
+                m_end = _JS_LT_RX.search(text, i + 2)
+                end = m_end.start() if m_end else n
+                body = text[i + 2:end]
                 if ln in shortcut_lines and not line_has_code:
                     line_comments.append((ln, "//" + body))
                 for tok in _js_comment_tokens(body.strip(), is_block=False, line_start=not line_has_code):
@@ -1231,12 +1237,13 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     cur_ln = start_ln + off
                     if off > 0:
                         line_start_state[cur_ln] = "block"
-                    cleaned = seg.rstrip("\r").lstrip("* \t").strip()
-                    for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
-                        toks.setdefault(tok, []).append(cur_ln)
+                    for sub_i, sub in enumerate(_JS_NON_LF_LT_RX.split(seg.rstrip("\r"))):
+                        cleaned = sub.lstrip("* \t").strip()
+                        for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or sub_i > 0 or not start_has_code)):
+                            toks.setdefault(tok, []).append(cur_ln)
                 nl_cnt = raw.count("\n")
                 ln = start_ln + nl_cnt
-                if nl_cnt > 0:
+                if nl_cnt > 0 or _JS_NON_LF_LT_RX.search(raw):
                     line_has_code = False
                     seen_nl = True
                 i = (end + 2) if end != -1 else n
