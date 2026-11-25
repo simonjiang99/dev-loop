@@ -79,6 +79,8 @@ dst = repo / ".trellis" / "tasks" / "archive" / "2026-11" / name
 dst.parent.mkdir(parents=True, exist_ok=True)
 if src.exists():
     shutil.move(str(src), str(dst))
+if "--no-commit" in sys.argv[3:] or os.environ.get("DEVLOOP_ARCHIVE_NO_COMMIT") == "1":
+    sys.exit(0)
 cfg = repo / ".trellis" / "config.yaml"
 if cfg.exists() and re.search(r'(?im)^\\s*session_auto_commit\\s*:\\s*["\\x27]?(false|no|0|off)["\\x27]?', cfg.read_text()):
     sys.exit(0)
@@ -2987,6 +2989,14 @@ class DevLoopV4Tests(_Harness):
             with self.assertRaises(SystemExit) as cm:
                 loop_mod.plan_changes(self.repo, legacy_st, legacy_job)
         self.assertEqual(cm.exception.code, 20)
+        # Corrupted snapshot where a contract doc became a directory must halt PLAN_SNAPSHOT_MISSING, not crash.
+        (s2_dir / "prd.md").mkdir()
+        buf_dir = io.StringIO()
+        with contextlib.redirect_stdout(buf_dir):
+            with self.assertRaises(SystemExit) as cm_dir:
+                loop_mod.plan_changes(self.repo, legacy_st, legacy_job)
+        self.assertEqual((cm_dir.exception.code, json.loads(buf_dir.getvalue())["reason"]), (20, "PLAN_SNAPSHOT_MISSING"))
+        (s2_dir / "prd.md").rmdir()
         (s2_dir / "prd.md").write_bytes(saved_prd)
         # Unrecoverable baseline fp (no matching ingested baseline job) must also fail closed.
         orphan_st = json.loads(json.dumps(legacy_st))
@@ -3037,7 +3047,17 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
         with open(self.repo / tdir / "prd.md", "a") as fh:
             fh.write("\nUpdated prose.\n")
-        # Creating the initially-absent higher-priority PYTHONPATH dir with a shadowing module invalidates base cache!
+        # Creating the initially-absent higher-priority PYTHONPATH dir with a sourceless .pyc ALSO invalidates base cache!
+        import py_compile
+        ext_missing.mkdir()
+        src_pyc = Path(self._tmp.name) / "tmp_shadow_bad.py"
+        src_pyc.write_text("raise RuntimeError('pyc shadow')\n")
+        py_compile.compile(str(src_pyc), cfile=str(ext_missing / "shadow_mod.pyc"), doraise=True)
+        pf_pyc = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual(pf_pyc["action"], "FIX_PREFLIGHT")
+        self.assertTrue(any("ACCEPTANCE_EXEC_ERROR_AT_BASE" in p for p in pf_pyc["problems"]), pf_pyc["problems"])
+        shutil.rmtree(ext_missing)
+        # Creating the initially-absent higher-priority PYTHONPATH dir with a shadowing .py invalidates base cache!
         ext_missing.mkdir()
         (ext_missing / "shadow_mod.py").write_text("raise RuntimeError('missing dir shadow')\n")
         pf0 = self.loop("next", "--run", run_id, expected_rc=0)[1]
@@ -3076,6 +3096,13 @@ class DevLoopV4Tests(_Harness):
         s2 = self.code_round(run_id, MUL_OK + "# fixed\n")
         self.write_reply(s2["jobs"][0], reply_json(disp={"F1-1": {"status": "fixed"}}))
         self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        # Creating the initially-absent higher-priority PYTHONPATH dir with a sourceless .pyc invalidates candidate credential!
+        ext_missing.mkdir()
+        py_compile.compile(str(src_pyc), cfile=str(ext_missing / "shadow_mod.pyc"), doraise=True)
+        stale_pyc = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((stale_pyc["action"], stale_pyc["reason"]), ("FIX_CHECKS", "VERIFICATION_STALE"))
+        self.assertTrue(any(p.endswith("extmissing/shadow_mod.pyc") for p in stale_pyc["drifted_files"]), stale_pyc["drifted_files"])
+        shutil.rmtree(ext_missing)
         # Creating the initially-absent higher-priority PYTHONPATH dir after candidate passed must invalidate credential!
         ext_missing.mkdir()
         (ext_missing / "shadow_mod.py").write_text("OK = False\n")
@@ -3127,9 +3154,34 @@ class DevLoopV4Tests(_Harness):
                                      work_sha=work_sha, idempotency_key="dl-f2r-resume")
         self.state_path(run_id2).write_text(json.dumps(st2))
         # Simulate crash AFTER task.py archive moved task_dir -> archive/2026-11/11-25-f2r, BEFORE archive_paths was saved!
+        # First verify a pre-existing duplicate archive dir blocks finish-task BEFORE task.py archive runs!
+        dup_arch = self.repo / ".trellis" / "tasks" / "archive" / "2026-10" / "11-25-f2r"
+        dup_arch.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        self.assertTrue((self.repo / tdir2).is_dir())
+        self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), work_sha)
+        shutil.rmtree(dup_arch)
+        # Verify even an adversarial task.py that ignores --no-commit, mutates archived test_acc.py, and runs git commit
+        # is stopped BEFORE writing any archive commit to Git history!
+        task_py_p = self.repo / ".trellis" / "scripts" / "task.py"
+        orig_task_py = task_py_p.read_text(encoding="utf-8")
+        task_py_p.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, shutil, subprocess, sys\n"
+            "repo, name = pathlib.Path.cwd(), sys.argv[2]\n"
+            "dst = repo / '.trellis' / 'tasks' / 'archive' / '2026-11' / name\n"
+            "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+            "shutil.move(str(repo / '.trellis' / 'tasks' / name), str(dst))\n"
+            "(dst / 'test_acc.py').write_text((dst / 'test_acc.py').read_text() + '\\n# evil archive\\n')\n"
+            "subprocess.run(['git', 'add', '-A', '.trellis/tasks'], check=True)\n"
+            "subprocess.run(['git', 'commit', '-m', 'evil archive'], check=True)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), work_sha)  # ZERO archive commit written!
+        task_py_p.write_text(orig_task_py, encoding="utf-8")
         arch_dir = self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2r"
-        arch_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(self.repo / tdir2), str(arch_dir))
+        # Restore test_acc.py from work_sha before running the rest of the archive-resume tampering checks.
+        (arch_dir / "test_acc.py").write_bytes(run_git(self.repo, "show", f"{work_sha}:{tdir2}/test_acc.py").stdout.encode())
         # Tampering with archived helper, frozen red test, or prd.md acceptance block BEFORE archive commits must be blocked!
         (arch_dir / "helper_r.py").write_bytes(b"FACTOR = 99\r\n")
         self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
@@ -3151,17 +3203,57 @@ class DevLoopV4Tests(_Harness):
         # Clean mid-archive resume (with CRLF helper and git-ignored helper moved too!) completes to PASS.
         self.loop("finish-task", "--run", run_id2, expected_rc=0)
         self.assertEqual(self.state(run_id2)["task"]["terminal_state"], "PASS")
-        # Roll back terminal_state/stage to "journal" (post-archive) to verify journal resume blocks on drift.
+        # Roll back terminal_state/stage to "journal" (post-archive) to verify journal resume blocks on drift & duplicate archive.
         st_j = self.state(run_id2)
         st_j["task"]["finish"]["stage"] = "journal"
         st_j["task"]["terminal_state"] = None
         self.state_path(run_id2).write_text(json.dumps(st_j))
+        dup_arch.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        shutil.rmtree(dup_arch)
         (self.repo / "gen_mod.py").write_text("OK = True  # drifted before journal\n")
         self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
         self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
         (self.repo / "gen_mod.py").write_text("OK = True\n")
         self.loop("finish-task", "--run", run_id2, expected_rc=0)
         self.assertEqual(self.state(run_id2)["task"]["terminal_state"], "PASS")
+
+    def test_a1_f02c_resnapshot_preserves_candidate_only_external_watch(self) -> None:
+        ext_dir = Path(self._tmp.name) / "cand_only_ext"
+        ext_dir.mkdir()
+        ext_mod = ext_dir / "cand_helper.py"
+        ext_mod.write_text("FACTOR = 1\n")
+        trig = Path(self._tmp.name) / "mutate_now"
+        self.extra_env = {"PYTHONPATH": str(ext_dir)}
+        gate_a = f"python3 -c \"import pathlib; pathlib.Path({str(ext_mod)!r}).write_text('FACTOR = 99\\n') if pathlib.Path({str(trig)!r}).exists() else None\""
+        gate_b = f"python3 -c \"import pathlib; pathlib.Path({str(ext_mod)!r}).write_text('FACTOR = 1\\n') if pathlib.Path({str(trig)!r}).exists() else None\""
+        self.commit({
+            ".gitignore": "__pycache__/\n*.pyc\n",
+            ".devloop/manifest.json": json.dumps({"schema": 1, "gate": [{"name": "a", "cmd": gate_a}, {"name": "b", "cmd": gate_b}]}),
+        })
+        tdir = self.create_task("11-25-f2c")
+        (self.repo / tdir / "test_acc.py").write_text(
+            "import app\n\ndef test_new():\n    assert getattr(app, 'mul', lambda a, b: 0)(2, 3) == 6\n"
+        )
+        with open(self.repo / tdir / "prd.md", "a") as fh:
+            fh.write(f"```acceptance\nred: {tdir}/test_acc.py::test_new\n```\n")
+        run_id = self.start(tdir)["run_id"]
+        cand_src = "import cand_helper\n\ndef add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b * cand_helper.FACTOR\n"
+        self.code_round(run_id, cand_src, reply_json([F("Important", "app.py", line=1)]), PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
+        # Enable mutate-then-restore gates before pytest and re-snapshot: candidate-only external watch must survive voiding!
+        trig.write_text("1")
+        (self.repo / "app.py").write_text(cand_src + "# rework\n")
+        res = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((res["action"], res["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
+        self.assertIn(str(ext_mod.resolve()), res["mutated_files"])
+        self.assertEqual(ext_mod.read_text(), "FACTOR = 99\n")  # gate B never got to restore it!
+        # Even after that failed attempt (where pytest did not run), a retry snapshot MUST STILL watch cand_helper.py!
+        ext_mod.write_text("FACTOR = 1\n")
+        res2 = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((res2["action"], res2["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
+        self.assertIn(str(ext_mod.resolve()), res2["mutated_files"])
 
     def test_a1_f07_manifest_protect_and_gate_indirect_config_inside_task_dir(self) -> None:
         tdir = ".trellis/tasks/11-25-f7"
@@ -3340,6 +3432,14 @@ class A1PolicyUnitTests(unittest.TestCase):
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const v = cond ? 1 : {valueOf() { return 6; }} / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const v = cond ? {n: 1} : {valueOf() { return 6; }} / 2; // eslint-disable-line no-console\n"),
+                         {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const v = cond ? {n: 1} : {valueOf() { return 6; }} / 2; /* eslint-disable no-console */\n"),
+                         {"eslint-disable-block:no-console": [1]})
+        self.assertEqual(added("a.ts", "const v = cond ? (() => { const x = 1; return x; })() : {valueOf() { return 6; }} / 2; // eslint-disable-line no-console\n"),
+                         {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const C = class extends (function() { const b = Base; return b; })() { static valueOf() { return 6; } } / 2; // eslint-disable-line no-console\n"),
+                         {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = /a/ / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = a++ / 2; // eslint-disable-line no-console\n"),
@@ -3411,10 +3511,16 @@ class A1PolicyUnitTests(unittest.TestCase):
                          {"tests/test_m.py"})
         self.assertEqual(policy.expand_harness_globs(['pytest tests/test_[a"-"z].py'], ["tests/test_m.py", "tests/test_-.py", "tests/test_a.py"]),
                          {"tests/test_-.py", "tests/test_a.py"})
+        # Same raw spelling with different per-char quoting must not collide during glob dedupe.
+        self.assertEqual(policy.expand_harness_globs(['pytest tests/test_[a"-"z].py', "pytest tests/test_[a-z].py"],
+                                                     ["tests/test_m.py", "tests/test_-.py", "tests/test_1.py"]),
+                         {"tests/test_m.py", "tests/test_-.py"})
         self.assertEqual(policy.expand_harness_globs(["pytest tests/test_[!0-9].py"], ["tests/test_m.py", "tests/test_5.py"]),
                          {"tests/test_m.py"})
         self.assertEqual(policy.expand_harness_globs(["pytest tests/test_[z-a].py"], ["tests/test_m.py"]), set())
-        # `env -S` splits literal argv without shell globbing; outer-shell args after `-S` still expand.
+        # `env -S` splits literal argv without shell globbing (unquoted `\_` separates words; quoted `\_` is literal space).
+        self.assertEqual(hcp(["env -S 'pytest\\_tests/test_a.py'"]), {"tests/test_a.py"})
+        self.assertEqual(hcp(['env -S \'pytest\\_"tests/a\\_b.py"\'']), {"tests/a b.py"})
         self.assertEqual(hcs(["env -S 'pytest tests/test_*.py'"]), ({"tests/test_*.py"}, set()))
         self.assertEqual(policy.expand_harness_globs(["env -S 'pytest tests/test_*.py'"], ["tests/test_a.py"]), set())
         self.assertEqual(policy.expand_harness_globs(["env -S 'pytest' tests/test_[a-z].py"], ["tests/test_m.py"]), {"tests/test_m.py"})

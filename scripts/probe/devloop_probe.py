@@ -5,11 +5,13 @@ Writes JSON lines to $DEVLOOP_ARTIFACT_DIR/pytest-probe.jsonl. Must stay Python 
 """
 
 import hashlib
+import importlib.machinery
 import json
 import os
 import sys
 
 _SKIP_DIRS = (".venv", "venv", "site-packages", "node_modules")
+_ALL_SUFFIXES = tuple(importlib.machinery.all_suffixes())
 
 
 def _write(rec):
@@ -77,7 +79,7 @@ def _in_dir(path, d):
 def _owns_mod(sp, mod_name, rf):
     parts = mod_name.split(".")
     base = os.path.join(sp, *parts)
-    if os.path.realpath(base + ".py") == rf or os.path.realpath(os.path.join(base, "__init__.py")) == rf:
+    if any(os.path.realpath(base + suf) == rf or os.path.realpath(os.path.join(base, "__init__" + suf)) == rf for suf in _ALL_SUFFIXES):
         return True
     parent = os.path.realpath(os.path.join(sp, *parts[:-1])) if len(parts) > 1 else sp
     return os.path.dirname(rf) == parent and os.path.basename(rf).split(".", 1)[0] == parts[-1]
@@ -139,14 +141,15 @@ def pytest_sessionfinish(session, exitstatus):
                 continue
             if in_ext_sp and not os.path.exists(sp):
                 ext_shadow[sp] = None
-            for stem in (top, mod_rel):
-                for cand_f in (os.path.join(sp, stem + ".py"), os.path.join(sp, stem, "__init__.py")):
-                    if not os.path.exists(cand_f):
-                        if in_repo_sp:
-                            crel = _rel(cand_f, root)
-                            if not any(part in _SKIP_DIRS for part in crel.split("/")):
-                                shadow[crel] = None
-                        else:
-                            ext_shadow[os.path.realpath(cand_f)] = None
+            for stem in dict.fromkeys((top, mod_rel)):
+                for suf in _ALL_SUFFIXES:
+                    for cand_f in (os.path.join(sp, stem + suf), os.path.join(sp, stem, "__init__" + suf)):
+                        if not os.path.exists(cand_f):
+                            if in_repo_sp:
+                                crel = _rel(cand_f, root)
+                                if not any(part in _SKIP_DIRS for part in crel.split("/")):
+                                    shadow[crel] = None
+                            else:
+                                ext_shadow[os.path.realpath(cand_f)] = None
     _write({"kind": "harness", "conftests": conftests, "loaded": loaded, "external": external,
             "shadow": shadow, "ext_shadow": ext_shadow, "exitstatus": int(exitstatus)})

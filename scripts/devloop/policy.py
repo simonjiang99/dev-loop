@@ -250,8 +250,13 @@ def _env_split_string(s: str) -> list[list[tuple[str, bool]]]:
                 break
             elif ch == "\\" and i + 1 < n:
                 nx = s[i + 1]
-                buf.append(({"t": "\t", "n": "\n", "r": "\r", "_": " "}.get(nx, nx), True))
-                in_word = True
+                if nx == "_":
+                    if in_word:
+                        toks.append(buf)
+                        buf, in_word = [], False
+                else:
+                    buf.append(({"t": "\t", "n": "\n", "r": "\r"}.get(nx, nx), True))
+                    in_word = True
                 i += 2
             elif ch in ("'", '"'):
                 quote, in_word = ch, True
@@ -497,18 +502,19 @@ def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
     return re.compile("".join(out))
 
 
-def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[str, str], tuple[re.Pattern[str], str]]]:
+def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[tuple[tuple[str, bool], ...], str], tuple[str, re.Pattern[str], str]]]:
     exact: set[str] = set()
-    globs: dict[tuple[str, str], tuple[re.Pattern[str], str]] = {}
+    globs: dict[tuple[tuple[tuple[str, bool], ...], str], tuple[str, re.Pattern[str], str]] = {}
     harness_or_test = HARNESS_GLOBS + TEST_GLOBS
 
     def add_tok(tok: list[tuple[str, bool]], cwd: str) -> None:
         raw = _tok_str(tok)
         btok = _tok_base(tok)
         if _tok_has_unquoted_glob(btok):
-            # Outer shell expands unquoted globs in the caller directory BEFORE `env -C` chdirs.
+            # Outer shell expands unquoted globs in the caller directory BEFORE `env -C` chdirs;
+            # dedupe key keeps per-char quoting so `[a"-"z]` and `[a-z]` never collide.
             if caller_p := _repo_rel(raw, ""):
-                globs.setdefault((caller_p, cwd), (_shell_glob_to_rx(btok), cwd))
+                globs.setdefault((tuple(btok), cwd), (caller_p, _shell_glob_to_rx(btok), cwd))
         elif p := _repo_rel(raw, cwd):
             exact.add(p)
 
@@ -607,7 +613,7 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[
 def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
     """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by gate commands."""
     exact, globs = _collect_harness_specs(checks)
-    return exact, {_repo_rel(cp, cwd) or cp for cp, cwd in globs}
+    return exact, {_repo_rel(cp, cwd) or cp for cp, _, cwd in globs.values()}
 
 
 def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str]) -> set[str]:
@@ -618,7 +624,7 @@ def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str]) -> se
         return set()
     blobs = list(base_blobs)
     out: set[str] = set()
-    for rx, cwd in globs.values():
+    for _, rx, cwd in globs.values():
         for p in blobs:
             if rx.match(p):
                 if resolved := _repo_rel(p, cwd):
@@ -1177,9 +1183,9 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
     brace_stack: list[str] = []   # "stmt" | "expr" | "tmpl"
     paren_stack: list[str] = []   # "ctrl" | "stmt_fn" | "expr_fn" | "expr"
     bracket_depth = 0
-    ternary_depth = 0
+    ternary_stack: list[int] = [0]
     pending_fn: str | None = None
-    pending_class: str | None = None
+    pending_class: tuple[str, int] | None = None
     async_expr = False
     colon_is_stmt = False
     seen_nl = False
@@ -1271,14 +1277,14 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 while k < n and text[k] in " \t\r\n":
                     k += 1
                 if k < n and text[k] not in (")", ",", ";", "}", "]"):
-                    ternary_depth += 1
+                    ternary_stack[-1] += 1
                 last_tok = "?"
                 i += 1
             elif ch == ":":
                 line_has_code, seen_nl = True, False
                 pending_fn = None
-                if ternary_depth > 0:
-                    ternary_depth -= 1
+                if ternary_stack[-1] > 0:
+                    ternary_stack[-1] -= 1
                     colon_is_stmt = False
                 else:
                     colon_is_stmt = (not paren_stack and bracket_depth == 0
@@ -1293,30 +1299,36 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     paren_stack.append("ctrl")
                 else:
                     paren_stack.append("expr")
+                ternary_stack.append(0)
                 line_has_code, seen_nl = True, False
                 last_tok = "("
                 i += 1
             elif ch == ")":
                 pk = paren_stack.pop() if paren_stack else "expr"
+                if len(ternary_stack) > 1:
+                    ternary_stack.pop()
                 line_has_code, seen_nl = True, False
                 pending_fn = None
                 last_tok = ")stmt" if pk == "ctrl" else ")fnexpr" if pk == "expr_fn" else ")fndecl" if pk == "stmt_fn" else ")"
                 i += 1
             elif ch == "[":
                 bracket_depth += 1
+                ternary_stack.append(0)
                 line_has_code, seen_nl = True, False
                 pending_fn = None
                 last_tok = "["
                 i += 1
             elif ch == "]":
                 bracket_depth = max(0, bracket_depth - 1)
+                if len(ternary_stack) > 1:
+                    ternary_stack.pop()
                 line_has_code, seen_nl = True, False
                 pending_fn = None
                 last_tok = "]"
                 i += 1
             elif ch == "{":
-                if pending_class is not None:
-                    bkind = pending_class
+                if pending_class is not None and pending_class[1] == len(ternary_stack):
+                    bkind = pending_class[0]
                     pending_class = None
                 elif last_tok in ("", ";", "}stmt", ")stmt", ")fndecl", "=>") or last_tok in _JS_BLOCK_KW:
                     bkind = "stmt"
@@ -1336,14 +1348,18 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 else:
                     bkind = "expr"
                 brace_stack.append(bkind)
+                ternary_stack.append(0)
                 pending_fn = None
                 line_has_code, seen_nl = True, False
                 last_tok = "{"
                 i += 1
             elif ch == "}":
                 bkind = brace_stack.pop() if brace_stack else "stmt"
+                if len(ternary_stack) > 1:
+                    ternary_stack.pop()
                 pending_fn = None
-                pending_class = None
+                if pending_class is not None and pending_class[1] > len(ternary_stack):
+                    pending_class = None
                 line_has_code, seen_nl = True, False
                 if bkind == "tmpl":
                     state = "tmpl"
@@ -1375,7 +1391,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                         is_expr = async_expr if (last_tok == "async" and not seen_nl) else _in_expr()
                         pending_fn = "expr_fn" if is_expr else "stmt_fn"
                     elif word == "class":
-                        pending_class = "expr" if _in_expr() else "stmt"
+                        pending_class = ("expr" if _in_expr() else "stmt", len(ternary_stack))
                         pending_fn = None
                     elif pending_fn is not None and last_tok not in ("function", "*"):
                         pending_fn = None
@@ -1385,8 +1401,9 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
             else:
                 if ch == ";":
                     pending_fn = None
-                    pending_class = None
-                    ternary_depth = 0
+                    if pending_class is not None and pending_class[1] == len(ternary_stack):
+                        pending_class = None
+                    ternary_stack[-1] = 0
                 elif ch != "*":
                     pending_fn = None
                 line_has_code, seen_nl = True, False
@@ -1423,6 +1440,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 1
             elif ch == "$" and i + 1 < n and text[i + 1] == "{":
                 brace_stack.append("tmpl")
+                ternary_stack.append(0)
                 state = "code"
                 seen_nl = False
                 last_tok = "${"

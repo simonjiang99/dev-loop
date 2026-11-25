@@ -478,7 +478,7 @@ def acc_key(spec: dict[str, Any] | None) -> str:
     return json.dumps([s.get("block_digest"), s.get("files"), s.get("harness")], sort_keys=True)
 
 _IGNORED_SKIP_PARTS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".venv", "venv", "node_modules"}
-_IGNORED_HARNESS_EXTS = {".py", ".pyi", ".pth", ".so", ".pyd"}
+_IGNORED_HARNESS_EXTS = {".py", ".pyc", ".pyi", ".pth", ".so", ".pyd"}
 _IGNORED_HARNESS_NAMES = {"pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py"}
 
 def ignored_python_files(repo: Path) -> dict[str, str | None]:
@@ -712,6 +712,8 @@ def collect_watched_harness(repo: Path, task: dict[str, Any]) -> tuple[dict[str,
     watched_repo.update((acc.get("harness") or {}).keys())
     for src in (task.get("verification") or {}, (acc.get("base") or {})):
         watched_repo.update((src.get("harness_snapshot") or {}).keys())
+        watched_repo.update(src.get("watched_repo") or ())
+        watched_ext.update(src.get("watched_ext") or ())
         for c in (src.get("checks") or []) + (src.get("results") or []):
             if c.get("kind") == "pytest":
                 pr = c.get("probe") or {}
@@ -724,11 +726,14 @@ def collect_watched_harness(repo: Path, task: dict[str, Any]) -> tuple[dict[str,
 
 
 def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], adir: Path, expect_tree: str,
-               phase: str = "candidate", acc_files: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+               phase: str = "candidate", acc_files: dict[str, Any] | None = None,
+               watched: tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Run every item; after EACH one (whatever its rc) branch, snapshot tree, and dynamic/ignored/external harness files must be unchanged."""
     task = state["task"]
     runner = list((task.get("manifest") or {}).get("pytest") or policy.DEFAULT_PYTEST)
-    ign_before, repo_before, ext_before = collect_watched_harness(repo, task)
+    ign_before, repo_before, ext_before = (
+        (dict(watched[0]), dict(watched[1]), dict(watched[2])) if watched is not None else collect_watched_harness(repo, task)
+    )
     results: list[dict[str, Any]] = []
     for i, it in enumerate(items, 1):
         art = adir / "art" / str(i)
@@ -910,21 +915,27 @@ def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = Non
     if live := [f["id"] for f in task["findings"] if f["status"] in kernel.LIVE]:
         probs.append(f"live findings {live}")
     arch_rel: str | None = None
-    archived = bool(work_sha and task.get("task_dir") and not (repo / task["task_dir"]).exists())
+    task_dir = task.get("task_dir") or ""
+    active_exists = bool(task_dir and (repo / task_dir).exists())
+    archived = bool(work_sha and task_dir and not active_exists)
     if work_sha is not None:
         fin = task.get("finish") or {}
         apaths = fin.get("archive_paths") or []
-        if len(apaths) >= 2 and isinstance(apaths[1], str) and (repo / apaths[1]).is_dir():
-            arch_rel = apaths[1]
-            if task.get("task_dir") and (repo / task["task_dir"]).exists():
-                probs.append(f"both active task_dir {task['task_dir']} and archive {arch_rel} exist")
+        saved_arch = apaths[1] if len(apaths) >= 2 and isinstance(apaths[1], str) else None
+        matches = sorted((repo / ".trellis" / "tasks" / "archive").glob(f"*/{Path(task_dir).name}")) if task_dir else []
+        match_rels = [str(m.relative_to(repo)).replace("\\", "/") for m in matches]
+        if saved_arch or archived:
             archived = True
-        elif archived:
-            matches = sorted((repo / ".trellis" / "tasks" / "archive").glob(f"*/{Path(task['task_dir']).name}"))
-            if len(matches) == 1:
-                arch_rel = str(matches[0].relative_to(repo)).replace("\\", "/")
+            if active_exists:
+                probs.append(f"both active task_dir {task_dir} and archive {saved_arch or match_rels} exist")
+            if len(match_rels) != 1:
+                probs.append(f"cannot locate unique archive dir for {task_dir} (found {len(match_rels)}: {match_rels})")
+            elif saved_arch and match_rels[0] != saved_arch:
+                probs.append(f"archive dir {match_rels[0]} does not match recorded {saved_arch}")
             else:
-                probs.append(f"cannot locate unique archive dir for {task['task_dir']} (found {len(matches)})")
+                arch_rel = match_rels[0]
+        elif match_rels:
+            probs.append(f"archive dir already exists before archiving {task_dir}: {match_rels}")
         if not work_sha or git_out(repo, "rev-parse", f"{work_sha}^") != task["base_sha"]:
             probs.append(f"work commit {work_sha!r} does not sit on base {task['base_sha']}")
         elif git_out(repo, "rev-parse", f"{work_sha}^{{tree}}") != cand:
@@ -1399,7 +1410,12 @@ def plan_changes(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> tupl
             if not exp_fp:
                 halt("PLAN_SNAPSHOT_MISSING", job_id=job.get("job_id"), base_plan_snap=snap_id,
                      recovery="Delta plan job has no verifiable baseline fingerprint; abort and restart the run.")
-            actual_fp = "plan4-" + plan_hasher(snap, policy.P2_CONTRACT_DOCS).hexdigest()[:32]
+            try:
+                actual_fp = "plan4-" + plan_hasher(snap, policy.P2_CONTRACT_DOCS).hexdigest()[:32]
+            except OSError as e:
+                halt("PLAN_SNAPSHOT_MISSING", job_id=job.get("job_id"), base_plan_snap=snap_id,
+                     detail=str(e),
+                     recovery="Baseline plan snapshot is incomplete or corrupted; abort and restart the run.")
             if actual_fp != exp_fp:
                 halt("PLAN_SNAPSHOT_MISSING", job_id=job.get("job_id"), base_plan_snap=snap_id,
                      expected_fp=exp_fp, actual_fp=actual_fp,
@@ -2807,15 +2823,17 @@ def verify_snapshot_rev2(repo: Path, state: dict[str, Any], args: argparse.Names
               "message": "Pass --check <cmd> (or --no-checks-reason when nothing is executable). --attest is a claim, not evidence."})
     if required and args.no_checks_reason:
         warnings.append("--no-checks-reason ignored: this task has required checks")
-    # OBL-A1-3: persist the attempt and void the old credential BEFORE any command runs (a crash cannot revive it).
+    # OBL-A1-3: capture prior watched harness paths BEFORE voiding the old credential, then persist `in_progress` before running checks.
+    watched_before = collect_watched_harness(repo, task)
     task["attempt"] = n = int(task.get("attempt") or 0) + 1
     task["registered_checks"] = check_cmds(task)
     adir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "attempts" / f"a{n}"
     base_v = {"attempt": n, "tree": tree, "contract_digest": contract_digest(task), "attestations": list(args.attest or []),
-              "no_checks_reason": None if required else args.no_checks_reason, "dir": str(adir)}
+              "no_checks_reason": None if required else args.no_checks_reason, "dir": str(adir),
+              "watched_repo": sorted(watched_before[1]), "watched_ext": sorted(watched_before[2])}
     task["verification"] = {**base_v, "status": "in_progress", "checks": []}
     save_state(repo, state)
-    results, problem = run_checks(repo, state, required, adir, tree, "candidate", acc.get("files"))
+    results, problem = run_checks(repo, state, required, adir, tree, "candidate", acc.get("files"), watched=watched_before)
     failed = [r for r in results if not check_passed(r)]
     if problem or failed:
         outs = {r["outcome"] for r in failed}
@@ -3594,10 +3612,42 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha)):
                 halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
             if (repo / task["task_dir"]).exists():
-                ar = run_cmd([sys.executable, "./.trellis/scripts/task.py", "archive", task_name], cwd=repo,
-                             env={"TRELLIS_CONTEXT_ID": state["owner_thread_id"]})
-                if ar.returncode != 0:
-                    halt("ARCHIVE_FAILED", stderr=ar.stderr.strip(), stdout=ar.stdout.strip())
+                if rev2(state):
+                    # rev2: archive subcommand may ONLY move the task dir; the engine commits after close_guard passes.
+                    task_py = repo / ".trellis" / "scripts" / "task.py"
+                    ar_cmd = [sys.executable, "./.trellis/scripts/task.py", "archive", task_name]
+                    if task_py.is_file() and "--no-commit" in task_py.read_text(encoding="utf-8", errors="ignore"):
+                        ar_cmd.append("--no-commit")
+                    with tempfile.TemporaryDirectory(prefix="dev-loop-arch-guard-") as htmp:
+                        hdir = Path(htmp)
+                        blocked_flag = hdir / "blocked"
+                        qflag = shlex.quote(str(blocked_flag))
+                        for hname, hbody in (
+                            ("pre-commit", f"#!/bin/sh\necho pre > {qflag}\nexit 1\n"),
+                            ("reference-transaction", f"#!/bin/sh\nif [ \"$1\" = \"prepared\" ]; then echo ref > {qflag}; exit 1; fi\nexit 0\n"),
+                        ):
+                            hp = hdir / hname
+                            hp.write_text(hbody, encoding="utf-8")
+                            hp.chmod(0o755)
+                        cfg_n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+                        ar_env = {
+                            "TRELLIS_CONTEXT_ID": state["owner_thread_id"],
+                            "DEVLOOP_ARCHIVE_NO_COMMIT": "1",
+                            "GIT_CONFIG_COUNT": str(cfg_n + 1),
+                            f"GIT_CONFIG_KEY_{cfg_n}": "core.hooksPath",
+                            f"GIT_CONFIG_VALUE_{cfg_n}": str(hdir),
+                        }
+                        ar = run_cmd(ar_cmd, cwd=repo, env=ar_env)
+                        commit_blocked = blocked_flag.exists()
+                    if commit_blocked:
+                        run_cmd(["git", "reset", "-q", "--mixed", "HEAD"], cwd=repo)
+                    if ar.returncode != 0 and not (commit_blocked and not (repo / task["task_dir"]).exists()):
+                        halt("ARCHIVE_FAILED", stderr=ar.stderr.strip(), stdout=ar.stdout.strip())
+                else:
+                    ar = run_cmd([sys.executable, "./.trellis/scripts/task.py", "archive", task_name], cwd=repo,
+                                 env={"TRELLIS_CONTEXT_ID": state["owner_thread_id"]})
+                    if ar.returncode != 0:
+                        halt("ARCHIVE_FAILED", stderr=ar.stderr.strip(), stdout=ar.stdout.strip())
             matches = sorted((repo / ".trellis" / "tasks" / "archive").glob(f"*/{task_name}"))
             if (repo / task["task_dir"]).exists() or len(matches) != 1:
                 halt("ARCHIVE_VERIFICATION_FAILED", task_dir=task["task_dir"], matches=len(matches))
