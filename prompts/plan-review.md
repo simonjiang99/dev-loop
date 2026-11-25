@@ -6,7 +6,7 @@
 - Job: `{{review_job_id}}` | Slot: `{{slot}}` | Scope: `{{review_scope}}`
 - Task dir: `{{task_dir}}` (inspect `prd.md`, `design.md`, `implement.md`, `implement.jsonl`, `check.jsonl` against the real codebase at `{{base_sha}}`).
 - Read pre-existing specs from base via `git show {{base_sha}}:<path>`.
-{{base_review_md_block}}{{decisions_block}}
+{{user_request_block}}{{base_review_md_block}}{{decisions_block}}
 ## Required Finding Dispositions
 {{required_findings_block}}
 For `delta`, verify every required ID against the revised plan docs. Only raise a NEW finding if it is introduced by the changes shown below (except `irreversible` risks, which block anywhere).
@@ -15,11 +15,16 @@ For `delta`, verify every required ID against the revised plan docs. Only raise 
 The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `implement.jsonl` are the implementer's notes: a finding whose `file` is one of them is advice and never blocks, even if its `evidence_ref` cites code.
 A finding blocks only when ALL hold:
 1. `class` is `irreversible` (data loss, destructive migration, no rollback, broken security boundary), `contract_conflict` (contradicts existing interfaces, callers, or base `.trellis/spec/` invariants), or `untestable_acceptance` (an acceptance criterion with no concrete check command or verifiable E2E step) — or `severity` is `Blocker`.
-2. `file` or `evidence_ref` (`path:line`) points to this task's contract docs or a file that exists at `{{base_sha}}`. Never cite sibling or parent `.trellis/tasks/*` dirs.
+2. `file` or `evidence_ref` (`path:line`) points to this task's contract docs, a file that exists at `{{base_sha}}`, or a line of the User Request as `user_request:<line>`. Never cite sibling or parent `.trellis/tasks/*` dirs.
+   A plan that drops or contradicts something the user asked for is a `contract_conflict` with `evidence_ref: "user_request:<line>"`; it blocks in every round, also outside the R2 delta.
 3. `failure_scenario` states what concretely fails in implementation or production.
-4. In `delta`, a NEW non-`irreversible` finding additionally needs `class` `contract_conflict` (or `Blocker`) and an anchor on a line changed since R1 (±2 lines). `irreversible` risks block wherever they are found.
+4. In `delta`, a NEW non-`irreversible` finding additionally needs `class` `contract_conflict` (or `Blocker`) and an anchor on a line changed since R1 (±2 lines), unless it is a `contract_conflict` anchored on `user_request:<line>`. `irreversible` risks block wherever they are found.
 
-After `delta`, open non-`irreversible` findings are not re-litigated in the plan: they become binding obligations that P4 code reviewers verify against the real code. Open `irreversible` risks go to a cross-model council.
+An `untestable_acceptance` finding MUST carry `verify_by` (the command or concrete P4 check that would prove it).
+
+After `delta`, open findings are resolved, never re-litigated in a loop: an `untestable_acceptance` (non-Blocker) with `verify_by` becomes a binding P4 obligation (`verify_by` is shown to code reviewers, never executed); a Blocker, `irreversible` or `contract_conflict` finding is never deferred: it goes to a cross-model council once, then to a human decision; anything else goes straight to a human decision.
+
+**Acceptance syntax** the engine executes (in `prd.md`): a fenced ```` ```acceptance ```` block with `red: <pytest nodeid>...` lines (each `path::test`, must FAIL by assertion at base and pass on the candidate) and `pass: <shell command>` lines (must exit 0 on the candidate). High-risk tasks require one. Missing or unverifiable acceptance is `untestable_acceptance`.
 
 Everything else (test-plan detail, prose, style, process, speculative risks) is still welcome as a non-blocking finding with the matching `class` (`test_gap`, `doc_sync`, `style_nit`, `process_meta`, ...). It is handed to the implementer and to P4 code reviewers as a checklist. Add `verify_by` (a command or concrete P4 check) when the risk is best verified against real code.
 

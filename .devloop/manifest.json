@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "gate": [
+    {"name": "py39-compile", "cmd": "/usr/bin/python3 -m py_compile scripts/loop.py scripts/devloop/kernel.py scripts/devloop/policy.py scripts/devloop/ledger.py scripts/probe/devloop_probe.py"},
+    {"name": "unit", "cmd": "python3 -m unittest discover -s scripts -q"}
+  ],
+  "protect": ["roles.json", "scripts/devloop/kernel.py"],
+  "suppressions": {"allow": [
+    {"rule": "noqa:E402", "paths": ["scripts/loop.py"], "reason": "sys.path bootstrap before package import"},
+    {"rule": "noqa:E731", "paths": ["scripts/loop.py", "scripts/test_loop.py"], "reason": "local lambda aliases are house style"}
+  ]}
+}

@@ -6,7 +6,11 @@ Every function here is deterministic and side-effect free; git/file lookups are 
 from __future__ import annotations
 
 import difflib
+import hashlib
+import io
+import json
 import re
+import tokenize
 from typing import Any, Callable, Iterable
 
 CLASSES = {
@@ -24,11 +28,18 @@ P2_CONTRACT_DOCS = ("prd.md", "design.md", "check.jsonl")
 P2_ADVICE_DOCS = ("implement.md", "implement.jsonl")
 P2_R1_CLASSES = {"irreversible", "contract_conflict", "untestable_acceptance"}
 P2_R2_CLASSES = {"irreversible", "contract_conflict"}
-RULE_TEST_GLOBS = [
-    "REVIEW.md", ".trellis/spec/**", "**/tests/**", "**/__tests__/**",
-    "**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*",
+# Files whose main purpose is lint/type/test configuration: changing them can silently weaken a gate.
+HARNESS_GLOBS = [
+    "**/eslint.config.*", "**/.eslintrc*", "**/biome.json*", "**/ruff.toml", "**/.ruff.toml", "**/.flake8", "**/mypy.ini",
+    "**/pyrightconfig.json", "**/.pylintrc", "**/pytest.ini", "**/tox.ini", "**/conftest.py", "**/jest.config.*",
+    "**/vitest.config.*", "**/.golangci.y*ml", "**/.swiftlint.yml", "**/.pre-commit-config.yaml", "**/tsconfig*.json",
+    "**/jsconfig*.json",
 ]
-TEST_GLOBS = RULE_TEST_GLOBS[2:]
+TEST_GLOBS = ["**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*"]
+RULE_GLOBS = ["REVIEW.md", ".trellis/spec/**", ".devloop/**", "AGENTS.md", "CLAUDE.md", *HARNESS_GLOBS]
+RULE_EXCLUDE = [".devloop/tasks/**", ".devloop/decisions.jsonl"]  # `.devloop/**` would otherwise match task docs
+RULE_TEST_GLOBS = RULE_GLOBS + TEST_GLOBS
+LEGACY_RULE_TEST_GLOBS = ["REVIEW.md", ".trellis/spec/**", *TEST_GLOBS]  # v3 runs keep the v3 drift set
 SPEC_PROSE_GLOBS = [".trellis/spec/**"]
 MIGRATION_GLOBS = ["**/migrations/**", "**/migration/**"]
 LINE_TOLERANCE = 2  # a finding may cite a line adjacent to the edited hunk
@@ -45,6 +56,11 @@ def match_globs(files: Iterable[str], globs: Iterable[str]) -> list[str]:
         for g in globs
     ]
     return sorted({f.replace("\\", "/") for f in files if any(rx.match(f.replace("\\", "/")) for rx in rxs)})
+
+
+def rule_test_hits(files: Iterable[str]) -> list[str]:
+    fs = list(files)
+    return sorted(set(match_globs(fs, RULE_TEST_GLOBS)) - set(match_globs(fs, RULE_EXCLUDE)))
 
 
 def is_under_any(rel_path: str, allowed_dirs: Iterable[str]) -> bool:
@@ -136,7 +152,7 @@ def registered_paths(checks: Iterable[str]) -> set[str]:
     """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
     out: set[str] = set()
     for c in checks:
-        out.update(norm_path(t) for t in _shell_words(c) if t.strip())
+        out.update(norm_path(t.split("::", 1)[0]) for t in _shell_words(c) if t.strip())  # pytest `file::node` -> file
     return out
 
 
@@ -157,9 +173,11 @@ def resolve_plan_path(raw: Any, task_dir: str) -> str:
 
 
 def classify_plan_artifact(path: str, task_dir: str) -> str:
-    """contract | advice_doc | task_other | out_of_scope | repo | none."""
+    """contract | advice_doc | task_other | out_of_scope | request | repo | none."""
     if not path:
         return "none"
+    if path == "user_request":
+        return "request"
     if is_under_any(path, [task_dir]):
         rel = path[len(task_dir.rstrip("/")) + 1:]
         return "contract" if rel in P2_CONTRACT_DOCS else "advice_doc" if rel in P2_ADVICE_DOCS else "task_other"
@@ -170,14 +188,18 @@ def classify_plan_artifact(path: str, task_dir: str) -> str:
 
 def p2_decide(
     f: dict[str, Any], *, task_dir: str, rnd: int, base_has: Callable[[str], bool],
-    changed: dict[str, set[int]] | None = None,
+    changed: dict[str, set[int]] | None = None, request_lines: int = 0,
 ) -> tuple[str, str]:
     """Return (blocking|advice|out_of_scope, reason) for one P2 finding.
 
     Each anchor keeps its own line: `file` uses `line`, `evidence_ref` uses its `path:line` suffix.
     `changed` maps contract paths changed since the R1 snapshot to their changed line numbers (R2 only).
+    `user_request:<n>` anchors resolve against the frozen kickoff request (1 <= n <= request_lines).
     """
-    anchors = [(resolve_plan_path(f["file"], task_dir), line_of(f.get("line")))] if f.get("file") else []
+    anchors = []
+    if f.get("file"):
+        p = resolve_plan_path(f["file"], task_dir)
+        anchors.append((p, ref_line(f["file"]) if p == "user_request" else line_of(f.get("line"))))
     if f.get("evidence_ref"):
         anchors.append((resolve_plan_path(f["evidence_ref"], task_dir), ref_line(f["evidence_ref"])))
     kinds = {a: classify_plan_artifact(a, task_dir) for a, _ in anchors}
@@ -188,21 +210,35 @@ def p2_decide(
     classes = P2_R1_CLASSES if rnd <= 1 else P2_R2_CLASSES
     if not (f.get("class") in classes or f.get("severity") == "blocker"):
         return "advice", "class_not_blocking"
-    resolved = [(a, ln) for a, ln in anchors if kinds[a] == "contract" or (kinds[a] == "repo" and base_has(a))]
+    resolved = [(a, ln) for a, ln in anchors if kinds[a] == "contract" or (kinds[a] == "repo" and base_has(a))
+                or (kinds[a] == "request" and ln is not None and 1 <= ln <= request_lines)]
     if not resolved:
         return "advice", "implement_doc_advice" if "advice_doc" in kinds.values() else "unresolved_evidence"
     if not str(f.get("failure_scenario") or "").strip():
         return "advice", "missing_failure_scenario"
-    if rnd >= 2 and f.get("class") != "irreversible":  # irreversible risk blocks wherever it is found
+    # irreversible risk blocks wherever it is found; a late conflict with the user's own words is never "outside the delta"
+    request_conflict = f.get("class") == "contract_conflict" and any(kinds[a] == "request" for a, _ in resolved)
+    if rnd >= 2 and f.get("class") != "irreversible" and not request_conflict:
         ch = changed or {}
         if not any(a in ch and near(ln, ch[a]) for a, ln in resolved):
             return "advice", "outside_r2_delta"
     return "blocking", "p2_risk_gate"
 
 
+def is_locked(f: dict[str, Any]) -> bool:
+    """P2_LOCKED: never deferrable to P4 by any entry point."""
+    return f.get("severity") == "blocker" or f.get("class") in ("irreversible", "contract_conflict")
+
+
+def is_deferrable(f: dict[str, Any]) -> bool:
+    return f.get("class") == "untestable_acceptance" and f.get("severity") != "blocker"
+
+
 def p2_residual(f: dict[str, Any]) -> str:
-    """Disposition for a P2 finding still open after R2: council (irreversible only) | defer (verified in P4)."""
-    return "council" if f.get("class") == "irreversible" else "defer"
+    """Disposition for a P2 finding still open after R2: defer | council | decide (a human card, never a loop)."""
+    if is_deferrable(f):
+        return "defer" if str(f.get("verify_by") or "").strip() else "decide"
+    return "council" if is_locked(f) and not f.get("council_ran") else "decide"
 
 
 def changed_lines(old: str, new: str) -> set[int]:
@@ -269,8 +305,8 @@ def p4_decide(
     in_rework = rework_changed is None or any(a in rework_changed for a in anchors)
     if rnd == 2 and (sev == "blocker" or in_rework):
         return "blocking", sev, "round2_funnel"
-    if rnd >= 3 and sev == "blocker" and in_rework:
-        return "blocking", sev, "round3_funnel"
+    if rnd >= 3 and sev == "blocker":  # a late Blocker outside the rework files still blocks (and is counted)
+        return "blocking", sev, "round3_funnel" if in_rework else "round3_late_blocker"
     return "advice", sev, "round_funnel"
 
 
@@ -293,7 +329,7 @@ def impact_triggers(
     out: list[str] = []
     if extra := sorted(set(rework_files) - opened - own_tests):
         out.append(f"outside_open_findings: {extra[:5]}")
-    if hits := sorted(set(match_globs(rework_files, sensitive_globs)) | (set(match_globs(rework_files, RULE_TEST_GLOBS)) - own_tests)):
+    if hits := sorted(set(match_globs(rework_files, sensitive_globs)) | (set(rule_test_hits(rework_files)) - own_tests)):
         out.append(f"sensitive_or_rule_test: {hits[:5]}")
     if line_delta > threshold:
         out.append(f"lines_changed {line_delta} > {threshold}")
@@ -308,17 +344,22 @@ def normalize_vote(raw: Any) -> str | None:
     return VOTES.get(str(raw or "").strip().lower().replace("-", "_"))
 
 
-def council_decide(severity: str, cls: str | None, votes: list[str]) -> str:
-    """blocking | upheld | settled | withdrawn | deferred. A Blocker can never be dismissed by council."""
-    ups = sum(v == "uphold" for v in votes)
+def council_decide(severity: str, cls: str | None, votes: list[str], phase: str = "code") -> str:
+    """blocking | upheld | split | withdrawn | deferred. A Blocker can never be dismissed by council;
+    a mixed vote with any uphold is its own `split` outcome (a human call, never settled or stopped)."""
+    if not votes:
+        return "blocking"  # no jurors is never consensus
+    if cls == "irreversible" or (phase == "plan" and cls == "contract_conflict"):
+        votes = ["uphold" if v == "defer" else v for v in votes]  # non-deferrable class: "defer" means "real"
+    ups = votes.count("uphold")
     if severity == "blocker" or (cls == "irreversible" and ups):
         return "blocking"
-    if votes and ups == len(votes):
+    if votes.count("dismiss") == len(votes):
+        return "withdrawn"
+    if ups == len(votes):
         return "upheld"
     if ups:
-        return "settled"
-    if votes and all(v == "dismiss" for v in votes):
-        return "withdrawn"
+        return "split"
     return "deferred"
 
 
@@ -332,7 +373,7 @@ def validate_scope_glob(g: str) -> str | None:
         return "empty glob"
     if s.startswith("/") or ".." in s.split("/"):
         return f"{s!r}: must be a repo-relative path"
-    if s.startswith("**") or s in ("*", "*/**"):
+    if any(c in s.split("/", 1)[0] for c in "*?["):  # `**`, `*/x/**`, `?*/**`, `*.py`: no anchor directory
         return f"{s!r}: unanchored wildcard is too broad to pre-authorize"
     if "migration" in s.lower() and any(c in s for c in "*?["):
         return f"{s!r}: migration files must be listed as exact file paths"
@@ -349,3 +390,305 @@ def parse_sensitive_scope(text: str) -> list[str]:
             out += [x.strip().strip("'\"") for x in m.group(1)[1:-1].split(",") if x.strip()]
         out += [ln.strip()[1:].strip().strip("'\"") for ln in m.group(2).splitlines() if ln.strip().startswith("-")]
     return list(dict.fromkeys(g for g in out if g))
+
+
+# ---------------------------------------------------------------------------
+# Acceptance (red-at-base) and the pytest probe verdict
+# ---------------------------------------------------------------------------
+
+def fenced_blocks(text: str, name: str) -> list[str]:
+    return [m.group(1) for m in re.finditer(r"(?ms)^```" + re.escape(name) + r"[ \t]*\n(.*?)^```", text or "")]
+
+
+def block_digest(text: str, name: str = "acceptance") -> str:
+    """sha256 of the normalized fenced block text (stripped non-empty lines): the non-approvable freeze."""
+    norm = "\n".join(ln.strip() for b in fenced_blocks(text, name) for ln in b.splitlines() if ln.strip())
+    return hashlib.sha256(norm.encode()).hexdigest()
+
+
+def parse_acceptance(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """```acceptance lines: `red: <pytest nodeid>...` (each `file::node`, no shell) | `pass: <sh cmd>` | `# comment`."""
+    items: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for block in fenced_blocks(text, "acceptance"):
+        for raw in block.splitlines():
+            ln = raw.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            key, sep, rest = ln.partition(":")
+            rest = rest.strip()
+            if key.strip() == "red" and sep:
+                nodeids = []
+                for x in rest.split():
+                    while x.startswith("./"):
+                        x = x[2:]
+                    nodeids.append(x)
+                file_ok = all("::" in x and x.split("::", 1)[0] and not x.startswith("/") and ".." not in x.split("::", 1)[0].split("/") for x in nodeids)
+                if nodeids and file_ok:
+                    items.append({"kind": "red", "nodeids": nodeids})
+                else:
+                    errors.append(f"acceptance: `{ln}` needs one or more repo-relative pytest nodeids `path::test`")
+            elif key.strip() == "pass" and sep and rest:
+                items.append({"kind": "pass", "cmd": rest})
+            else:
+                errors.append(f"acceptance: `{ln}` is neither `red: <nodeids>` nor `pass: <cmd>`")
+    for i, it in enumerate(items, 1):
+        it["i"] = i
+    return items, errors
+
+
+def classify_probe(records: list[dict[str, Any]], nodeids: list[str], rc: int) -> tuple[str, dict[str, str]]:
+    """(red|green|exec_error, per-node verdict). Only a call-phase assertion failure is red; any execution,
+    collection, setup/teardown, skip or xfail outcome is an exec_error, never red."""
+    per = {n: "exec_error" for n in nodeids}
+    if rc not in (0, 1) or not records or any(r.get("kind") == "collect_error" for r in records):
+        return "exec_error", per
+    for n in nodeids:
+        ph = {r.get("when"): r for r in records if r.get("kind") == "phase" and r.get("nodeid") == n}
+        exc = {r.get("when"): r for r in records if r.get("kind") == "exc" and r.get("nodeid") == n}
+        setup, call, td = ph.get("setup"), ph.get("call"), ph.get("teardown")
+        if not (setup and call and td) or any(p.get("wasxfail") for p in ph.values()):
+            continue
+        if setup.get("outcome") != "passed" or td.get("outcome") != "passed":
+            continue
+        if call.get("outcome") == "passed":
+            per[n] = "green"
+        elif call.get("outcome") == "failed" and (exc.get("call") or {}).get("assertion") is True:
+            per[n] = "red"
+    vals = set(per.values())
+    overall = vals.pop() if len(vals) == 1 else "exec_error"
+    if (overall == "red" and rc != 1) or (overall == "green" and rc != 0):
+        overall = "exec_error"  # the exit code must agree with the per-phase record
+    return overall, per
+
+
+# ---------------------------------------------------------------------------
+# Base manifest (.devloop/manifest.json, read only from base_sha)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PYTEST = ["python3", "-m", "pytest"]
+MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify", "repro"}
+TOKEN_KINDS = {
+    "noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover", "ts-ignore", "ts-nocheck",
+    "ts-expect-error", "eslint-disable-next-line", "eslint-disable-line", "eslint-disable-block", "biome-ignore",
+    "cov-ignore", "test-skip",
+}
+
+
+def is_blanket(token: str) -> bool:
+    """Whole-scope or test-weakening tokens can never be allow-listed (`@ts-expect-error` errors when unused)."""
+    return (token.endswith(":*") or token.startswith("test-skip:")) and token != "ts-expect-error:*"
+
+
+def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    if obj is None:
+        return {"schema": 1, "gate": [], "protect": [], "pytest": list(DEFAULT_PYTEST), "suppressions": {"allow": []}, "verify": [], "repro": {}}, []
+    if not isinstance(obj, dict):
+        return None, ["manifest must be a JSON object"]
+    errs: list[str] = []
+    if obj.get("schema") != 1:
+        errs.append("schema must be 1")
+    if unknown := sorted(set(obj) - MANIFEST_KEYS):
+        errs.append(f"unknown top-level keys {unknown}")
+    gate, names = obj.get("gate", []), set()
+    if not isinstance(gate, list):
+        errs.append("gate must be a list")
+        gate = []
+    for g in gate:
+        if not (isinstance(g, dict) and isinstance(g.get("name"), str) and g["name"].strip() and isinstance(g.get("cmd"), str) and g["cmd"].strip()):
+            errs.append(f"gate entry needs non-empty string name and cmd: {g!r}")
+        elif g["name"] in names:
+            errs.append(f"duplicate gate name {g['name']!r}")
+        else:
+            names.add(g["name"])
+    protect = obj.get("protect", [])
+    if not (isinstance(protect, list) and all(isinstance(p, str) for p in protect)):
+        errs.append("protect must be a list of strings")
+        protect = []
+    errs += [f"protect: {e}" for p in protect if (e := validate_scope_glob(p))]
+    runner = obj.get("pytest", list(DEFAULT_PYTEST))
+    if not (isinstance(runner, list) and runner and all(isinstance(x, str) and x.strip() for x in runner)):
+        errs.append("pytest must be a non-empty list of strings")
+    sup = obj.get("suppressions", {"allow": []})
+    allow = sup.get("allow", []) if isinstance(sup, dict) else None
+    if not isinstance(allow, list) or (isinstance(sup, dict) and set(sup) - {"allow"}):
+        errs.append("suppressions must be {\"allow\": [...]}")
+        allow = []
+    for a in allow:
+        rule = a.get("rule") if isinstance(a, dict) else None
+        paths = a.get("paths") if isinstance(a, dict) else None
+        if not (isinstance(rule, str) and re.fullmatch(r"[a-z-]+:\S+", rule) and rule.split(":", 1)[0] in TOKEN_KINDS):
+            errs.append(f"allow rule {rule!r} is not a normalized suppression token")
+        elif is_blanket(rule):
+            errs.append(f"allow rule {rule!r} is blanket or test-weakening and can never be allow-listed")
+        if not (isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip() and not any(c in p for c in "*?[") for p in paths)):
+            errs.append(f"allow paths for {rule!r} must be a non-empty list of exact file paths")
+        if not (isinstance(a, dict) and isinstance(a.get("reason"), str) and a["reason"].strip()):
+            errs.append(f"allow entry for {rule!r} needs a non-empty reason")
+    if not isinstance(obj.get("verify", []), list) or not isinstance(obj.get("repro", {}), dict):
+        errs.append("verify must be a list and repro an object")
+    if errs:
+        return None, errs
+    return {"schema": 1, "gate": [{"name": g["name"], "cmd": g["cmd"]} for g in gate], "protect": list(protect),
+            "pytest": list(runner), "suppressions": {"allow": allow}, "verify": obj.get("verify", []), "repro": obj.get("repro", {})}, []
+
+
+# ---------------------------------------------------------------------------
+# Suppression markers (exact tokens, per (file, token) net count) and `shortcut:` notes
+# ---------------------------------------------------------------------------
+
+PY_EXT = {".py", ".pyi"}
+JS_EXT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
+AUDIT_EXT = {".go", ".rs", ".swift", ".kt", ".java", ".rb", ".php", ".c", ".cc", ".cpp", ".h", ".m", ".mm", ".cs", ".scala", ".sh"}
+TEST_SKIP_NAMES = {
+    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "pytest.skip", "pytest.xfail", "unittest.skip",
+    "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "self.skipTest",
+}
+_AUDIT_RX = re.compile(r"nolint|NOLINT|#\[allow\(|#\[ignore\]|swiftlint:disable|@SuppressWarnings\(|t\.Skip\(|@Ignore\b|@Disabled\b|shellcheck disable")
+_SHORTCUT_RX = re.compile(r"^(?:#|//)\s*(shortcut|ponytail):\s*(.+)$")
+_JS_SKIP_RX = re.compile(r"^(?:(?:it|test|describe|context)\.(?:skip|only|todo)|x(?:it|describe|test)|f(?:it|describe))\s*\(")
+
+
+def hunk_lines(diff: str) -> dict[str, tuple[set[int], set[int]]]:
+    """`git diff -U0` -> {path: (removed base line numbers, added candidate line numbers)}."""
+    out: dict[str, tuple[set[int], set[int]]] = {}
+    path, old, header = None, None, False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            path, old, header = None, None, True
+        elif header and line.startswith("--- "):
+            old = line[4:]
+        elif header and line.startswith("+++ "):
+            new = line[4:]
+            raw = new if new != "/dev/null" else (old or "")
+            path = raw[2:] if raw[:2] in ("a/", "b/") else raw
+            out.setdefault(path, (set(), set()))
+        elif line.startswith("@@") and path is not None:
+            header = False
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            if m:
+                a, b = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+                c, d = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
+                out[path][0].update(range(a, a + b))
+                out[path][1].update(range(c, c + d))
+    return out
+
+
+def _codes(raw: str | None, star: str, upper: bool = False) -> list[str]:
+    codes = [c for c in re.split(r"[\s,]+", raw or "") if c]
+    return [f"{star}:{c.upper() if upper else c}" for c in codes] or [f"{star}:*"]
+
+
+def _py_comment_tokens(comment: str) -> list[str]:
+    toks: list[str] = []
+    for seg in comment.split("#")[1:]:
+        s = seg.strip()
+        if m := re.match(r"(?i)noqa\b(?:\s*:\s*([A-Z]+[0-9]+(?:[\s,]+[A-Z]+[0-9]+)*))?", s):
+            toks += _codes(m.group(1), "noqa", upper=True)
+        elif m := re.match(r"type:\s*ignore\b(?:\[([^\]]*)\])?", s):
+            toks += _codes(m.group(1), "type-ignore")
+        elif m := re.match(r"pyright:\s*ignore\b(?:\[([^\]]*)\])?", s):
+            toks += _codes(m.group(1), "pyright-ignore")
+        elif m := re.match(r"pylint:\s*disable(?:-next)?\s*=\s*([\w\-]+(?:\s*,\s*[\w\-]+)*)", s):
+            toks += _codes(m.group(1), "pylint-disable")
+        elif m := re.match(r"nosec\b(?:\s+([A-Z]\d+(?:[\s,]+[A-Z]\d+)*))?", s):
+            toks += _codes(m.group(1), "nosec")
+        elif re.match(r"pragma:\s*no\s*(?:cover|branch)\b", s):
+            toks.append("no-cover:*")
+    return toks
+
+
+def _py_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
+    toks: dict[str, list[int]] = {}
+    comments: list[tuple[int, str]] = []
+    stream = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    code = [t for t in stream if t.type in (tokenize.NAME, tokenize.OP)]
+    for t in stream:
+        if t.type == tokenize.COMMENT and t.start[0] in lines:
+            comments.append((t.start[0], t.string))
+            for tok in _py_comment_tokens(t.string):
+                toks.setdefault(tok, []).append(t.start[0])
+    for j, t in enumerate(code):
+        if t.type != tokenize.NAME or (j and code[j - 1].string == "."):
+            continue
+        parts, k = [t.string], j
+        while k + 2 < len(code) and code[k + 1].string == "." and code[k + 2].type == tokenize.NAME:
+            parts.append(code[k + 2].string)
+            k += 2
+        dotted = ".".join(parts)  # dotted names compare exactly: `skipUnless` is never a prefix match
+        if dotted in TEST_SKIP_NAMES and t.start[0] in lines:
+            toks.setdefault(f"test-skip:{dotted}", []).append(t.start[0])
+    return toks, comments
+
+
+def _js_rules(kind: str, rest: str) -> list[str]:
+    rest = re.split(r"\s--|:", rest.replace("*/", ""), maxsplit=1)[0]  # drop `-- reason` / `: reason` tails
+    return _codes(rest.replace(",", " "), kind)
+
+
+def _js_line_tokens(line: str) -> list[str]:
+    s = line.lstrip()
+    toks: list[str] = []
+    if s.startswith("//") or s.startswith("/*"):
+        body = s[2:].lstrip("*").strip()
+        if body.startswith("@ts-ignore"):
+            toks.append("ts-ignore:*")
+        elif body.startswith("@ts-nocheck"):
+            toks.append("ts-nocheck:*")
+        elif body.startswith("@ts-expect-error"):
+            toks.append("ts-expect-error:*")
+        elif m := re.match(r"eslint-disable(-next-line|-line)?(?=\s|\*/|$)(.*)", body):
+            kind = {"-next-line": "eslint-disable-next-line", "-line": "eslint-disable-line"}.get(m.group(1) or "", "eslint-disable-block")
+            toks += _js_rules(kind, m.group(2))
+        elif m := re.match(r"biome-ignore\S*\s+(.*)", body):
+            toks += _js_rules("biome-ignore", m.group(1))
+        elif re.match(r"(?:istanbul|c8|v8)\s+ignore\b", body):
+            toks.append("cov-ignore:*")
+    else:
+        i = s.find("//")
+        while i != -1:  # trailing `// eslint-disable-line` only outside a string literal
+            pre = s[:i]
+            if all(pre.count(q) % 2 == 0 for q in ("'", '"', "`")):
+                if m := re.match(r"\s*eslint-disable-line\b(.*)", s[i + 2:]):
+                    toks += _js_rules("eslint-disable-line", m.group(1))
+                break
+            i = s.find("//", i + 2)
+    if _JS_SKIP_RX.match(s):
+        toks.append("test-skip:*")
+    return toks
+
+
+def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], added: set[int]) -> tuple[dict[str, dict[str, list[int]]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """({"removed": {token: lines}, "added": {token: lines}}, shortcuts, audit) for one changed file."""
+    ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+    sides: dict[str, dict[str, list[int]]] = {"removed": {}, "added": {}}
+    shortcuts: list[dict[str, Any]] = []
+    audit: list[dict[str, Any]] = []
+    cand_lines = cand_text.splitlines()
+    if ext in PY_EXT:
+        try:
+            sides["removed"] = _py_markers(base_text, removed)[0]
+            sides["added"], comments = _py_markers(cand_text, added)
+        except (tokenize.TokenError, IndentationError, SyntaxError) as e:  # unparseable: audit only, never silent
+            return {"removed": {}, "added": {}}, [], [{"file": path, "line": None, "text": f"tokenize failed: {e}"}]
+        for ln, c in comments:
+            if m := _SHORTCUT_RX.match(c.strip()):
+                shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
+    elif ext in JS_EXT:
+        for side, text, nums in (("removed", base_text, removed), ("added", cand_text, added)):
+            src = text.splitlines()
+            for n in sorted(nums):
+                if 1 <= n <= len(src):
+                    for tok in _js_line_tokens(src[n - 1]):
+                        sides[side].setdefault(tok, []).append(n)
+        for n in sorted(added):
+            if 1 <= n <= len(cand_lines) and (m := _SHORTCUT_RX.match(cand_lines[n - 1].strip())) and cand_lines[n - 1].lstrip().startswith("//"):
+                shortcuts.append({"file": path, "line": n, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
+    elif ext in AUDIT_EXT:
+        audit += [{"file": path, "line": n, "text": cand_lines[n - 1].strip()[:160]}
+                  for n in sorted(added) if 1 <= n <= len(cand_lines) and _AUDIT_RX.search(cand_lines[n - 1])]
+    return sides, shortcuts, audit
+
+
+def suppression_digest(hits: list[dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(sorted([h["file"], h["token"], h["net"]] for h in hits)).encode()).hexdigest()[:12]

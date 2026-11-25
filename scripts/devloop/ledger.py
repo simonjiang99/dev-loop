@@ -16,7 +16,7 @@ from .policy import CLASSES, match_globs
 
 LEDGER_REL = ".trellis/decisions.jsonl"
 KINDS = ("do", "dont", "waive_class")
-SETTLING_KINDS = ("dont", "waive_class")
+SETTLING_KINDS = ("waive_class",)  # `dont` is binding guidance for reviewers, never an auto-settlement
 _DEC_RE = re.compile(r"DEC-(\d+)")  # module-level: no backslash inside f-string expressions (Python <= 3.11)
 
 
@@ -87,13 +87,17 @@ def relevant(entries: list[dict[str, Any]], paths: Iterable[str]) -> list[dict[s
     return [e for e in entries if not (e.get("match") or {}).get("globs") or any(matches({"match": {"globs": e["match"]["globs"]}}, p) for p in ps)]
 
 
+def is_exact_path(g: Any) -> bool:
+    return isinstance(g, str) and bool(g.strip()) and not any(c in g for c in "*?[")
+
+
+def is_settling(e: dict[str, Any]) -> bool:
+    """Only a user's class waiver for exact file paths may settle a finding; `dont`/`do` are context only."""
+    m = e.get("match") or {}
+    globs = m.get("globs")
+    return (e.get("kind") == "waive_class" and e.get("by") == "user" and bool(m.get("class"))
+            and isinstance(globs, list) and bool(globs) and all(is_exact_path(g) for g in globs))
+
+
 def settling_entries(entries: list[dict[str, Any]], path: str, cls: str | None) -> list[dict[str, Any]]:
-    out = []
-    for e in entries:
-        m = e.get("match") or {}
-        # An unscoped entry (or a class waiver without a class) would settle every finding.
-        if (e["kind"] == "waive_class" and m.get("class") is None) or not (m.get("globs") or m.get("class") is not None):
-            continue
-        if e["kind"] in SETTLING_KINDS and matches(e, path, cls):
-            out.append(e)
-    return out
+    return [e for e in entries if is_settling(e) and matches(e, path, cls)]

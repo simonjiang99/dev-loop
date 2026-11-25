@@ -9,20 +9,21 @@
 - Inspect diff: `{{diff_command}}`
 - Inspect candidate file: `git show {{candidate_tree}}:<path>`
 - Verified checks on this candidate: {{verification_summary}}
-{{contract_drift_notice}}{{base_review_md_block}}{{decisions_block}}
+  (Only the engine ran these, on exactly this tree; per-check lines say which ones prove a red->green flip and which only exit 0. Implementer claims are unverified.)
+{{user_request_block}}{{contract_drift_notice}}{{base_review_md_block}}{{decisions_block}}{{suppression_block}}{{shortcut_block}}
 ## Required Finding Dispositions
 {{required_findings_block}}
 Items marked **Verify by** are plan obligations deferred from P2: verify each against the real code and dispose it (`fixed` / `still_open` / `withdrawn`).
 {{checklist_block}}{{inline_diff_block}}
 ## Review Standards
-1. **Real defects only**: correctness bugs, broken callers/contracts, concurrency/state-machine flaws, data corruption, security holes, severe regressions, or unmet PRD acceptance criteria.
+1. **Real defects only**: correctness bugs, broken callers/contracts, concurrency/state-machine flaws, data corruption, security holes, severe regressions, unmet PRD acceptance criteria, or code that drops or contradicts the User Request above.
 2. **Artifact boundary**: a blocking finding must cite a product file changed in this diff, or set `"caller_of": "<changed file>"` when the defect is in an unchanged caller. Task-dir research/scratch files are out of scope unless they are registered verification checks.
 3. **Contract drift**: weakened test assertions, `REVIEW.md` edits, or edits to frozen check scripts are `Blocker` unless explicitly authorized in the PRD. `.trellis/spec/**` prose edits are at most `Important`.
 4. **Evidence or silence**: every `Blocker`/`Important` must cite `file`, `line`, a concrete `failure_scenario`, and one preferred `fix`. Findings without them are recorded as unverified advice and do not block. Flag the whole bug class in one pass.
 5. **No defensive bloat or noise**: never ask for speculative guards on internal invariants, redundant reruns of already-valid checks, invented follow-up tasks, or stylistic rewrites of mature code.
 6. **Scope discipline** (later rounds only accept narrower new findings):
    - `full`: review `base..candidate` and answer all required IDs (including any open required IDs).
-   - `delta`: review `from_tree..candidate` and answer all required IDs (`fixed` / `still_open` / `withdrawn`). Mark `still_open` only if the original failure mechanism still reproduces on the candidate tree. If the original trigger is gone and you find a distinct defect, mark the old ID `fixed` and file a new finding. From round 2, new findings block only if `Blocker` or in files changed by the rework; from round 3, only a `Blocker` in rework-changed files blocks.
+   - `delta`: review `from_tree..candidate` and answer all required IDs (`fixed` / `still_open` / `withdrawn`). Mark `still_open` only if the original failure mechanism still reproduces on the candidate tree. If the original trigger is gone and you find a distinct defect, mark the old ID `fixed` and file a new finding. From round 2, new findings block only if `Blocker` or in files changed by the rework; from round 3, only a `Blocker` blocks (anywhere in the product diff; one outside the rework files is recorded as a late Blocker).
    - `regression_only`: inspect `from_tree..candidate` and affected callers strictly for regressions from rework.
    - `recheck`: evaluate the dispute evidence objectively on the required IDs only; mark `withdrawn` if refuted or `still_open` with concrete rebuttal. New findings are ignored.
 {{taste_block}}
@@ -41,7 +42,8 @@ Each item in `new`:
   "caller_of": "Optional: changed file this unchanged caller breaks against",
   "summary": "Short defect-class title",
   "failure_scenario": "Concrete trigger path and resulting failure",
-  "fix": "Single preferred concrete fix"
+  "fix": "Single preferred concrete fix",
+  "repro": "Optional: a command that reproduces the failure (recorded and shown to later reviewers; not executed in this phase)"
 }
 ```
 To challenge a Decision Ledger entry, add `"reopens": "<DEC-id>"` and non-empty `"evidence"` to the finding.
