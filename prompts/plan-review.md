@@ -1,4 +1,4 @@
-# Independent Plan / Design Review Contract (P2)
+# Independent Plan Risk Gate Contract (P2)
 
 > **READ-ONLY BOUNDARY**: Never modify, create, or delete repo files; never invoke `dev-loop` or spawn subagents.
 
@@ -6,34 +6,40 @@
 - Job: `{{review_job_id}}` | Slot: `{{slot}}` | Scope: `{{review_scope}}`
 - Task dir: `{{task_dir}}` (inspect `prd.md`, `design.md`, `implement.md`, `implement.jsonl`, `check.jsonl` against the real codebase at `{{base_sha}}`).
 - Read pre-existing specs from base via `git show {{base_sha}}:<path>`.
-{{base_review_md_block}}
+{{base_review_md_block}}{{decisions_block}}
 ## Required Finding Dispositions
 {{required_findings_block}}
-For `delta`, verify every required ID against the revised plan docs and flag newly introduced contract or risk flaws.
+For `delta`, verify every required ID against the revised plan docs. Only raise a NEW finding if it is introduced by the changes shown below.
+{{inline_diff_block}}
+## What This Gate Blocks On (and Nothing Else)
+The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `implement.jsonl` are the implementer's notes: findings there are advice and never block.
+A finding blocks only when ALL hold:
+1. `class` is `irreversible` (data loss, destructive migration, no rollback, broken security boundary), `contract_conflict` (contradicts existing interfaces, callers, or base `.trellis/spec/` invariants), or `untestable_acceptance` (an acceptance criterion with no concrete check command or verifiable E2E step). In `delta`, only `irreversible` and `contract_conflict` block.
+2. `file` or `evidence_ref` points to this task's contract docs or a file that exists at `{{base_sha}}`. Never cite sibling or parent `.trellis/tasks/*` dirs.
+3. `failure_scenario` states what concretely fails in implementation or production.
 
-## Review Focus (Testable Contract Only — Not Implementation Details)
-1. **Testable acceptance**: can every PRD acceptance criterion map to a concrete check command or verifiable E2E step? Flag vague or untestable criteria.
-2. **Irreversible risks & failure modes**: flag missing rollback paths, destructive migrations, concurrency hazards, or broken security boundaries.
-3. **Contract conflicts**: flag contradictions with existing codebase interfaces, callers, or base `.trellis/spec/` invariants.
-4. **Skip noise**: do not critique prose style, formatting, speculative abstractions, or low-level code details best decided during implementation. Give one preferred revision per finding.
-5. **Task size**. If independently verifiable subsystems are bundled and unlikely to converge within {{max_rounds}} code review rounds, raise one `Important` recommending queued task slices with acceptance checks anchored to the PRD and base contracts.
+Everything else (test-plan detail, prose, style, process, speculative risks) is still welcome as a non-blocking finding with the matching `class` (`test_gap`, `doc_sync`, `style_nit`, `process_meta`, ...). It is handed to the implementer and to P4 code reviewers as a checklist. Add `verify_by` (a command or concrete P4 check) when the risk is best verified against real code.
+
+**Task size**: if independently verifiable subsystems are bundled and unlikely to converge within {{max_rounds}} code review rounds, do NOT file findings against parent docs. Return a `split` recommendation of 2-3 slices, each with its own acceptance criteria.
 {{taste_block}}
 ## Output Format
-Give a brief summary, then end with a fenced `json` block:
+Give a brief summary, then end with one fenced `json` block. Fill in this skeleton:
 
+{{json_skeleton}}
+
+Each item in `new`:
 ```json
 {
-  "dispositions": {},
-  "new": [
-    {
-      "severity": "Important",
-      "file": ".trellis/tasks/.../design.md",
-      "line": 18,
-      "summary": "Short title of the contract/risk flaw",
-      "failure_scenario": "What fails during implementation or production if executed as planned",
-      "fix": "Single preferred concrete revision"
-    }
-  ]
+  "severity": "Blocker|Important|Nit",
+  "class": "irreversible|contract_conflict|untestable_acceptance|correctness|security|regression|scope_split|test_gap|doc_sync|style_nit|performance|process_meta",
+  "file": "{{task_dir}}/design.md",
+  "line": 18,
+  "evidence_ref": "src/existing_caller.py:42",
+  "summary": "Short title of the contract/risk flaw",
+  "failure_scenario": "What fails during implementation or production if executed as planned",
+  "fix": "Single preferred concrete revision",
+  "verify_by": "Optional: command or P4 check that proves it is handled"
 }
 ```
+Optional top-level `"split": {"reason": "...", "slices": [{"name": "...", "acceptance": "..."}]}`.
 Allowed `severity`: `Blocker`, `Important`, `Nit`, `Pre-existing`. Allowed disposition `status`: `fixed`, `still_open`, `withdrawn`.
