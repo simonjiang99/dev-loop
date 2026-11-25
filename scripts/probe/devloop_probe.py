@@ -95,7 +95,7 @@ def pytest_sessionfinish(session, exitstatus):
             rel_d = "" if rp == root else _rel(rp, root)
             if not any(part in _SKIP_DIRS for part in rel_d.split("/") if part):
                 repo_sys_dirs.append(rp)
-    conftests, loaded, external, shadow = {}, {}, {}, {}
+    conftests, loaded, external, shadow, ext_shadow = {}, {}, {}, {}, {}
     for plugin in session.config.pluginmanager.get_plugins():
         f = getattr(plugin, "__file__", None)
         if f and os.path.basename(f) == "conftest.py":
@@ -128,13 +128,18 @@ def pytest_sessionfinish(session, exitstatus):
         mod_rel = mod_name.replace(".", os.sep)
         src_idx = next((idx for idx, sp in enumerate(sys_path_real) if _owns_mod(sp, mod_name, rf)), len(sys_path_real))
         for sp in sys_path_real[:src_idx]:
-            if sp not in repo_sys_dirs:
+            in_repo_sp = sp in repo_sys_dirs
+            in_ext_sp = (not in_repo_sp) and sp in pypath_dirs
+            if not (in_repo_sp or in_ext_sp):
                 continue
             for stem in (top, mod_rel):
                 for cand_f in (os.path.join(sp, stem + ".py"), os.path.join(sp, stem, "__init__.py")):
                     if not os.path.exists(cand_f):
-                        crel = _rel(cand_f, root)
-                        if not any(part in _SKIP_DIRS for part in crel.split("/")):
-                            shadow[crel] = None
+                        if in_repo_sp:
+                            crel = _rel(cand_f, root)
+                            if not any(part in _SKIP_DIRS for part in crel.split("/")):
+                                shadow[crel] = None
+                        else:
+                            ext_shadow[os.path.realpath(cand_f)] = None
     _write({"kind": "harness", "conftests": conftests, "loaded": loaded, "external": external,
-            "shadow": shadow, "exitstatus": int(exitstatus)})
+            "shadow": shadow, "ext_shadow": ext_shadow, "exitstatus": int(exitstatus)})

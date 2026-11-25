@@ -9,6 +9,7 @@ import difflib
 import hashlib
 import io
 import json
+import posixpath
 import re
 import tokenize
 from typing import Any, Callable, Iterable
@@ -97,34 +98,34 @@ def near(line: int | None, lines: set[int] | None) -> bool:
     return line is None or not lines or any(abs(line - c) <= LINE_TOLERANCE for c in lines)
 
 
-def _shell_segments_meta(cmd: str) -> list[list[tuple[str, bool]]]:
-    """Minimal POSIX-sh command splitter returning `(word, was_quoted)` per segment.
+def _shell_segments_meta(cmd: str) -> list[list[list[tuple[str, bool]]]]:
+    """Minimal POSIX-sh command splitter returning per-character `(char, quoted)` lists for each word in each segment.
 
     Preserves quotes, backslash escapes, multiline quotes, mid-word `#`, ignores unquoted `# ...` comments
     until newline, and splits segments on `;`, `\\n`, `&`, `|`, `(`, `)`.
     """
-    segs: list[list[tuple[str, bool]]] = []
-    cur: list[tuple[str, bool]] = []
-    buf: list[str] = []
-    in_word, quoted, quote, i, n = False, False, "", 0, len(cmd)
+    segs: list[list[list[tuple[str, bool]]]] = []
+    cur: list[list[tuple[str, bool]]] = []
+    buf: list[tuple[str, bool]] = []
+    in_word, quote, i, n = False, "", 0, len(cmd)
     while i < n:
         ch = cmd[i]
         if quote == "'":
             if ch == "'":
                 quote = ""
             else:
-                buf.append(ch)
+                buf.append((ch, True))
             i += 1
         elif quote == '"':
             if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
                 if cmd[i + 1] != "\n":
-                    buf.append(cmd[i + 1])
+                    buf.append((cmd[i + 1], True))
                 i += 2
             elif ch == '"':
                 quote = ""
                 i += 1
             else:
-                buf.append(ch)
+                buf.append((ch, True))
                 i += 1
         else:
             if ch == "#" and not in_word:
@@ -135,38 +136,57 @@ def _shell_segments_meta(cmd: str) -> list[list[tuple[str, bool]]]:
                 i = n if nl == -1 else nl + 1
             elif ch == "\\" and i + 1 < n:
                 if cmd[i + 1] != "\n":
-                    buf.append(cmd[i + 1])
-                    in_word, quoted = True, True
+                    buf.append((cmd[i + 1], True))
+                    in_word = True
                 i += 2
             elif ch in ("'", '"'):
-                quote, in_word, quoted = ch, True, True
+                quote, in_word = ch, True
                 i += 1
             elif ch in " \t\r<>":
                 if in_word:
-                    cur.append(("".join(buf), quoted))
-                    buf, in_word, quoted = [], False, False
+                    cur.append(buf)
+                    buf, in_word = [], False
                 i += 1
             elif ch in "\n&|;()":
                 if in_word:
-                    cur.append(("".join(buf), quoted))
-                    buf, in_word, quoted = [], False, False
+                    cur.append(buf)
+                    buf, in_word = [], False
                 if cur:
                     segs.append(cur)
                     cur = []
                 i += 1
             else:
-                buf.append(ch)
+                buf.append((ch, False))
                 in_word = True
                 i += 1
     if in_word:
-        cur.append(("".join(buf), quoted))
+        cur.append(buf)
     if cur:
         segs.append(cur)
     return segs
 
 
+def _tok_str(tok: list[tuple[str, bool]]) -> str:
+    return "".join(ch for ch, _ in tok)
+
+
+def _tok_quoted(tok: list[tuple[str, bool]]) -> bool:
+    return any(q for _, q in tok)
+
+
+def _tok_has_unquoted_glob(tok: list[tuple[str, bool]]) -> bool:
+    for i, (ch, q) in enumerate(tok):
+        if q:
+            continue
+        if ch in ("*", "?"):
+            return True
+        if ch == "[" and any(c == "]" and not q2 for c, q2 in tok[i + 1:]):
+            return True
+    return False
+
+
 def _shell_segments(cmd: str) -> list[list[str]]:
-    return [[w for w, _ in seg] for seg in _shell_segments_meta(cmd)]
+    return [[_tok_str(t) for t in seg] for seg in _shell_segments_meta(cmd)]
 
 
 def _shell_words(cmd: str) -> list[str]:
@@ -186,28 +206,63 @@ _PY_INTERP_RX = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _SH_INTERPS = {"sh", "bash", "zsh"}
 _OTHER_INTERPS = {"node", "bun", "deno", "tsx", "ruby", "perl"}
 _LONG_CONFIG_FLAGS = {"--config", "--config-file", "--file", "--settings"}
-_ENV_VAL_FLAGS = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}
 _TIMEOUT_VAL_FLAGS = {"-k", "--kill-after", "-s", "--signal"}
 _STDBUF_VAL_FLAGS = {"-i", "--input", "-o", "--output", "-e", "--error"}
+_SHELL_PREFIX_KW = {"if", "elif", "then", "else", "do", "while", "until", "!", "{"}
+_SHELL_CLOSE_KW = {"fi", "done", "esac", "}"}
 
 
-def _unwrap_segment(seg: list[tuple[str, bool]]) -> tuple[tuple[str, bool], list[tuple[str, bool]]] | None:
-    """Strip leading VAR=val assignments and command wrappers (`env`, `command`, `exec`, `time`, `nohup`, `nice`, `timeout`, `stdbuf`)."""
-    i, n = 0, len(seg)
-    while i < n:
-        w, _q = seg[i]
+def _join_cwd(cwd: str, rel: str) -> str:
+    if not cwd or rel.startswith("/"):
+        return rel
+    joined = posixpath.normpath(posixpath.join(cwd, rel))
+    return "" if joined == "." else joined
+
+
+def _unwrap_segment(seg: list[list[tuple[str, bool]]]) -> tuple[list[tuple[str, bool]], list[list[tuple[str, bool]]], str] | None:
+    """Strip compound-shell keywords, VAR=val assignments, and wrappers (`env` incl. `-C`/`-S`, `command`, `exec`,
+    `time`, `nohup`, `nice`, `timeout`, `stdbuf`). Returns `(exe_tok, arg_toks, cwd_prefix)`."""
+    toks = list(seg)
+    cwd = ""
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        w, any_q = _tok_str(tok), _tok_quoted(tok)
+        if not any_q and w in _SHELL_PREFIX_KW:
+            i += 1
+            continue
+        if not any_q and w in _SHELL_CLOSE_KW:
+            return None
         if _ENV_ASSIGN_RX.match(w):
             i += 1
             continue
         base = w.rsplit("/", 1)[-1]
         if base == "env":
             i += 1
-            while i < n:
-                aw = seg[i][0]
+            while i < len(toks):
+                aw = _tok_str(toks[i])
                 if aw == "--":
                     i += 1
                     break
-                if aw in _ENV_VAL_FLAGS:
+                if aw in ("-C", "--chdir") and i + 1 < len(toks):
+                    cwd = _join_cwd(cwd, _tok_str(toks[i + 1]))
+                    i += 2
+                    continue
+                if aw.startswith("--chdir="):
+                    cwd = _join_cwd(cwd, aw.split("=", 1)[1])
+                    i += 1
+                    continue
+                if aw in ("-S", "--split-string") and i + 1 < len(toks):
+                    sub = _shell_segments_meta(_tok_str(toks[i + 1]))
+                    spliced = sub[0] if sub else []
+                    toks = toks[:i] + spliced + toks[i + 2:]
+                    continue
+                if aw.startswith("--split-string="):
+                    sub = _shell_segments_meta(aw.split("=", 1)[1])
+                    spliced = sub[0] if sub else []
+                    toks = toks[:i] + spliced + toks[i + 1:]
+                    continue
+                if aw in ("-u", "--unset"):
                     i += 2
                     continue
                 if aw.startswith("-") or _ENV_ASSIGN_RX.match(aw):
@@ -217,19 +272,19 @@ def _unwrap_segment(seg: list[tuple[str, bool]]) -> tuple[tuple[str, bool], list
             continue
         if base == "command":
             i += 1
-            while i < n and seg[i][0].startswith("-"):
-                aw = seg[i][0]
+            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
+                aw = _tok_str(toks[i])
                 if aw == "--":
                     i += 1
                     break
                 if any(c in aw[1:] for c in "vV"):
-                    return None  # `command -v/-V` inspects PATH, does not execute
+                    return None
                 i += 1
             continue
         if base == "exec":
             i += 1
-            while i < n and seg[i][0].startswith("-"):
-                aw = seg[i][0]
+            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
+                aw = _tok_str(toks[i])
                 if aw == "--":
                     i += 1
                     break
@@ -237,16 +292,16 @@ def _unwrap_segment(seg: list[tuple[str, bool]]) -> tuple[tuple[str, bool], list
             continue
         if base in ("time", "nohup"):
             i += 1
-            while i < n and seg[i][0].startswith("-"):
-                aw = seg[i][0]
+            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
+                aw = _tok_str(toks[i])
                 i += 1
                 if aw == "--":
                     break
             continue
         if base == "nice":
             i += 1
-            while i < n and seg[i][0].startswith("-"):
-                aw = seg[i][0]
+            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
+                aw = _tok_str(toks[i])
                 if aw == "--":
                     i += 1
                     break
@@ -254,35 +309,35 @@ def _unwrap_segment(seg: list[tuple[str, bool]]) -> tuple[tuple[str, bool], list
             continue
         if base == "timeout":
             i += 1
-            while i < n and seg[i][0].startswith("-"):
-                aw = seg[i][0]
+            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
+                aw = _tok_str(toks[i])
                 if aw == "--":
                     i += 1
                     break
                 i += 2 if aw in _TIMEOUT_VAL_FLAGS else 1
-            if i < n:
-                i += 1  # duration positional arg
+            if i < len(toks):
+                i += 1
             continue
         if base == "stdbuf":
             i += 1
-            while i < n and seg[i][0].startswith("-"):
-                aw = seg[i][0]
+            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
+                aw = _tok_str(toks[i])
                 if aw == "--":
                     i += 1
                     break
                 i += 2 if aw in _STDBUF_VAL_FLAGS else 1
             continue
-        return seg[i], seg[i + 1:]
+        return tok, toks[i + 1:], cwd
     return None
 
 
 def command_executables(checks: Iterable[str]) -> set[str]:
-    """Lowercase basenames of effective executables across all segments (after unwrapping env/command/wrappers)."""
+    """Lowercase basenames of effective executables across all segments (handles compound statements & wrappers)."""
     out: set[str] = set()
     for cmd in checks:
         for seg in _shell_segments_meta(cmd):
             if unwrapped := _unwrap_segment(seg):
-                out.add(unwrapped[0][0].rsplit("/", 1)[-1].lower())
+                out.add(_tok_str(unwrapped[0]).rsplit("/", 1)[-1].lower())
     return out
 
 
@@ -297,39 +352,106 @@ def _interpreter_kind(exe: str) -> str | None:
     return None
 
 
-def _repo_rel(raw: str) -> str | None:
+def _repo_rel(raw: str, cwd: str = "") -> str | None:
     if not raw or raw.startswith("/"):
         return None
-    p = norm_path(raw.split("::", 1)[0])
-    return p if p and not p.startswith("/") else None
+    base_raw = raw.split("::", 1)[0]
+    p = norm_path(_join_cwd(cwd, base_raw))
+    if not p or p.startswith("/") or ".." in p.split("/"):
+        return None
+    return p
 
 
-def _add_harness_spec(raw: str, quoted: bool, exact: set[str], globs: set[str]) -> None:
-    if p := _repo_rel(raw):
-        if not quoted and any(c in p for c in "*?"):
-            globs.add(p)
+def _tok_with_cwd(tok: list[tuple[str, bool]], cwd: str) -> list[tuple[str, bool]]:
+    # Strip pytest `::node` suffix before applying cwd prefix.
+    cut = len(tok)
+    for idx in range(len(tok) - 1):
+        if tok[idx][0] == ":" and tok[idx + 1][0] == ":":
+            cut = idx
+            break
+    parts = list(tok[:cut])
+    while len(parts) >= 2 and parts[0][0] == "." and parts[1][0] == "/":
+        parts = parts[2:]
+    if cwd and not cwd.startswith("/"):
+        prefix = [(c, True) for c in cwd.rstrip("/")] + [("/", True)]
+        parts = prefix + parts
+    return parts
+
+
+def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
+    out = ["^"]
+    i, n = 0, len(parts)
+    while i < n:
+        ch, q = parts[i]
+        if q:
+            out.append(re.escape(ch))
+            i += 1
+        elif ch == "*":
+            if i + 1 < n and parts[i + 1] == ("*", False):
+                if i + 2 < n and parts[i + 2] == ("/", False):
+                    out.append("(?:^|.*/)")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and parts[j][0] in ("!", "^") and not parts[j][1]:
+                j += 1
+            if j < n and parts[j][0] == "]" and not parts[j][1]:
+                j += 1
+            while j < n and not (parts[j][0] == "]" and not parts[j][1]):
+                j += 1
+            if j < n:
+                neg = i + 1 < j and parts[i + 1][0] in ("!", "^") and not parts[i + 1][1]
+                body_start = i + 2 if neg else i + 1
+                inner = "".join(re.escape(c) if c in "\\[]^-" else c for c, _ in parts[body_start:j])
+                out.append(f"[^{inner}/]" if neg else f"(?!/)([{inner}])")
+                i = j + 1
+            else:
+                out.append(re.escape("["))
+                i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[str, re.Pattern[str]]]:
+    exact: set[str] = set()
+    globs: dict[str, re.Pattern[str]] = {}
+    harness_or_test = HARNESS_GLOBS + TEST_GLOBS
+
+    def add_tok(tok: list[tuple[str, bool]], cwd: str) -> None:
+        raw = _tok_str(tok)
+        p = _repo_rel(raw, cwd)
+        if not p:
+            return
+        ptok = _tok_with_cwd(tok, cwd)
+        if _tok_has_unquoted_glob(ptok):
+            globs.setdefault(p, _shell_glob_to_rx(ptok))
         else:
             exact.add(p)
 
-
-def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
-    """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by gate commands.
-
-    Unlike `registered_paths`, excludes product files passed as targets to compilers/linters
-    (e.g. `py_compile app.py`, `mypy src/core.py`).
-    """
-    exact: set[str] = set()
-    globs: set[str] = set()
-    harness_or_test = HARNESS_GLOBS + TEST_GLOBS
     for cmd in checks:
         for seg in _shell_segments_meta(cmd):
             unwrapped = _unwrap_segment(seg)
             if not unwrapped:
                 continue
-            (exe, exe_q), args = unwrapped
+            exe_tok, args, cwd = unwrapped
+            exe = _tok_str(exe_tok)
+            if cwd.startswith("/"):
+                continue  # command runs outside repo
             # (1) Executable script itself (repo-relative path)
             if "/" in exe and not exe.startswith("/"):
-                _add_harness_spec(exe, exe_q, exact, globs)
+                add_tok(exe_tok, cwd)
             # (2) First non-flag positional script arg to an interpreter (when not running -c/-m/-e)
             interp = _interpreter_kind(exe)
             py_mod_idx: int | None = None
@@ -338,17 +460,17 @@ def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
             if interp:
                 j = 0
                 while j < len(args):
-                    a, aq = args[j]
+                    a = _tok_str(args[j])
                     if a == "--":
                         j += 1
                         if j < len(args):
-                            _add_harness_spec(args[j][0], args[j][1], exact, globs)
+                            add_tok(args[j], cwd)
                             script_arg_start = j + 1
                         break
                     if interp == "python":
                         if a == "-m" or (a.startswith("-") and not a.startswith("--") and "m" in a[1:]):
                             if j + 1 < len(args):
-                                py_mod_name, py_mod_idx = args[j + 1][0], j + 2
+                                py_mod_name, py_mod_idx = _tok_str(args[j + 1]), j + 2
                             break
                         if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
                             break
@@ -377,7 +499,7 @@ def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
                         if a.startswith("-"):
                             j += 1
                             continue
-                    _add_harness_spec(a, aq, exact, globs)
+                    add_tok(args[j], cwd)
                     script_arg_start = j + 1
                     break
             # (3) Explicit config flag values (-c/--config/--config-file/-f/--file/--settings)
@@ -385,31 +507,44 @@ def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
             short_start = 0 if not interp else (script_arg_start if script_arg_start is not None else (py_mod_idx if py_mod_idx is not None else len(args)))
             j = 0
             while j < len(args):
-                a, aq = args[j]
-                val: tuple[str, bool] | None = None
+                a = _tok_str(args[j])
                 if "=" in a:
-                    flag, rest = a.split("=", 1)
-                    if flag in _LONG_CONFIG_FLAGS:
-                        val = (rest, aq)
+                    eq_i = a.index("=")
+                    if a[:eq_i] in _LONG_CONFIG_FLAGS:
+                        add_tok(args[j][eq_i + 1:], cwd)
                 elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in ("-c", "-f")):
-                    if j + 1 < len(args) and not args[j + 1][0].startswith("-"):
-                        val = args[j + 1]
+                    if j + 1 < len(args) and not _tok_str(args[j + 1]).startswith("-"):
+                        add_tok(args[j + 1], cwd)
                         j += 1
-                if val:
-                    _add_harness_spec(val[0], val[1], exact, globs)
                 j += 1
             # (4) File arguments matching HARNESS_GLOBS + TEST_GLOBS (skip pytest `-k`/`-m` filter expressions)
             skip_next = False
-            for j, (a, aq) in enumerate(args):
+            for j, tok in enumerate(args):
+                a = _tok_str(tok)
                 if skip_next:
                     skip_next = False
                     continue
                 if a in ("-k", "-m") and (not interp or (py_mod_idx is not None and j >= py_mod_idx)):
                     skip_next = True
                     continue
-                if not a.startswith("-") and (p := _repo_rel(a)) and match_globs([p], harness_or_test):
-                    _add_harness_spec(a, aq, exact, globs)
+                if not a.startswith("-") and (p := _repo_rel(a, cwd)) and match_globs([p], harness_or_test):
+                    add_tok(tok, cwd)
     return exact, globs
+
+
+def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
+    """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by gate commands."""
+    exact, globs = _collect_harness_specs(checks)
+    return exact, set(globs)
+
+
+def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str]) -> set[str]:
+    """Expand unquoted shell globs (including `[...]` and partial quotes like `"tests/"*.py`) against `base_blobs`."""
+    _, globs = _collect_harness_specs(checks)
+    if not globs:
+        return set()
+    rxs = list(globs.values())
+    return {p for p in base_blobs if any(rx.match(p) for rx in rxs)}
 
 
 def harness_command_paths(checks: Iterable[str]) -> set[str]:
@@ -895,14 +1030,16 @@ def _py_comment_tokens(comment: str) -> list[str]:
     return toks
 
 
-def _py_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
+def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
+    """Extract all effective Python suppressions across the whole file plus shortcut comments on `shortcut_lines`."""
     toks: dict[str, list[int]] = {}
     comments: list[tuple[int, str]] = []
     stream = list(tokenize.generate_tokens(io.StringIO(text).readline))
     code = [t for t in stream if t.type in (tokenize.NAME, tokenize.OP)]
     for t in stream:
-        if t.type == tokenize.COMMENT and t.start[0] in lines:
-            comments.append((t.start[0], t.string))
+        if t.type == tokenize.COMMENT:
+            if t.start[0] in shortcut_lines:
+                comments.append((t.start[0], t.string))
             for tok in _py_comment_tokens(t.string):
                 toks.setdefault(tok, []).append(t.start[0])
     for j, t in enumerate(code):
@@ -913,7 +1050,7 @@ def _py_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[
             parts.append(code[k + 2].string)
             k += 2
         dotted = ".".join(parts)  # dotted names compare exactly: `skipUnless` is never a prefix match
-        if dotted in TEST_SKIP_NAMES and t.start[0] in lines:
+        if dotted in TEST_SKIP_NAMES:
             toks.setdefault(f"test-skip:{dotted}", []).append(t.start[0])
     return toks, comments
 
@@ -943,16 +1080,19 @@ def _js_comment_tokens(body: str, is_block: bool, line_start: bool) -> list[str]
     return toks
 
 
-_JS_REGEX_PREV = set("([{:;,=!?&|~^+-*%<>")
+_JS_REGEX_PREV = set("([{:;,=!?&|~^+-*%<>}")
 _JS_REGEX_KW = {"return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "else", "do"}
+_JS_CTRL_PAREN_KW = {"if", "while", "for", "with"}
 
 
-def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
-    """Stateful JS/TS lexer: tracks strings (with escapes), template literals (with `${...}`), regexes, and multi-line comments."""
+def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
+    """Whole-file stateful JS/TS lexer: tracks strings (with escapes), template literals (with `${...}`),
+    statement-vs-expression regex literals (`if (true) /[/*]/`), and multi-line comments."""
     toks: dict[str, list[int]] = {}
     line_comments: list[tuple[int, str]] = []
     state = "code"
     tmpl_braces: list[int] = []
+    paren_ctrl: list[bool] = []
     in_regex_cls = False
     ln = 1
     line_has_code = False
@@ -974,11 +1114,10 @@ def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[
                 if end == -1:
                     end = n
                 body = text[i + 2:end].rstrip("\r")
-                if ln in lines:
-                    if not line_has_code:
-                        line_comments.append((ln, "//" + body))
-                    for tok in _js_comment_tokens(body.strip(), is_block=False, line_start=not line_has_code):
-                        toks.setdefault(tok, []).append(ln)
+                if ln in shortcut_lines and not line_has_code:
+                    line_comments.append((ln, "//" + body))
+                for tok in _js_comment_tokens(body.strip(), is_block=False, line_start=not line_has_code):
+                    toks.setdefault(tok, []).append(ln)
                 i = end
             elif ch == "/" and i + 1 < n and text[i + 1] == "*":
                 start_ln, start_has_code = ln, line_has_code
@@ -988,10 +1127,9 @@ def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[
                     cur_ln = start_ln + off
                     if off > 0:
                         line_start_state[cur_ln] = "block"
-                    if cur_ln in lines:
-                        cleaned = seg.rstrip("\r").lstrip("* \t").strip()
-                        for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
-                            toks.setdefault(tok, []).append(cur_ln)
+                    cleaned = seg.rstrip("\r").lstrip("* \t").strip()
+                    for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
+                        toks.setdefault(tok, []).append(cur_ln)
                 ln = start_ln + raw.count("\n")
                 if raw.count("\n") > 0:
                     line_has_code = False
@@ -1005,6 +1143,16 @@ def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[
                 state = "tmpl"
                 line_has_code = True
                 last_tok = "`"
+                i += 1
+            elif ch == "(":
+                paren_ctrl.append(last_tok in _JS_CTRL_PAREN_KW)
+                line_has_code = True
+                last_tok = "("
+                i += 1
+            elif ch == ")":
+                was_ctrl = paren_ctrl.pop() if paren_ctrl else False
+                line_has_code = True
+                last_tok = ")stmt" if was_ctrl else ")"
                 i += 1
             elif ch == "{":
                 if tmpl_braces:
@@ -1024,7 +1172,7 @@ def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[
                 i += 1
             elif ch == "/":
                 line_has_code = True
-                if last_tok == "" or last_tok in _JS_REGEX_PREV or last_tok in _JS_REGEX_KW:
+                if last_tok in ("", ")stmt") or last_tok in _JS_REGEX_PREV or last_tok in _JS_REGEX_KW:
                     state, in_regex_cls = "regex", False
                 else:
                     last_tok = "/"
@@ -1100,16 +1248,18 @@ def _js_markers(text: str, lines: set[int]) -> tuple[dict[str, list[int]], list[
                 i += 1
             else:
                 i += 1
-    src = text.split("\n")
-    for n_ln in sorted(lines):
-        if 1 <= n_ln <= len(src) and line_start_state.get(n_ln) == "code":
-            if _JS_SKIP_RX.match(src[n_ln - 1].lstrip()):
-                toks.setdefault("test-skip:*", []).append(n_ln)
+    for n_ln, raw_ln in enumerate(text.split("\n"), 1):
+        if line_start_state.get(n_ln) == "code" and _JS_SKIP_RX.match(raw_ln.lstrip()):
+            toks.setdefault("test-skip:*", []).append(n_ln)
     return toks, line_comments
 
 
 def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], added: set[int]) -> tuple[dict[str, dict[str, list[int]]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """({"removed": {token: lines}, "added": {token: lines}}, shortcuts, audit) for one changed file."""
+    """({"removed": {token: lines}, "added": {token: lines}}, shortcuts, audit) for one changed file.
+
+    Python and JS/TS compute whole-file effective suppressions on base vs candidate so lexical boundary changes
+    outside the Git hunk (e.g. closing a template literal or triple-quoted string) cannot smuggle suppressions in.
+    """
     ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
     sides: dict[str, dict[str, list[int]]] = {"removed": {}, "added": {}}
     shortcuts: list[dict[str, Any]] = []
@@ -1117,16 +1267,16 @@ def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], a
     cand_lines = cand_text.splitlines()
     if ext in PY_EXT:
         try:
-            sides["removed"] = _py_markers(base_text, removed)[0]
-            sides["added"], comments = _py_markers(cand_text, added)
+            sides["removed"] = _py_markers(base_text, set())[0] if base_text else {}
+            sides["added"], comments = _py_markers(cand_text, added) if cand_text else ({}, [])
         except (tokenize.TokenError, IndentationError, SyntaxError) as e:  # unparseable: audit only, never silent
             return {"removed": {}, "added": {}}, [], [{"file": path, "line": None, "text": f"tokenize failed: {e}"}]
         for ln, c in comments:
             if m := _SHORTCUT_RX.match(c.strip()):
                 shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
     elif ext in JS_EXT:
-        sides["removed"] = _js_markers(base_text, removed)[0]
-        sides["added"], jcomments = _js_markers(cand_text, added)
+        sides["removed"] = _js_markers(base_text, set())[0] if base_text else {}
+        sides["added"], jcomments = _js_markers(cand_text, added) if cand_text else ({}, [])
         for ln, c in jcomments:
             if m := _SHORTCUT_RX.match(c.strip()):
                 shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})

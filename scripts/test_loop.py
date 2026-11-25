@@ -2958,8 +2958,13 @@ class DevLoopV4Tests(_Harness):
         self.ingest(run_id3, 20)
         self.assertEqual(self.loop("approve", "--run", run_id3, "--target", "rework:P2-1", "--user-said", "revise", expected_rc=0)[1]["action"], "REVISE_PLAN")
         prd3.write_text("# PRD\nv3\n```acceptance\npass: true\n```\n")
-        # Missing baseline plan snapshot must halt explicitly, never fall back to R1.
+        # Partial snapshot loss (`plan-s2` dir exists with design.md, but prd.md is missing) must also halt PLAN_SNAPSHOT_MISSING.
         s2_dir = self.rt() / run_id3 / "t1" / "plan-s2"
+        saved_prd = (s2_dir / "prd.md").read_bytes()
+        (s2_dir / "prd.md").unlink()
+        self.assertEqual(self.loop("next", "--run", run_id3, expected_rc=20)[1]["reason"], "PLAN_SNAPSHOT_MISSING")
+        (s2_dir / "prd.md").write_bytes(saved_prd)
+        # Whole missing baseline plan snapshot must halt explicitly, never fall back to R1.
         saved_s2 = {p.name: p.read_bytes() for p in s2_dir.iterdir()}
         shutil.rmtree(s2_dir)
         self.assertEqual(self.loop("next", "--run", run_id3, expected_rc=20)[1]["reason"], "PLAN_SNAPSHOT_MISSING")
@@ -2984,14 +2989,16 @@ class DevLoopV4Tests(_Harness):
         self.assertGreater(self.state(run_id3)["task"]["plan_snap_seq"], 3)
 
     def test_a1_f02b_shadowing_ignored_module_dispute_mutation_and_archive_resume_guards(self) -> None:
-        ext = Path(self._tmp.name) / "extshadow"
-        ext.mkdir()
-        (ext / "shadow_mod.py").write_text("OK = True\n")
-        self.extra_env = {"PYTHONPATH": str(ext)}
-        self.commit({".gitignore": "__pycache__/\n*.pyc\nshadow_mod.py\ngen_mod.py\n"})
+        ext_early = Path(self._tmp.name) / "extearly"
+        ext_late = Path(self._tmp.name) / "extshadow"
+        ext_early.mkdir()
+        ext_late.mkdir()
+        (ext_late / "shadow_mod.py").write_text("OK = True\n")
+        self.extra_env = {"PYTHONPATH": os.pathsep.join([str(ext_early), str(ext_late)])}
+        self.commit({".gitignore": "__pycache__/\n*.pyc\nshadow_mod.py\ngen_mod.py\nignored_helper.py\n", ".gitattributes": "* text=auto\n"})
         (self.repo / "gen_mod.py").write_text("OK = True\n")
-        # (a) Newly added git-ignored shadowing module invalidates BOTH P2 base cache and candidate credential;
-        #     `dispute --check` mutating an ignored module halts instead of extending the credential.
+        # (a) Newly added git-ignored shadowing module (repo or earlier PYTHONPATH dir) invalidates base cache & credential;
+        #     `dispute --check` mutating an ignored module halts EVEN WHEN the old credential is already invalid.
         tdir = self.create_task("11-25-f2s", with_design=True)
         (self.repo / tdir / "helper_s.py").write_text("FACTOR = 1\n")
         (self.repo / tdir / "test_acc.py").write_text(
@@ -3023,11 +3030,23 @@ class DevLoopV4Tests(_Harness):
         tampered = self.loop("dispute", "--run", run_id, "--id", "F1-1", "--evidence", "ok", "--check", tamper_cmd, expected_rc=30)[1]
         self.assertEqual((tampered["reason"], tampered["mutated_files"]), ("CHECK_MUTATED_WORKTREE", ["gen_mod.py"]))
         self.assertEqual(self.state(run_id)["task"]["verification"]["status"], "failed")
+        # Even while verification is ALREADY invalid (was_valid=False), a dispute check mutating gen_mod.py MUST STILL halt!
+        tamper_cmd2 = "python3 -c \"open('gen_mod.py', 'w').write('OK = True  # mutated while stale\\n')\""
+        tampered2 = self.loop("dispute", "--run", run_id, "--id", "F1-1", "--evidence", "ok", "--check", tamper_cmd2, expected_rc=30)[1]
+        self.assertEqual((tampered2["reason"], tampered2["mutated_files"]), ("CHECK_MUTATED_WORKTREE", ["gen_mod.py"]))
+        self.assertNotIn(tamper_cmd2, self.state(run_id)["task"]["check_sources"])
         (self.repo / "gen_mod.py").write_text("OK = True\n")
         s2 = self.code_round(run_id, MUL_OK + "# fixed\n")
         self.write_reply(s2["jobs"][0], reply_json(disp={"F1-1": {"status": "fixed"}}))
         self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
-        # Drop a new git-ignored shadow_mod.py AFTER snapshot passed: credential must go stale immediately.
+        # Drop a shadowing module in EARLIER PYTHONPATH dir (/extearly/shadow_mod.py): credential must go stale!
+        early_mod = ext_early / "shadow_mod.py"
+        early_mod.write_text("OK = False\n")
+        stale_ext = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((stale_ext["action"], stale_ext["reason"]), ("FIX_CHECKS", "VERIFICATION_STALE"))
+        self.assertTrue(any(p.endswith("shadow_mod.py") for p in stale_ext["drifted_files"]), stale_ext["drifted_files"])
+        early_mod.unlink()
+        # Drop a new git-ignored shadow_mod.py at repo root AFTER snapshot passed: credential must go stale immediately.
         (self.repo / "shadow_mod.py").write_text("OK = True\n")
         stale = self.loop("next", "--run", run_id, expected_rc=0)[1]
         self.assertEqual((stale["action"], stale["reason"]), ("FIX_CHECKS", "VERIFICATION_STALE"))
@@ -3038,16 +3057,18 @@ class DevLoopV4Tests(_Harness):
         legacy_task = json.loads(json.dumps(self.state(run_id)["task"]))
         del legacy_task["verification"]["ignored_files"]
         self.assertFalse(loop.credential_ok(legacy_task, self.repo))
-        # (b) Normal archive + archive/journal crash resume + real drift before resume blocked by CLOSE_GUARD_FAILED.
-        done = self.loop("finish-task", "--run", run_id, "--title", "feat: f2s", "--summary", "s", expected_rc=0)[1]
+        # (b) Normal archive + archive/journal crash resume + mid-archive crash (moved before archive_paths saved) + CRLF helper!
+        self.loop("finish-task", "--run", run_id, "--title", "feat: f2s", "--summary", "s", expected_rc=0)
         self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
         self.loop("finish-run", "--run", run_id, expected_rc=0)
-        # Second task: simulate crash right after commit (stage="archive") and after archive (stage="journal").
+        # Second task: includes BOTH CRLF in-tree helper AND git-ignored helper inside task_dir.
         tdir2 = self.create_task("11-25-f2r")
-        (self.repo / tdir2 / "helper_r.py").write_text("FACTOR = 1\n")
+        (self.repo / tdir2 / "helper_r.py").write_bytes(b"FACTOR = 1\r\n")
+        (self.repo / tdir2 / "ignored_helper.py").write_text("BONUS = 0\n")
         (self.repo / tdir2 / "test_acc.py").write_text(
             "import pathlib, sys\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))\n"
-            "import app, gen_mod, helper_r\n\n\ndef test_new():\n    assert gen_mod.OK and getattr(app, 'sub', lambda a, b: 0)(5, 2) * helper_r.FACTOR == 3\n"
+            "import app, gen_mod, helper_r, ignored_helper\n\n\n"
+            "def test_new():\n    assert gen_mod.OK and getattr(app, 'sub', lambda a, b: 0)(5, 2) * helper_r.FACTOR + ignored_helper.BONUS == 3\n"
         )
         with open(self.repo / tdir2 / "prd.md", "a") as fh:
             fh.write(f"```acceptance\nred: {tdir2}/test_acc.py::test_new\n```\n")
@@ -3061,17 +3082,19 @@ class DevLoopV4Tests(_Harness):
         st2["task"]["finish"].update(stage="archive", title="feat: f2r", summary="s", branch=st2["branch"],
                                      work_sha=work_sha, idempotency_key="dl-f2r-resume")
         self.state_path(run_id2).write_text(json.dumps(st2))
-        # Drift before archive resume: BOTH next and finish-task must halt with CLOSE_GUARD_FAILED.
-        (self.repo / "gen_mod.py").write_text("OK = True  # drifted before archive\n")
-        self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        # Simulate crash AFTER task.py archive moved task_dir -> archive/2026-11/11-25-f2r, BEFORE archive_paths was saved!
+        arch_dir = self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2r"
+        arch_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.repo / tdir2), str(arch_dir))
+        # Tampering with archived helper BEFORE archive commits must be blocked BEFORE any archive commit happens!
+        (arch_dir / "helper_r.py").write_bytes(b"FACTOR = 99\r\n")
         self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
-        self.assertIsNone(self.state(run_id2)["task"]["terminal_state"])
-        # Restore gen_mod.py -> clean archive resume succeeds to PASS; also check journal resume drift guard.
-        (self.repo / "gen_mod.py").write_text("OK = True\n")
-        # Run archive step then test journal resume drift before completing cleanly.
+        self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), work_sha)  # no commit written!
+        # Restore CRLF helper -> clean mid-archive resume (with git-ignored helper moved too!) completes to PASS.
+        (arch_dir / "helper_r.py").write_bytes(b"FACTOR = 1\r\n")
         self.loop("finish-task", "--run", run_id2, expected_rc=0)
         self.assertEqual(self.state(run_id2)["task"]["terminal_state"], "PASS")
-        # Roll back terminal_state/stage to "journal" (post-archive) to verify journal resume also blocks on drift.
+        # Roll back terminal_state/stage to "journal" (post-archive) to verify journal resume blocks on drift.
         st_j = self.state(run_id2)
         st_j["task"]["finish"]["stage"] = "journal"
         st_j["task"]["terminal_state"] = None
@@ -3099,7 +3122,7 @@ class DevLoopV4Tests(_Harness):
         self.commit({
             ".devloop/manifest.json": json.dumps({
                 "schema": 1,
-                "gate": [{"name": "npm-abs", "cmd": f"{fake_npm} --prefix {tdir} test"}],
+                "gate": [{"name": "npm-abs-if", "cmd": f"if {fake_npm} --prefix {tdir} test; then :; else exit 1; fi"}],
                 "protect": [f"{tdir}/locked.txt"],
             }),
             f"{tdir}/prd.md": "# PRD\n",
@@ -3247,6 +3270,10 @@ class A1PolicyUnitTests(unittest.TestCase):
         self.assertEqual(added("a.ts", "/* reason */ /* eslint-disable */\n"), {"eslint-disable-block:*": [1]})
         self.assertEqual(added("a.ts", 'const s = "a \\" b"; // eslint-disable-line no-console\n'), {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", 'const r = /["\']/; // eslint-disable-line no-console\n'), {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", 'if (true) /[/*]/.test("/"); // @ts-ignore\n'), {"ts-ignore:*": [1]})
+        # Closing a template literal on line 1 exposes an UNMODIFIED line 2 suppression outside the Git hunk!
+        unhunked = sm("a.ts", "const t = `\n/* eslint-disable no-console */\n`;\n", "const t = ``;\n/* eslint-disable no-console */\nconsole.log(1);\n", {1, 3}, {1, 3})[0]
+        self.assertEqual((unhunked["removed"], unhunked["added"]), ({}, {"eslint-disable-block:no-console": [2]}))
         self.assertEqual(added("a.ts", "const t = `\n/* eslint-disable */\n// @ts-ignore\nit.skip('fake', () => {})\n`;\n"), {})
         self.assertEqual(added("a.ts", "const t = `a ${foo() // eslint-disable-line no-console\n}`;\n"), {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "foo(); /* eslint-disable-line no-console */\n"), {"eslint-disable-line:no-console": [1]})
@@ -3295,15 +3322,24 @@ class A1PolicyUnitTests(unittest.TestCase):
         self.assertEqual(hcp(["./scripts/gate.sh app.py"]), {"scripts/gate.sh"})
         self.assertEqual(hcp(["FOO=1 python3 -u tools/check.py src/app.py"]), {"tools/check.py"})
         self.assertEqual(hcp(["command python3 tools/check.py", "env -u DEBUG python3 tools/check2.py"]), {"tools/check.py", "tools/check2.py"})
+        self.assertEqual(hcp(["env -S 'python3 tools/check.py -f custom.ini'"]), {"tools/check.py", "custom.ini"})
+        self.assertEqual(hcp(["env -C gates python3 check.py -f custom.ini"]), {"gates/check.py", "gates/custom.ini"})
         self.assertEqual(hcp(["python3 tools/check.py -f custom.ini src/app.py"]), {"tools/check.py", "custom.ini"})
         self.assertEqual(hcp(["bash -euo pipefail ./scripts/run.sh && pytest -c custom.ini tests/test_smoke.py::test_a"]),
                          {"scripts/run.sh", "custom.ini", "tests/test_smoke.py"})
         self.assertEqual(hcp(["python3 -m pytest -c custom.ini tests/test_smoke.py"]), {"custom.ini", "tests/test_smoke.py"})
         self.assertEqual(hcp(["mypy --config-file custom_mypy.ini src/core.py"]), {"custom_mypy.ini"})
         self.assertEqual(hcs(["pytest tests/*.py"]), (set(), {"tests/*.py"}))
+        self.assertEqual(hcs(['pytest "tests/"*.py', "pytest tests/test_[ab].py"]), (set(), {"tests/*.py", "tests/test_[ab].py"}))
+        self.assertEqual(policy.expand_harness_globs(['pytest "tests/"*.py'], ["tests/a.py", "tests/sub/b.py"]), {"tests/a.py"})
+        self.assertEqual(policy.expand_harness_globs(["pytest tests/test_[ab].py"], ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]),
+                         {"tests/test_a.py", "tests/test_b.py"})
         self.assertEqual(hcs(["pytest -k 'test_*'"]), (set(), set()))
-        self.assertEqual(policy.command_executables(["/opt/toolchain/bin/npm --prefix t test", "env -u DEBUG /usr/bin/make -C t check"]),
-                         {"npm", "make"})
+        self.assertEqual(policy.command_executables([
+            "/opt/toolchain/bin/npm --prefix t test",
+            "env -u DEBUG /usr/bin/make -C t check",
+            "if /opt/bin/npm --prefix t run test; then :; else exit 1; fi",
+        ]), {"npm", "make", ":", "exit"})
 
     def test_u_glob_split_keeps_test_globs_and_excludes_task_docs(self) -> None:
         self.assertEqual(policy.TEST_GLOBS, ["**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*"])
