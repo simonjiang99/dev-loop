@@ -1164,9 +1164,9 @@ class PolicyUnitTests(unittest.TestCase):
         self.assertEqual(self.p2({**f, "class": "untestable_acceptance"}, 2, {f"{self.TD}/prd.md": {4}}), ("advice", "class_not_blocking"))
         self.assertEqual(policy.changed_lines("a\nb\nc\n", "a\nB\nc\nd\n"), {2, 4})
 
-    def p4(self, f: dict, rnd: int = 1, scope: str = "full", rework: set | None = frozenset({"app.py"}), checks: list | None = None) -> tuple[str, str, str]:
+    def p4(self, f: dict, rnd: int = 1, scope: str = "full", rework: dict | None = None, checks: list | None = None, fail_closed: bool = False) -> tuple[str, str, str]:
         return policy.p4_decide(f, rnd=rnd, scope=scope, product_diff={"app.py", "lib.py", "REVIEW.md", ".trellis/spec/a.md"},
-                                rework_changed=None if rework is None else set(rework), task_dirs=[self.TD], registered_checks=checks or [],
+                                rework_changed=None if fail_closed else (rework or {"app.py": {10, 11}}), task_dirs=[self.TD], registered_checks=checks or [],
                                 cand_has=lambda p: p == "caller.py")
 
     def test_p4_artifact_boundary_and_contract_drift_cap(self) -> None:
@@ -1184,7 +1184,7 @@ class PolicyUnitTests(unittest.TestCase):
         self.assertEqual([self.p4(f, 2)[0] for f in (imp_lib, imp_app, blk_lib)], ["advice", "blocking", "blocking"])
         self.assertEqual([self.p4(f, 3)[0] for f in (imp_app, blk_lib, blk_app)], ["advice", "advice", "blocking"])
         self.assertEqual(self.p4({"severity": "blocker", "file": "caller.py", "caller_of": "app.py"}, 3)[0], "blocking")
-        self.assertEqual(self.p4(blk_lib, 3, rework=None)[0], "blocking")  # unknown rework diff fails closed
+        self.assertEqual(self.p4(blk_lib, 3, fail_closed=True)[0], "blocking")  # unknown rework diff fails closed
         for scope in ("recheck", "council"):
             self.assertEqual(self.p4(blk_app, 1, scope=scope), ("advice", "blocker", "scope_rejects_new"))
 
@@ -1227,15 +1227,64 @@ class PolicyUnitTests(unittest.TestCase):
             {"id": "DEC-3", "kind": "dont", "match": {}, "text": "unscoped never settles"},
             {"id": "DEC-4", "kind": "do", "match": {"globs": ["lib/**"]}, "text": "follow-up"},
         ]
-        self.assertEqual(ledger.settling_entry(entries, "src/a.py", "correctness")["id"], "DEC-1")
-        self.assertEqual(ledger.settling_entry(entries, "lib/a.py", "style_nit")["id"], "DEC-2")
-        self.assertIsNone(ledger.settling_entry(entries, "lib/a.py", "correctness"))
+        self.assertEqual([e["id"] for e in ledger.settling_entries(entries, "src/a.py", "correctness")], ["DEC-1"])
+        self.assertEqual([e["id"] for e in ledger.settling_entries(entries, "src/a.py", "style_nit")], ["DEC-1", "DEC-2"])  # all matches, so any can be reopened
+        self.assertEqual(ledger.settling_entries(entries, "lib/a.py", "correctness"), [])
         self.assertEqual([e["id"] for e in ledger.relevant(entries, ["lib/x.py"])], ["DEC-2", "DEC-3", "DEC-4"])
         text = "x\n```sensitive_scope\n- db/migrations/005_add.sql\n```\nsensitive_scope:\n  - src/auth/**\n"
         self.assertEqual(policy.parse_sensitive_scope(text), ["db/migrations/005_add.sql", "src/auth/**"])
         self.assertIsNone(policy.validate_scope_glob("db/migrations/005_add.sql"))
         for bad in ("**/migrations/**", "db/migrations/*.sql", "**", "../x", "/etc/passwd"):
             self.assertIsNotNone(policy.validate_scope_glob(bad), bad)
+
+
+    def test_review_fixes_p2_anchors_residual_and_eof(self) -> None:
+        ch = {f"{self.TD}/prd.md": {10}}
+        f = {"severity": "important", "class": "contract_conflict", "file": "design.md", "line": 1, "evidence_ref": "prd.md:11", "failure_scenario": "x"}
+        self.assertEqual(self.p2(f, 2, ch)[0], "blocking")  # evidence_ref keeps its own line (within ±2 of the hunk)
+        self.assertEqual(self.p2({**f, "evidence_ref": "prd.md:30"}, 2, ch), ("advice", "outside_r2_delta"))
+        self.assertEqual(self.p2({**f, "evidence_ref": None, "class": "irreversible"}, 2, ch)[0], "blocking")  # irreversible blocks anywhere
+        self.assertEqual(self.p2({"severity": "blocker", "class": "irreversible", "file": "implement.md", "evidence_ref": "src/api.py:3", "failure_scenario": "x"}),
+                         ("advice", "implement_doc_advice"))
+        self.assertEqual((policy.p2_residual({"class": "contract_conflict", "severity": "blocker"}), policy.p2_residual({"class": "irreversible"})), ("defer", "council"))
+        self.assertEqual(policy.changed_lines("a\nb\nc\n", "a\nb\n"), {2})  # EOF deletion clamps to the last line
+
+    def test_review_fixes_p4_boundary_hunks_stems_and_migrations(self) -> None:
+        hero = f"{self.TD}/research/hero_contrast.py"
+        self.assertEqual(self.p4({"severity": "important", "file": hero}, checks=[f"python3 {hero}.bak"])[0], "out_of_scope")
+        self.assertEqual(self.p4({"severity": "important", "file": hero}, checks=[f"python3 ./{hero} shot.png"])[0], "blocking")
+        self.assertEqual(self.p4({"severity": "important", "file": f"{self.TD}/notes.md", "caller_of": "app.py"})[0], "out_of_scope")
+        self.assertEqual(self.p4({"severity": "important", "file": "app.py", "line": 40}, 2)[0], "blocking")  # R2: rework-changed file
+        self.assertEqual(self.p4({"severity": "blocker", "file": "app.py", "line": 12}, 3)[0], "blocking")  # R3: within the rework hunk
+        self.assertEqual(self.p4({"severity": "blocker", "file": "app.py", "line": 40}, 3), ("advice", "blocker", "round_funnel"))
+        self.assertTrue(policy.impact_triggers(["src/a.py", "tests/validation_test.py"], 5, ["src/a.py"], [], 120, None)[0].startswith("outside_open_findings"))
+        self.assertEqual(policy.impact_triggers(["src/a.py", "tests/test_a.py", "src/a.test.ts"], 5, ["src/a.py"], [], 120, None), [])
+        self.assertFalse(policy.scope_covers("db/migrations/001.sql", ["db/**"]))
+        self.assertTrue(policy.scope_covers("db/migrations/001.sql", ["db/migrations/001.sql"]))
+        self.assertTrue(policy.scope_covers("src/auth/x.py", ["src/auth/**"]))
+
+    def test_review_fixes_ledger_ids_schema_and_payload_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".trellis").mkdir()
+            (repo / ledger.LEDGER_REL).write_text('{"id": "DEC-7", "kind": "bogus"}\nnot json\n{"id": "DEC-2", "kind": "do", "match": {}, "text": "ok"}\n')
+            self.assertEqual([e["id"] for e in ledger.read(repo)], ["DEC-2"])
+            self.assertEqual(ledger.append(repo, {"kind": "do", "match": {}, "text": "next"})["id"], "DEC-8")  # monotonic past malformed lines
+            with self.assertRaises(ValueError):
+                ledger.append(repo, {"kind": "dont", "match": {"globs": "app.py"}, "text": "bad globs"})
+        self.assertNotIn("scope_auth", ledger.KINDS)
+        loop = load_loop_module()
+        self.assertFalse(loop.is_review_payload({"votes": {"F1-1": "uphold"}}, "code"))
+        self.assertFalse(loop.is_review_payload({"new": [], "dispositions": {}}, "council"))
+        self.assertTrue(loop.is_review_payload({"votes": {}}, "council"))
+
+
+def load_loop_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("loop_mod", LOOP_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 # ---------------------------------------------------------------------------
@@ -1353,6 +1402,8 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "P2_CREDENTIAL_INVALID")
         # Re-review needs a frozen worktree: the zero-token preflight refuses while product code is dirty.
         self.assertEqual(self.loop("next", "--run", run_id, expected_rc=0)[1]["action"], "FIX_PREFLIGHT")
+        st = self.state(run_id)["task"]
+        self.assertEqual((st["budgets"].get("p2_reentry"), st["p2_credential"]), (None, cred))  # preflight runs before the budget burns
         run_git(self.repo, "checkout", "--", "app.py")
         reentry = self.loop("next", "--run", run_id, expected_rc=0)[1]
         self.assertEqual((reentry["action"], reentry["mode"], reentry["jobs"][0]["scope"]), ("REVIEW", "plan", "plan"))
@@ -1382,12 +1433,17 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual(self.loop("split", "--run", run_id, "--children", kids[0], expected_rc=20)[1]["reason"], "INVALID_SPLIT_CHILD_COUNT")
         self.assertEqual(self.loop("split", "--run", run_id, "--children", f"{kids[0]},{kids[2]}", expected_rc=20)[1]["reason"], "SPLIT_CHILD_PARENT_MISMATCH")
         self.assertEqual(self.loop("split", "--run", run_id, "--children", f"{kids[0]},{parent}", expected_rc=20)[1]["reason"], "SPLIT_CYCLE_OR_DUPLICATE")
+        self.assertEqual(self.loop("split", "--run", run_id, "--children", f"{kids[0]},{kids[1]}", expected_rc=20)[1]["reason"], "DIRTY_WORKTREE")
+        shutil.rmtree(self.repo / kids[2])  # an unused, unauthorized task dir must not ride along
         done = self.loop("split", "--run", run_id, "--children", f"{kids[0]},{kids[1]}", expected_rc=0)[1]
         self.assertEqual((done["action"], done["task_dir"]), ("IMPLEMENT", kids[0]))
         st = self.state(run_id)
         self.assertEqual((st["queue"], st["budget"]["max_tasks_per_run"], st["task"]["split_parent"]), ([kids[1]], 2, parent))
         self.assertTrue(set(kids[:2]) <= set(st["authorized_task_dirs"]))
-        self.assertEqual(self.loop("split", "--run", run_id, "--children", f"{kids[1]},{kids[2]}", expected_rc=20)[1]["reason"], "SPLIT_DEPTH_EXCEEDED")
+        self.assertEqual(self.loop("split", "--run", run_id, "--children", f"{kids[1]},{parent}", expected_rc=20)[1]["reason"], "SPLIT_NOT_RECOMMENDED")
+        st["task"]["split"] = {"status": "recommended", "reason": "r", "slices": []}
+        self.state_path(run_id).write_text(json.dumps(st))
+        self.assertEqual(self.loop("split", "--run", run_id, "--children", f"{kids[1]},{parent}", expected_rc=20)[1]["reason"], "SPLIT_DEPTH_EXCEEDED")
 
     def test_v4_04_task_artifact_out_of_scope_and_registered_check_negative_control(self) -> None:
         tdir = self.create_task("11-25-hero")
@@ -1405,6 +1461,9 @@ class DevLoopV4Tests(_Harness):
                 run_git(self.repo, "checkout", "--", "app.py")
             else:
                 self.assertEqual((nxt["action"], [f["file"] for f in nxt.get("open_findings", [])]), ("REWORK", [hero]), nxt)
+                prompt = Path(snap["jobs"][0]["prompt_path"]).read_text()
+                self.assertIn("registered check scripts", prompt)
+                self.assertIn("+print('ok')", prompt)  # reviewable script shows up in the inline diff
             self.assertTrue(snap["jobs"])
 
     def test_v4_05_spec_prose_capped_but_review_md_drift_stays_blocker(self) -> None:
@@ -1494,6 +1553,7 @@ class DevLoopV4Tests(_Harness):
         run_id = self.start(tdir)["run_id"]
         self.code_round(run_id, "p = 1\n", PASS, PASS, extra_files={"auth/login.py": "x = 1\n"})
         nd = self.ingest(run_id, 20)
+        self.assertEqual([len(o["targets"]) for o in nd["decision_card"]["options"]], [1, 1])  # tree vs scope: separate choices
         scope_t = next(t for t in nd["decision_card"]["approve_targets"] if t.startswith("sensitive-scope:"))
         self.assertEqual(self.loop("approve", "--run", run_id, "--target", scope_t, "--user-said", "auth scope ok", expected_rc=0)[1]["action"], "FINISH_TASK")
 
@@ -1536,30 +1596,55 @@ class DevLoopV4Tests(_Harness):
         ev = json.loads(Path(stop["evidence_path"]).read_text())
         self.assertEqual([f["id"] for f in ev["residual_obligations"]], ["F1-1"])
         self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "TASK_TERMINAL")
+        for cmd in (("ingest",), ("dispute", "--id", "F1-1", "--evidence", "e"), ("approve", "--target", "dispute:F1-1", "--user-said", "x"),
+                    ("defer", "--id", "F1-1", "--verify", "x"), ("split", "--decline", "--reason", "x"), ("finish-task", "--title", "t", "--summary", "s")):
+            self.assertEqual(self.loop(cmd[0], "--run", run_id, *cmd[1:], expected_rc=20)[1]["reason"], "TASK_TERMINAL", cmd)
         done = self.loop("finish-run", "--run", run_id, expected_rc=0)[1]
-        self.assertEqual(done["run_status"], "stopped_with_evidence")
+        self.assertEqual((done["run_status"], done["unprocessed_queue"]), ("stopped_with_evidence", []))
+        self.assertTrue(done["preserved_evidence_ref"].startswith("refs/dev-loop-evidence/"))
+        self.assertIn(done["preserved_evidence_ref"], run_git(self.repo, "show-ref").stdout)  # survives finish-run cleanup
         st = self.state(run_id)
         self.assertEqual((st["tasks_completed"], st["completed_tasks"]), (0, []))
         rows = [json.loads(x) for x in (self.repo / ".trellis/.runtime/dev-loop/stats.jsonl").read_text().splitlines()]
         self.assertEqual([r["terminal_state"] for r in rows if r.get("row") == "task"], ["STOPPED_WITH_EVIDENCE"])
 
-    def test_v4_12_p2_irreversible_council_blocker_never_dismissed_and_authors_never_vote(self) -> None:
-        tdir = self.create_task("11-25-irrev", with_design=True)
-        r1 = self.start(tdir, "--implementer", "delegate:claude", "--reviewers", "gpt,gemini")
+    def irreversible_after_r2(self, name: str, *flags: str) -> tuple[str, dict]:
+        tdir = self.create_task(name, with_design=True)
+        r1 = self.start(tdir, *flags)
         run_id = r1["run_id"]
         self.write_reply(r1["jobs"][0], reply_json([F("Blocker", "design.md", "irreversible", line=2)]))
         self.ingest(run_id)
         (self.repo / tdir / "design.md").write_text("# Design\nDrop the legacy table.\n")
         delta = self.loop("next", "--run", run_id, expected_rc=0)[1]
         self.write_reply(delta["jobs"][0], reply_json(disp={"P1-1": {"status": "still_open", "evidence": "no backup"}}))
-        council = self.ingest(run_id)
-        # gemini wrote the plan, so the gemini reviewer slot must not vote on it.
-        self.assertEqual([(j["mode"], j["slot"]) for j in council["jobs"]], [("council", "reviewer_1")])
-        self.write_reply(council["jobs"][0], '{"votes": {"P1-1": {"vote": "dismiss"}}}')
-        nd = self.ingest(run_id, 20)
+        return run_id, self.loop("ingest", "--run", run_id)[1]
+
+    def test_v4_12_p2_irreversible_council_quorum_votes_and_blocker_never_dismissed(self) -> None:
+        run_id, council = self.irreversible_after_r2("11-25-irrev")
+        # gemini (orchestrator) wrote the plan; gpt + claude are the two non-author jurors.
+        self.assertEqual([(j["mode"], j["slot"]) for j in council["jobs"]], [("council", "reviewer_1"), ("council", "reviewer_2")])
+        j1, j2 = council["jobs"]
+        self.write_reply(j1, '{"votes": {"P1-1": {"vote": "dismiss"}}}')
+        self.write_reply(j2, '{"votes": {"P1-1": {"vote": "maybe"}}}')  # invalid vote: rejected, never fabricated
+        er = self.ingest(run_id, 40)
+        self.assertIn("INVALID_COUNCIL_VOTE", er["rejected"][0]["error"])
+        self.write_reply(er["next"]["jobs"][0], '{"new": [], "dispositions": {"P1-1": "withdrawn"}}')  # wrong schema for a council job
+        halted = self.ingest(run_id, 20)  # second bad reply from this juror: schema halt
+        self.assertEqual((halted["action"], halted["rejected"][0]["error"][:13]), ("TIER2_SCHEMA_HALT", "NO_JSON_FOUND"))
+        retry = self.loop("approve", "--run", run_id, "--target", "schema:reviewer_2", "--user-said", "retry juror", expected_rc=0)[1]
+        self.write_reply(retry["jobs"][0], '{"votes": {"P1-1": "dismiss"}}')
+        nd = self.ingest(run_id, 20)  # unanimous dismiss still cannot clear a Blocker
         self.assertEqual((nd["action"], nd["gate"], nd["decision_card"]["approve_targets"]), ("NEEDS_DECISION", "PLAN_RISK_UNRESOLVED", ["dispute:P1-1"]))
         self.assertEqual(self.loop("defer", "--run", run_id, "--id", "P1-1", "--verify", "x", expected_rc=20)[1]["reason"], "IRREVERSIBLE_NOT_DEFERRABLE")
         self.assertEqual(self.loop("approve", "--run", run_id, "--target", "dispute:P1-1", "--user-said", "accepted", expected_rc=0)[1]["action"], "IMPLEMENT")
+        self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
+        shutil.rmtree(self.repo / ".trellis/tasks/11-25-irrev")
+
+        # Only gpt is a non-author juror here (gemini planned): a one-voter "council" is refused, never self-adjudicated.
+        run_id, nd = self.irreversible_after_r2("11-25-irrev-solo", "--implementer", "delegate:claude", "--reviewers", "gpt,gemini")
+        self.assertEqual((nd["action"], nd["gate"]), ("NEEDS_DECISION", "PLAN_RISK_UNRESOLVED"))
+        self.assertIn("INSUFFICIENT_COUNCIL_QUORUM", nd["decision_card"]["reasons"][0])
+        self.assertFalse([j for j in self.state(run_id)["task"]["jobs"].values() if j["mode"] == "council"])
 
     def test_v4_13_defer_command_rules(self) -> None:
         tdir = self.create_task("11-25-defer", with_design=True)
@@ -1572,29 +1657,47 @@ class DevLoopV4Tests(_Harness):
         self.loop("defer", "--run", run_id, "--id", "P1-1", "--verify", "pytest -k acceptance", expected_rc=0)
         self.assertEqual((self.finding(run_id, "P1-1")["status"], self.finding(run_id, "P1-1")["verify_by"]), ("deferred_to_p4", "pytest -k acceptance"))
 
-    def test_v4_14_decision_ledger_settles_and_reopen_needs_decision(self) -> None:
+    def test_v4_14_decision_ledger_trust_boundary_and_reopen(self) -> None:
         self.assertEqual(self.loop("ledger", "add", "--kind", "waive_class", "--text", "x", expected_rc=20)[1]["reason"], "WAIVE_CLASS_NEEDS_CLASS")
-        dec = self.loop("ledger", "add", "--kind", "dont", "--glob", "app.py", "--text", "Do not demand retry wrappers in app.py", expected_rc=0)[1]["entry"]
-        self.assertEqual(dec["id"], "DEC-1")
-        run_id = self.start(self.create_task("11-25-ledger"))["run_id"]  # untracked ledger must not dirty the worktree
-        snap = self.code_round(run_id, "l = 1\n", reply_json([F("Important", "app.py")]), PASS)
+        self.loop("ledger", "add", "--kind", "dont", "--glob", "app.py", "--text", "Do not demand retry wrappers in app.py", expected_rc=0)
+        dec2 = self.loop("ledger", "add", "--kind", "waive_class", "--class", "correctness", "--glob", "app.py", "--text", "accepted", expected_rc=0)[1]
+        self.assertEqual(dec2["entry"]["id"], "DEC-2")
+        self.assertIn("committed", dec2["note"])
+        run_git(self.repo, "add", ledger.LEDGER_REL)
+        run_git(self.repo, "commit", "-m", "decisions")
+        run_id = self.start(self.create_task("11-25-ledger"))["run_id"]
+        snap = self.code_round(run_id, "l = 1\n", reply_json([
+            F("Important", "app.py", "correctness"), F("Blocker", "app.py", line=1), F("Important", "app.py", "irreversible", line=2)]), PASS)
         self.assertIn("DEC-1", Path(snap["jobs"][0]["prompt_path"]).read_text())
-        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        self.assertEqual([f["id"] for f in self.ingest(run_id)["open_findings"]], ["F1-2", "F1-3"])  # Blocker + irreversible never settled
         self.assertEqual(self.finding(run_id, "F1-1")["status"], "ledger_settled")
-        s2 = self.code_round(run_id, "l = 2\n", reply_json([F("Important", "app.py", reopens="DEC-1", evidence="crash log shows data loss")]), PASS)
-        self.assertTrue(s2["jobs"])
+        # A mid-run (uncommitted) ledger edit must not silence anything: settling rules are frozen at base_sha.
+        self.loop("ledger", "add", "--kind", "dont", "--glob", "lib.py", "--text", "sneaky waiver", expected_rc=0)
+        s2 = self.code_round(run_id, "l = 2\n", extra_files={"lib.py": "x = 1\n"})
+        r1 = next(j for j in s2["jobs"] if j["slot"] == "reviewer_1")
+        for j in s2["jobs"]:
+            self.write_reply(j, PASS if j is not r1 else reply_json(
+                [F("Important", "lib.py"), F("Important", "app.py", "correctness", reopens="DEC-2", evidence="crash log shows data loss")],
+                {"F1-2": {"status": "fixed"}, "F1-3": {"status": "fixed"}}))
         nd = self.ingest(run_id, 20)
-        self.assertEqual((nd["gate"], nd["rework_targets"]), ("LEDGER_REOPEN", ["rework:F2-1"]))
-        self.assertEqual(self.loop("approve", "--run", run_id, "--target", "rework:F2-1", "--user-said", "reopen accepted", expected_rc=0)[1]["action"], "REWORK")
+        self.assertEqual(self.finding(run_id, "F2-1")["status"], "open")
+        self.assertEqual((self.finding(run_id, "F2-2")["status"], self.finding(run_id, "F2-2")["ledger_id"]), ("ledger_reopened", "DEC-2"))
+        self.assertEqual((nd["gate"], nd["rework_targets"]), ("LEDGER_REOPEN", ["rework:F2-2"]))
+        self.assertEqual(self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "t", expected_rc=20)[1]["reason"], "UNRESOLVED_DISPUTE_OR_TIER2_DECISION")
+        self.assertEqual(self.loop("approve", "--run", run_id, "--target", "rework:F2-2", "--user-said", "reopen accepted", expected_rc=0)[1]["action"], "REWORK")
 
     def test_v4_15_batched_approve_is_all_or_nothing(self) -> None:
         run_id = self.start(self.create_task("11-25-batch"), "--config", self.cfg_file(max_code_review_rounds=1))["run_id"]
         self.code_round(run_id, "b = 1\n", reply_json([F("Blocker", "app.py", line=1), F("Blocker", "app.py", line=2)]), PASS)
         nd = self.ingest(run_id, 20)
         self.assertEqual(nd["decision_card"]["approve_targets"][:2], ["dispute:F1-1", "dispute:F1-2"])
-        before = self.state_path(run_id).read_bytes()
+        self.assertEqual([o["targets"] for o in nd["decision_card"]["options"]], [["dispute:F1-1", "dispute:F1-2"], [nd["extend_target"]]])
+        events = self.state_path(run_id).with_suffix(".events.jsonl")
+        before, before_events = self.state_path(run_id).read_bytes(), events.read_bytes()
         self.loop("approve", "--run", run_id, "--target", "dispute:F1-1,dispute:F9-9", "--user-said", "waive", expected_rc=20)
-        self.assertEqual(self.state_path(run_id).read_bytes(), before)
+        self.assertEqual((self.state_path(run_id).read_bytes(), events.read_bytes()), (before, before_events))  # no orphan audit events
+        self.assertEqual(self.loop("approve", "--run", run_id, "--target", f"dispute:F1-1,dispute:F1-2,{nd['extend_target']}",
+                                   "--user-said", "x", expected_rc=20)[1]["reason"], "CONTRADICTORY_APPROVAL")
         ok = self.loop("approve", "--run", run_id, "--target", "dispute:F1-1,dispute:F1-2", "--user-said", "waive both", expected_rc=0)[1]
         self.assertEqual(ok["action"], "FINISH_TASK")
         self.assertEqual(self.state(run_id)["task"]["metrics"]["human_interrupts"], 1)
@@ -1605,6 +1708,10 @@ class DevLoopV4Tests(_Harness):
         cfg["schema_version"] = 3
         v3.write_text(json.dumps(cfg))
         tdir = self.create_task("11-25-legacy", with_design=True)
+        (self.repo / ledger.LEDGER_REL).write_text('{"id": "DEC-1", "kind": "do", "match": {}, "text": "x"}\n')
+        dirty = self.start(tdir, "--config", str(v3), expected_rc=20)  # v3 keeps v3 dirty/tree semantics: no ledger exclusion
+        self.assertEqual((dirty["reason"], dirty["files"]), ("DIRTY_WORKTREE", [ledger.LEDGER_REL]))
+        (self.repo / ledger.LEDGER_REL).unlink()
         r1 = self.start(tdir, "--config", str(v3))
         run_id = r1["run_id"]
         self.write_reply(r1["jobs"][0], '{"new": [{"file": "design.md", "summary": "missing rollback"}]}')  # v3 still promotes this
@@ -1639,10 +1746,10 @@ class DevLoopV4Tests(_Harness):
 
     def test_v4_18_preflight_blocks_dispatch_without_tokens(self) -> None:
         tdir = self.create_task("11-25-preflight", with_design=True)
-        (self.repo / tdir / "check.jsonl").write_text('{"file": "missing/check.py"}\nnot json\n')
+        (self.repo / tdir / "check.jsonl").write_text('{"file": "missing/check.py"}\nnot json\n{}\n')
         pf = self.start(tdir)
         self.assertEqual(pf["action"], "FIX_PREFLIGHT")
-        self.assertEqual(len(pf["problems"]), 2)
+        self.assertEqual(len(pf["problems"]), 3)
         self.assertEqual(self.state(pf["run_id"])["task"]["jobs"], {})
         (self.repo / tdir / "check.jsonl").write_text('{"file": "app.py"}\n')
         self.assertEqual(self.loop("next", "--run", pf["run_id"], expected_rc=0)[1]["action"], "REVIEW")
@@ -1656,7 +1763,8 @@ class DevLoopV4Tests(_Harness):
         tdir = self.create_task("11-25-replay")
         hero = f"{tdir}/research/hero_contrast.py"
         run_id = self.start(tdir, "--config", str(cfg))["run_id"]
-        self.code_round(run_id, "z = 1\n", reply_json([F("Important", hero), F("Important", "app.py")]), PASS, extra_files={hero: "print(1)\n"})
+        self.code_round(run_id, "z = 1\n", reply_json([F("Important", hero), F("Important", "app.py")]), PASS, extra_files={hero: "print(1)\n"},
+                        flags=("--attest", f"`python3 {hero}` looked fine by hand"))  # attest prose must not register a check
         self.ingest(run_id)
         s2 = self.code_round(run_id, "z = 2\n")
         for j in s2["jobs"]:
@@ -1676,6 +1784,180 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual(rep["p4_r1_r2_audit"]["kept_blocking"], 1)
         self.assertEqual([(f["file"], f["reason"]) for f in rep["p4_r1_r2_audit"]["downgraded"]], [(hero, "task_artifact")])
         self.assertEqual(rep["regression_only"]["jobs"], 2)
+        self.assertEqual(rep["p2_legacy_missing_class"], 0)
+        self.assertIn("counterfactual", rep["note"])
+
+
+    def test_v4_20_wrong_mode_payload_and_non_string_evidence_rejected(self) -> None:
+        run_id = self.start(self.create_task("11-25-schema"))["run_id"]
+        self.code_round(run_id, "w = 1\n", '{"votes": {}}', reply_json([
+            {"severity": "Important", "file": ["app.py"], "summary": "s", "failure_scenario": "x"},
+            {"severity": 2, "file": "app.py", "summary": "s", "failure_scenario": "x"}]))
+        er = self.ingest(run_id, 40)
+        self.assertEqual(er["rejected"][0]["slot"], "reviewer_1")  # a votes-only reply never passes a code review
+        self.assertIsNone(self.state(run_id)["task"]["slots"]["reviewer_1"]["covered"])
+        self.assertEqual(sorted(w["reason"] for w in er["ingested"][0]["unverified_warnings"]), ["missing_file", "missing_severity"])
+
+    def test_v4_21_snapshot_gated_on_council_and_rework_of_deferred_p2_obligation(self) -> None:
+        tdir = self.create_task("11-25-gate", with_design=True)
+        r1 = self.start(tdir)
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Blocker", "prd.md", "untestable_acceptance", line=2)]))
+        self.ingest(run_id)
+        (self.repo / tdir / "prd.md").write_text("# PRD\nAcceptance: run it.\n")
+        delta = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.write_reply(delta["jobs"][0], reply_json(disp={"P1-1": {"status": "still_open"}}))
+        self.assertEqual(self.ingest(run_id)["action"], "IMPLEMENT")  # Blocker but not irreversible: deferred to P4
+        snap = self.code_round(run_id, "g = 1\n")
+        for j in snap["jobs"]:
+            self.write_reply(j, reply_json(disp={"P1-1": {"status": "still_open"}}) if j["required_ids"] else reply_json([F("Important", "app.py")]))
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
+        council = self.loop("dispute", "--run", run_id, "--id", "F1-1", "--evidence", "spec", expected_rc=0)[1]
+        (self.repo / "app.py").write_text("g = 2\n")
+        self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "UNRESOLVED_DISPUTE_OR_TIER2_DECISION")
+        (self.repo / "app.py").write_text("g = 1\n")
+        for j in council["jobs"]:
+            self.write_reply(j, '{"votes": {"F1-1": "dismiss"}}')
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
+        rc = self.loop("dispute", "--run", run_id, "--id", "P1-1", "--evidence", "it passes", expected_rc=0)[1]
+        self.write_reply(rc["jobs"][0], reply_json(disp={"P1-1": {"status": "still_open", "evidence": "no"}}))
+        self.assertEqual(self.ingest(run_id, 20)["gate"], "TIER2_DISPUTE")
+        # P4-phase rework of a deferred P2 obligation is not limited by the P2 round cap.
+        self.assertEqual(self.loop("approve", "--run", run_id, "--target", "rework:P1-1", "--user-said", "fix it", expected_rc=0)[1]["action"], "REWORK")
+
+    def test_v4_22_p2_slot_coverage_peek_and_late_design(self) -> None:
+        tdir = self.create_task("11-25-cover", with_design=True)
+        r1 = self.start(tdir, "--risk", "high")
+        run_id = r1["run_id"]
+        self.assertEqual([j["target"]["options"] for j in r1["jobs"]], [{"reasoningEffort": "high"}, {"effort": "high"}])
+        self.write_reply(r1["jobs"][0], reply_json([F("Important", "prd.md", "untestable_acceptance")]))
+        self.write_reply(r1["jobs"][1], PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
+        (self.repo / tdir / "prd.md").write_text("# PRD\nAcceptance: `python3 -c 'import app'`.\n")
+        delta = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual([(j["slot"], j["required_ids"], j["target"]["options"]) for j in delta["jobs"]],
+                         [("reviewer_1", ["P1-1"], {"reasoningEffort": "medium"}), ("reviewer_2", [], {"effort": "medium"})])
+        self.write_reply(delta["jobs"][0], reply_json(disp={"P1-1": {"status": "fixed"}}))
+        self.write_reply(delta["jobs"][1], PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "IMPLEMENT")
+        cred = self.state(run_id)["task"]["p2_credential"]
+        self.assertEqual(set(cred["slot_fps"].values()), {cred["plan_fp"]})
+        st = self.state(run_id)
+        st["task"]["p2_credential"] = None  # as if `next --peek` ran before the credential was persisted
+        self.state_path(run_id).write_text(json.dumps(st))
+        before = self.state_path(run_id).read_bytes()
+        self.assertEqual(self.loop("next", "--run", run_id, "--peek", expected_rc=0)[1]["action"], "IMPLEMENT")
+        self.assertEqual(self.state_path(run_id).read_bytes(), before)
+        self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
+        shutil.rmtree(self.repo / tdir)
+
+        tdir = self.create_task("11-25-late-design")
+        run_id = self.start(tdir)["run_id"]
+        (self.repo / tdir / "design.md").write_text("# Design\nNew contract.\n")
+        (self.repo / "app.py").write_text("late = 1\n")
+        self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "DESIGN_ADDED_REQUIRES_P2")
+        run_git(self.repo, "checkout", "--", "app.py")
+        self.assertEqual(self.loop("next", "--run", run_id, expected_rc=20)[1]["reason"], "DESIGN_ADDED_REQUIRES_P2")  # implement.md missing
+        (self.repo / tdir / "implement.md").write_text("# Implementation\n")
+        p2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((p2["action"], p2["mode"]), ("REVIEW", "plan"))
+
+    def test_v4_23_split_hardening(self) -> None:
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "prd.md").write_text("# PRD\n")
+        (self.repo / ".trellis/tasks").mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, self.repo / ".trellis/tasks/evil")
+        for bad in (".trellis/tasks/evil", ".trellis/tasks/../tasks/evil"):
+            self.assertEqual(self.start(bad, expected_rc=20)["reason"], "INVALID_TASK_DIR")
+        (self.repo / ".trellis/tasks/evil").unlink()
+
+        parent = self.create_task("11-25-big", with_design=True)
+        r1 = self.start(parent, "--risk", "high")
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Blocker", "design.md", "irreversible")],
+                                                   split={"reason": "big", "slices": [{"name": "a", "acceptance": "x"}, {"name": "b", "acceptance": "y"}]}))
+        self.write_reply(r1["jobs"][1], PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "SPLIT_TASK")
+        kids = [self.create_task(f"11-25-part-{n}", with_design=True) for n in ("a", "b")]
+        for k in kids:
+            (self.repo / k / "task.json").write_text(json.dumps({"parent": parent}))
+        self.assertEqual(self.loop("split", "--run", run_id, "--children", ",".join(kids), expected_rc=20)[1]["reason"], "PARENT_OBLIGATIONS_UNRESOLVED")
+        self.loop("approve", "--run", run_id, "--target", "dispute:P1-1", "--user-said", "risk accepted", expected_rc=0)
+        (self.repo / kids[0] / "implement.md").unlink()
+        before = self.state_path(run_id).read_bytes()
+        self.assertEqual(self.loop("split", "--run", run_id, "--children", ",".join(kids), expected_rc=20)[1]["reason"], "PLAN_INCOMPLETE")
+        events = self.state_path(run_id).with_suffix(".events.jsonl").read_text()
+        self.assertEqual(self.state_path(run_id).read_bytes(), before)
+        self.assertNotIn('"split"', events)
+        self.assertFalse((self.repo / ".trellis/.runtime/dev-loop/stats.jsonl").exists())  # no orphan SPLIT row
+        (self.repo / kids[0] / "implement.md").write_text("# Implementation\n")
+        first = self.loop("split", "--run", run_id, "--children", ",".join(kids), expected_rc=0)[1]
+        self.assertEqual((first["mode"], len(first["jobs"])), ("plan", 2))  # child keeps the parent's high risk
+        self.assertEqual(self.state(run_id)["queue_meta"][kids[1]], {"split_parent": parent, "risk": "high", "sensitive_cli": []})
+        for j in first["jobs"]:
+            self.write_reply(j, PASS)
+        self.ingest(run_id)
+        for j in self.code_round(run_id, "part = 'a'\n")["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        self.assertEqual(self.loop("finish-task", "--run", run_id, "--title", "feat: a", "--summary", "s", expected_rc=0)[1]["action"], "START_NEXT")
+        second = self.loop("start", "--run", run_id, "--task-dir", kids[1], expected_rc=0)[1]  # no --risk: must not downgrade
+        st = self.state(run_id)["task"]
+        self.assertEqual((st["risk"], st["split_parent"], len(second["jobs"])), ("high", parent, 2))
+
+    def test_v4_24_p2_r2_evidence_ref_line_and_irreversible_outside_delta(self) -> None:
+        tdir = self.create_task("11-25-anchors", with_design=True)
+        (self.repo / tdir / "prd.md").write_text("# PRD\nline two\nline three\n")
+        r1 = self.start(tdir)
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Important", "prd.md", "untestable_acceptance", line=2)]))
+        self.ingest(run_id)
+        (self.repo / tdir / "prd.md").write_text("# PRD\nline 2 revised\nline three\n")
+        delta = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.write_reply(delta["jobs"][0], reply_json(
+            [F("Important", "design.md", "contract_conflict", line=1, evidence_ref=f"{tdir}/prd.md:2"),
+             F("Important", "design.md", "irreversible", line=1)],
+            {"P1-1": {"status": "fixed"}}))
+        council = self.ingest(run_id)
+        self.assertEqual((self.finding(run_id, "P2-1")["status"], self.finding(run_id, "P2-2")["status"]), ("deferred_to_p4", "council_pending"))
+        self.assertEqual(self.finding(run_id, "P2-1")["evidence_ref"], f"{tdir}/prd.md:2")
+        self.assertEqual(council["mode"], "council")
+
+    def test_v4_25_council_rework_shared_by_findings_upheld_together(self) -> None:
+        run_id = self.start(self.create_task("11-25-multi"), "--config", self.cfg_file(max_code_review_rounds=1))["run_id"]
+        self.code_round(run_id, "m = 1\n", reply_json([F("Important", "app.py", line=1), F("Important", "app.py", line=2)]), PASS)
+        council = self.ingest(run_id)
+        for j in council["jobs"]:
+            self.write_reply(j, '{"votes": {"F1-1": "uphold", "F1-2": "uphold"}}')
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
+        st = self.state(run_id)["task"]
+        self.assertEqual(st["budgets"]["council_rework"], 1)
+        self.assertFalse(any(f.get("needs_stop") for f in st["findings"]))
+
+    def test_v4_26_batched_extend_is_order_independent(self) -> None:
+        for n, order in enumerate(("dispute-first", "extend-first")):
+            tdir = self.create_task(f"11-25-order-{n}")
+            run_id = self.start(tdir, "--config", self.cfg_file(max_code_review_rounds=1))["run_id"]
+            snap = self.code_round(run_id, f"o = {n}\n", reply_json([F("Blocker", "app.py", line=1), F("Blocker", "app.py", line=2)]), PASS)
+            self.ingest(run_id, 20)
+            targets = ["dispute:F1-1", f"extend:{snap['candidate_tree']}"]
+            res = self.loop("approve", "--run", run_id, "--target", ",".join(targets if n == 0 else targets[::-1]), "--user-said", "go", expected_rc=0)[1]
+            self.assertEqual((res["action"], [f["id"] for f in res["open_findings"]]), ("REWORK", ["F1-2"]), order)
+            self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
+            run_git(self.repo, "checkout", "--", "app.py")
+            shutil.rmtree(self.repo / tdir)
+
+    def test_v4_27_migration_needs_exact_preauthorized_path(self) -> None:
+        tdir = self.create_task("11-25-mig", with_design=True)
+        r1 = self.start(tdir, "--sensitive-scope", "db/**")
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], PASS)
+        self.ingest(run_id)
+        for j in self.code_round(run_id, "mig = 1\n", extra_files={"db/migrations/001.sql": "drop table x;\n"})["jobs"]:
+            self.write_reply(j, PASS)
+        nd = self.ingest(run_id, 20)
+        self.assertEqual((nd["gate"], nd["sensitive_hits"]), ("TIER2_SENSITIVE", ["db/migrations/001.sql"]))
 
 
 if __name__ == "__main__":

@@ -12,11 +12,14 @@
 For `delta`, verify every required ID against the revised plan docs. Only raise a NEW finding if it is introduced by the changes shown below.
 {{inline_diff_block}}
 ## What This Gate Blocks On (and Nothing Else)
-The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `implement.jsonl` are the implementer's notes: findings there are advice and never block.
+The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `implement.jsonl` are the implementer's notes: a finding whose `file` is one of them is advice and never blocks, even if its `evidence_ref` cites code.
 A finding blocks only when ALL hold:
-1. `class` is `irreversible` (data loss, destructive migration, no rollback, broken security boundary), `contract_conflict` (contradicts existing interfaces, callers, or base `.trellis/spec/` invariants), or `untestable_acceptance` (an acceptance criterion with no concrete check command or verifiable E2E step). In `delta`, only `irreversible` and `contract_conflict` block.
-2. `file` or `evidence_ref` points to this task's contract docs or a file that exists at `{{base_sha}}`. Never cite sibling or parent `.trellis/tasks/*` dirs.
+1. `class` is `irreversible` (data loss, destructive migration, no rollback, broken security boundary), `contract_conflict` (contradicts existing interfaces, callers, or base `.trellis/spec/` invariants), or `untestable_acceptance` (an acceptance criterion with no concrete check command or verifiable E2E step) — or `severity` is `Blocker`.
+2. `file` or `evidence_ref` (`path:line`) points to this task's contract docs or a file that exists at `{{base_sha}}`. Never cite sibling or parent `.trellis/tasks/*` dirs.
 3. `failure_scenario` states what concretely fails in implementation or production.
+4. In `delta`, a NEW finding additionally needs `class` `irreversible` / `contract_conflict` (or `Blocker`) and an anchor on a line changed since R1 (±2 lines). `irreversible` risks block wherever they are found.
+
+After `delta`, open non-`irreversible` findings are not re-litigated in the plan: they become binding obligations that P4 code reviewers verify against the real code. Open `irreversible` risks go to a cross-model council.
 
 Everything else (test-plan detail, prose, style, process, speculative risks) is still welcome as a non-blocking finding with the matching `class` (`test_gap`, `doc_sync`, `style_nit`, `process_meta`, ...). It is handed to the implementer and to P4 code reviewers as a checklist. Add `verify_by` (a command or concrete P4 check) when the risk is best verified against real code.
 

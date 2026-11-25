@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import shlex
 from typing import Any, Callable, Iterable
 
 CLASSES = {
@@ -30,6 +31,8 @@ RULE_TEST_GLOBS = [
 ]
 TEST_GLOBS = RULE_TEST_GLOBS[2:]
 SPEC_PROSE_GLOBS = [".trellis/spec/**"]
+MIGRATION_GLOBS = ["**/migrations/**", "**/migration/**"]
+LINE_TOLERANCE = 2  # a finding may cite a line adjacent to the edited hunk
 VOTES = {"uphold": "uphold", "upheld": "uphold", "keep": "uphold", "dismiss": "dismiss", "dismissed": "dismiss",
          "withdraw": "dismiss", "withdrawn": "dismiss", "defer": "defer", "deferred": "defer"}
 
@@ -64,12 +67,36 @@ def norm_path(raw: Any) -> str:
     return p
 
 
-def anchor_line(raw_line: Any, raw_ref: Any = None) -> int | None:
-    for v in (raw_line, raw_ref):
-        m = re.search(r"(?:^|:)(\d+)", str(v or ""))
-        if m:
-            return int(m.group(1))
-    return None
+def line_of(raw_line: Any) -> int | None:
+    m = re.match(r"\s*(\d+)", str(raw_line if raw_line is not None else ""))
+    return int(m.group(1)) if m else None
+
+
+def ref_line(raw_ref: Any) -> int | None:
+    m = re.search(r":(\d+)(?:[-:]\d+)?$", str(raw_ref or "").strip().strip("`"))
+    return int(m.group(1)) if m else None
+
+
+def near(line: int | None, lines: set[int] | None) -> bool:
+    """File-level when no line or no hunk info; otherwise within LINE_TOLERANCE of an edited line."""
+    return line is None or not lines or any(abs(line - c) <= LINE_TOLERANCE for c in lines)
+
+
+def registered_paths(checks: Iterable[str]) -> set[str]:
+    """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
+    out: set[str] = set()
+    for c in checks:
+        try:
+            toks = shlex.split(c)
+        except ValueError:
+            toks = c.split()
+        out.update(norm_path(t) for t in toks if t.strip())
+    return out
+
+
+def scope_covers(path: str, globs: list[str]) -> bool:
+    # Migrations are pre-authorized only by an exact path, never by a wildcard like `db/**`.
+    return path in globs if match_globs([path], MIGRATION_GLOBS) else bool(match_globs([path], globs))
 
 
 # ---------------------------------------------------------------------------
@@ -101,42 +128,48 @@ def p2_decide(
 ) -> tuple[str, str]:
     """Return (blocking|advice|out_of_scope, reason) for one P2 finding.
 
+    Each anchor keeps its own line: `file` uses `line`, `evidence_ref` uses its `path:line` suffix.
     `changed` maps contract paths changed since the R1 snapshot to their changed line numbers (R2 only).
     """
-    anchors = [resolve_plan_path(f.get(k), task_dir) for k in ("file", "evidence_ref") if f.get(k)]
-    kinds = {a: classify_plan_artifact(a, task_dir) for a in anchors}
+    anchors = [(resolve_plan_path(f["file"], task_dir), line_of(f.get("line")))] if f.get("file") else []
+    if f.get("evidence_ref"):
+        anchors.append((resolve_plan_path(f["evidence_ref"], task_dir), ref_line(f["evidence_ref"])))
+    kinds = {a: classify_plan_artifact(a, task_dir) for a, _ in anchors}
     if anchors and all(k == "out_of_scope" for k in kinds.values()):
         return "out_of_scope", "unauthorized_task_dir"
+    if anchors and kinds[anchors[0][0]] == "advice_doc":
+        return "advice", "implement_doc_advice"  # implementer notes never block, whatever they cite
     classes = P2_R1_CLASSES if rnd <= 1 else P2_R2_CLASSES
     if not (f.get("class") in classes or f.get("severity") == "blocker"):
         return "advice", "class_not_blocking"
-    resolved = [a for a in anchors if kinds[a] == "contract" or (kinds[a] == "repo" and base_has(a))]
+    resolved = [(a, ln) for a, ln in anchors if kinds[a] == "contract" or (kinds[a] == "repo" and base_has(a))]
     if not resolved:
         return "advice", "implement_doc_advice" if "advice_doc" in kinds.values() else "unresolved_evidence"
     if not str(f.get("failure_scenario") or "").strip():
         return "advice", "missing_failure_scenario"
-    if rnd >= 2:
-        line = anchor_line(f.get("line"), f.get("evidence_ref"))
+    if rnd >= 2 and f.get("class") != "irreversible":  # irreversible risk blocks wherever it is found
         ch = changed or {}
-        if not any(a in ch and (line is None or not ch[a] or line in ch[a]) for a in resolved):
+        if not any(a in ch and near(ln, ch[a]) for a, ln in resolved):
             return "advice", "outside_r2_delta"
     return "blocking", "p2_risk_gate"
 
 
 def p2_residual(f: dict[str, Any]) -> str:
-    """Disposition for a P2 finding still open after R2: council | defer."""
-    if f.get("class") == "irreversible" or (f.get("class") == "contract_conflict" and f.get("severity") == "blocker"):
-        return "council"
-    return "defer"
+    """Disposition for a P2 finding still open after R2: council (irreversible only) | defer (verified in P4)."""
+    return "council" if f.get("class") == "irreversible" else "defer"
 
 
 def changed_lines(old: str, new: str) -> set[int]:
-    """1-based line numbers in `new` touched by the edit (deletions mark the following line)."""
+    """1-based line numbers in `new` touched by the edit (a pure deletion marks the line now at that spot)."""
     a, b = old.splitlines(), new.splitlines()
     out: set[int] = set()
     for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if tag != "equal":
-            out.update(range(j1 + 1, max(j2, j1 + 1) + 1))
+        if tag == "equal":
+            continue
+        if j2 > j1:
+            out.update(range(j1 + 1, j2 + 1))
+        elif b:
+            out.add(max(1, min(j1 + 1, len(b))))
     return out
 
 
@@ -161,33 +194,44 @@ def validate_split(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
 # ---------------------------------------------------------------------------
 
 def p4_decide(
-    f: dict[str, Any], *, rnd: int, scope: str, product_diff: set[str], rework_changed: set[str] | None,
+    f: dict[str, Any], *, rnd: int, scope: str, product_diff: set[str], rework_changed: dict[str, set[int]] | None,
     task_dirs: list[str], registered_checks: list[str], cand_has: Callable[[str], bool],
 ) -> tuple[str, str, str]:
-    """Return (blocking|advice|out_of_scope, effective_severity, reason) for one new code finding."""
+    """Return (blocking|advice|out_of_scope, effective_severity, reason) for one new code finding.
+
+    `rework_changed` maps rework-changed files to edited new-side lines (empty set = whole file, None = unknown).
+    """
     sev, path, caller = f.get("severity"), norm_path(f.get("file")), norm_path(f.get("caller_of"))
+    line = line_of(f.get("line"))
     if scope in ("recheck", "council"):
         return "advice", sev, "scope_rejects_new"
     if sev == "blocker" and match_globs([path], SPEC_PROSE_GLOBS):
         sev = "important"
-    if path in product_diff:
-        anchors = [path]
-    elif caller and caller in product_diff and cand_has(path):
-        anchors = [path, caller]
-    elif is_under_any(path, task_dirs):
-        if not any(path in c for c in registered_checks):
+    if is_under_any(path, task_dirs):  # checked first: caller_of cannot smuggle a task-dir scratch file in
+        if path not in registered_paths(registered_checks):
             return "out_of_scope", sev, "task_artifact"
-        anchors = [path]
+        anchors = [(path, line)]
+    elif path in product_diff:
+        anchors = [(path, line)]
+    elif caller and caller in product_diff and cand_has(path):
+        anchors = [(path, line), (caller, None)]
     else:
         return "advice", sev, "outside_product_diff"
     if rnd <= 1:
         return "blocking", sev, "round1_full"
-    in_rework = rework_changed is None or any(a in rework_changed for a in anchors)
+    # R2 anchors per rework-changed file: replay showed rework-induced bugs ~20 lines from the edited hunk
+    # (postArchive.ts:114 after a fix at :95). R3+ (Blocker-only convergence) anchors on the edited hunks.
+    in_rework = rework_changed is None or any(
+        a in rework_changed and (rnd == 2 or near(ln, rework_changed[a])) for a, ln in anchors)
     if rnd == 2 and (sev == "blocker" or in_rework):
         return "blocking", sev, "round2_funnel"
     if rnd >= 3 and sev == "blocker" and in_rework:
         return "blocking", sev, "round3_funnel"
     return "advice", sev, "round_funnel"
+
+
+def _stem(path: str) -> str:
+    return re.sub(r"\.[^.]+$", "", path.rsplit("/", 1)[-1]).lower()
 
 
 def impact_triggers(
@@ -198,10 +242,10 @@ def impact_triggers(
     if diff_err or rework_files is None or line_delta is None:
         return [f"diff_failed: {diff_err or 'unknown'}"]
     opened = {norm_path(p) for p in open_files if p}
-    stems = {re.sub(r"\.[^.]+$", "", p.rsplit("/", 1)[-1]) for p in opened}
+    stems = {_stem(p) for p in opened}
     tests = set(match_globs(rework_files, TEST_GLOBS))
-    # Tests named after an open-finding file are the rework's own regression tests, not new surface.
-    own_tests = {t for t in tests if any(s and s in t.rsplit("/", 1)[-1] for s in stems)}
+    # Tests named exactly after an open-finding file are the rework's own regression tests, not new surface.
+    own_tests = {t for t in tests if re.sub(r"^test_|(?:[._-]test|[._-]spec)$", "", _stem(t)) in stems}
     out: list[str] = []
     if extra := sorted(set(rework_files) - opened - own_tests):
         out.append(f"outside_open_findings: {extra[:5]}")

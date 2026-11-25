@@ -1,40 +1,58 @@
-"""Append-only decision ledger at `.trellis/decisions.jsonl`."""
+"""Append-only decision ledger at `.trellis/decisions.jsonl`.
+
+Trust boundary: only entries committed at the task's `base_sha` may auto-settle findings (like REVIEW.md);
+the working-tree file only adds non-settling context such as council follow-up notes.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
 from .policy import match_globs
 
 LEDGER_REL = ".trellis/decisions.jsonl"
-KINDS = ("do", "dont", "waive_class", "scope_auth")
+KINDS = ("do", "dont", "waive_class")
 SETTLING_KINDS = ("dont", "waive_class")
 
 
-def read(repo: Path) -> list[dict[str, Any]]:
-    p = repo / LEDGER_REL
-    if not p.is_file():
-        return []
+def valid(rec: Any) -> bool:
+    if not isinstance(rec, dict) or rec.get("kind") not in KINDS or not re.fullmatch(r"DEC-\d+", str(rec.get("id") or "")):
+        return False
+    m = rec.get("match", {})
+    if not isinstance(rec.get("text"), str) or not rec["text"].strip() or not isinstance(m, dict):
+        return False
+    globs = m.get("globs") or []
+    return isinstance(globs, list) and all(isinstance(g, str) and g.strip() for g in globs) and isinstance(m.get("class") or "", str)
+
+
+def parse(text: str) -> list[dict[str, Any]]:
     out = []
-    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in text.splitlines():
         try:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(rec, dict) and rec.get("id") and rec.get("kind") in KINDS:
+        if valid(rec):
             out.append(rec)
     return out
 
 
-def append(repo: Path, entry: dict[str, Any]) -> dict[str, Any]:
-    """Caller must hold the repo lock; ids are sequential DEC-<n>."""
-    if entry.get("kind") not in KINDS or not str(entry.get("text") or "").strip():
-        raise ValueError("ledger entry needs a valid kind and non-empty text")
-    rec = {"id": f"DEC-{len(read(repo)) + 1}", **entry}
+def read(repo: Path) -> list[dict[str, Any]]:
     p = repo / LEDGER_REL
+    return parse(p.read_text(encoding="utf-8", errors="ignore")) if p.is_file() else []
+
+
+def append(repo: Path, entry: dict[str, Any]) -> dict[str, Any]:
+    """Caller must hold the repo lock. Ids are monotonic over every DEC-<n> ever written, even malformed lines."""
+    p = repo / LEDGER_REL
+    raw = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else ""
+    rec = {"id": f"DEC-{max((int(n) for n in re.findall(r'DEC-(\d+)', raw)), default=0) + 1}", **entry}
+    if not valid(rec):
+        raise ValueError("ledger entry needs a valid kind, non-empty text, and a {globs: [str], class: str} match")
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -56,12 +74,13 @@ def relevant(entries: list[dict[str, Any]], paths: Iterable[str]) -> list[dict[s
     return [e for e in entries if not (e.get("match") or {}).get("globs") or any(matches({"match": {"globs": e["match"]["globs"]}}, p) for p in ps)]
 
 
-def settling_entry(entries: list[dict[str, Any]], path: str, cls: str | None) -> dict[str, Any] | None:
+def settling_entries(entries: list[dict[str, Any]], path: str, cls: str | None) -> list[dict[str, Any]]:
+    out = []
     for e in entries:
         m = e.get("match") or {}
         # An unscoped entry (or a class waiver without a class) would settle every finding.
         if (e["kind"] == "waive_class" and not m.get("class")) or not (m.get("globs") or m.get("class")):
             continue
         if e["kind"] in SETTLING_KINDS and matches(e, path, cls):
-            return e
-    return None
+            out.append(e)
+    return out
