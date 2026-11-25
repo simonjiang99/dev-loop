@@ -219,6 +219,57 @@ def _join_cwd(cwd: str, rel: str) -> str:
     return "" if joined == "." else joined
 
 
+def _env_split_string(s: str) -> list[list[tuple[str, bool]]]:
+    """Split an `env -S` string into literal argv tokens (quoted=True: `env -S` never shell-globs)."""
+    toks: list[list[tuple[str, bool]]] = []
+    buf: list[tuple[str, bool]] = []
+    in_word = False
+    quote = ""
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            else:
+                buf.append((ch, True))
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                nx = s[i + 1]
+                buf.append(({"t": "\t", "n": "\n", "r": "\r", "_": " "}.get(nx, nx), True))
+                i += 2
+            elif ch == '"':
+                quote = ""
+                i += 1
+            else:
+                buf.append((ch, True))
+                i += 1
+        else:
+            if ch == "#" and not in_word:
+                break
+            elif ch == "\\" and i + 1 < n:
+                nx = s[i + 1]
+                buf.append(({"t": "\t", "n": "\n", "r": "\r", "_": " "}.get(nx, nx), True))
+                in_word = True
+                i += 2
+            elif ch in ("'", '"'):
+                quote, in_word = ch, True
+                i += 1
+            elif ch in " \t\r\n":
+                if in_word:
+                    toks.append(buf)
+                    buf, in_word = [], False
+                i += 1
+            else:
+                buf.append((ch, True))
+                in_word = True
+                i += 1
+    if in_word:
+        toks.append(buf)
+    return toks
+
+
 def _unwrap_segment(seg: list[list[tuple[str, bool]]]) -> tuple[list[tuple[str, bool]], list[list[tuple[str, bool]]], str] | None:
     """Strip compound-shell keywords, VAR=val assignments, and wrappers (`env` incl. `-C`/`-S`, `command`, `exec`,
     `time`, `nohup`, `nice`, `timeout`, `stdbuf`). Returns `(exe_tok, arg_toks, cwd_prefix)`."""
@@ -248,18 +299,24 @@ def _unwrap_segment(seg: list[list[tuple[str, bool]]]) -> tuple[list[tuple[str, 
                     cwd = _join_cwd(cwd, _tok_str(toks[i + 1]))
                     i += 2
                     continue
+                if aw.startswith("-C") and len(aw) > 2:
+                    cwd = _join_cwd(cwd, aw[2:])
+                    i += 1
+                    continue
                 if aw.startswith("--chdir="):
                     cwd = _join_cwd(cwd, aw.split("=", 1)[1])
                     i += 1
                     continue
                 if aw in ("-S", "--split-string") and i + 1 < len(toks):
-                    sub = _shell_segments_meta(_tok_str(toks[i + 1]))
-                    spliced = sub[0] if sub else []
+                    spliced = _env_split_string(_tok_str(toks[i + 1]))
                     toks = toks[:i] + spliced + toks[i + 2:]
                     continue
+                if aw.startswith("-S") and len(aw) > 2:
+                    spliced = _env_split_string(aw[2:])
+                    toks = toks[:i] + spliced + toks[i + 1:]
+                    continue
                 if aw.startswith("--split-string="):
-                    sub = _shell_segments_meta(aw.split("=", 1)[1])
-                    spliced = sub[0] if sub else []
+                    spliced = _env_split_string(aw.split("=", 1)[1])
                     toks = toks[:i] + spliced + toks[i + 1:]
                     continue
                 if aw in ("-u", "--unset"):
@@ -362,8 +419,8 @@ def _repo_rel(raw: str, cwd: str = "") -> str | None:
     return p
 
 
-def _tok_with_cwd(tok: list[tuple[str, bool]], cwd: str) -> list[tuple[str, bool]]:
-    # Strip pytest `::node` suffix before applying cwd prefix.
+def _tok_base(tok: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+    """Strip pytest `::node` suffix and leading `./` segments without prepending `env -C` cwd."""
     cut = len(tok)
     for idx in range(len(tok) - 1):
         if tok[idx][0] == ":" and tok[idx + 1][0] == ":":
@@ -372,10 +429,11 @@ def _tok_with_cwd(tok: list[tuple[str, bool]], cwd: str) -> list[tuple[str, bool
     parts = list(tok[:cut])
     while len(parts) >= 2 and parts[0][0] == "." and parts[1][0] == "/":
         parts = parts[2:]
-    if cwd and not cwd.startswith("/"):
-        prefix = [(c, True) for c in cwd.rstrip("/")] + [("/", True)]
-        parts = prefix + parts
     return parts
+
+
+def _esc_cls(c: str) -> str:
+    return re.escape(c) if c in "\\[]^-" else c
 
 
 def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
@@ -410,9 +468,24 @@ def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
                 j += 1
             if j < n:
                 neg = i + 1 < j and parts[i + 1][0] in ("!", "^") and not parts[i + 1][1]
-                body_start = i + 2 if neg else i + 1
-                inner = "".join(re.escape(c) if c in "\\[]^-" else c for c, _ in parts[body_start:j])
-                out.append(f"[^{inner}/]" if neg else f"(?!/)([{inner}])")
+                body = parts[(i + 2 if neg else i + 1):j]
+                cls_parts: list[str] = []
+                k = 0
+                while k < len(body):
+                    c, _ = body[k]
+                    if k + 2 < len(body) and body[k + 1] == ("-", False):
+                        end_c = body[k + 2][0]
+                        if ord(c) <= ord(end_c):
+                            cls_parts.append(f"{_esc_cls(c)}-{_esc_cls(end_c)}")
+                        k += 3
+                    else:
+                        cls_parts.append(_esc_cls(c))
+                        k += 1
+                inner = "".join(cls_parts)
+                if not inner:
+                    out.append("[^/]" if neg else "(?!)")
+                else:
+                    out.append(f"[^{inner}/]" if neg else f"(?!/)([{inner}])")
                 i = j + 1
             else:
                 out.append(re.escape("["))
@@ -424,20 +497,19 @@ def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
     return re.compile("".join(out))
 
 
-def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[str, re.Pattern[str]]]:
+def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[str, str], tuple[re.Pattern[str], str]]]:
     exact: set[str] = set()
-    globs: dict[str, re.Pattern[str]] = {}
+    globs: dict[tuple[str, str], tuple[re.Pattern[str], str]] = {}
     harness_or_test = HARNESS_GLOBS + TEST_GLOBS
 
     def add_tok(tok: list[tuple[str, bool]], cwd: str) -> None:
         raw = _tok_str(tok)
-        p = _repo_rel(raw, cwd)
-        if not p:
-            return
-        ptok = _tok_with_cwd(tok, cwd)
-        if _tok_has_unquoted_glob(ptok):
-            globs.setdefault(p, _shell_glob_to_rx(ptok))
-        else:
+        btok = _tok_base(tok)
+        if _tok_has_unquoted_glob(btok):
+            # Outer shell expands unquoted globs in the caller directory BEFORE `env -C` chdirs.
+            if caller_p := _repo_rel(raw, ""):
+                globs.setdefault((caller_p, cwd), (_shell_glob_to_rx(btok), cwd))
+        elif p := _repo_rel(raw, cwd):
             exact.add(p)
 
     for cmd in checks:
@@ -535,16 +607,23 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[str, r
 def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
     """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by gate commands."""
     exact, globs = _collect_harness_specs(checks)
-    return exact, set(globs)
+    return exact, {_repo_rel(cp, cwd) or cp for cp, cwd in globs}
 
 
 def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str]) -> set[str]:
-    """Expand unquoted shell globs (including `[...]` and partial quotes like `"tests/"*.py`) against `base_blobs`."""
+    """Expand outer-shell unquoted globs (including `[a-z]` ranges and partial quotes) at caller dir,
+    then resolve each expanded relative path against any `env -C` execution directory."""
     _, globs = _collect_harness_specs(checks)
     if not globs:
         return set()
-    rxs = list(globs.values())
-    return {p for p in base_blobs if any(rx.match(p) for rx in rxs)}
+    blobs = list(base_blobs)
+    out: set[str] = set()
+    for rx, cwd in globs.values():
+        for p in blobs:
+            if rx.match(p):
+                if resolved := _repo_rel(p, cwd):
+                    out.add(resolved)
+    return out
 
 
 def harness_command_paths(checks: Iterable[str]) -> set[str]:
@@ -1080,31 +1159,48 @@ def _js_comment_tokens(body: str, is_block: bool, line_start: bool) -> list[str]
     return toks
 
 
-_JS_REGEX_PREV = set("([{:;,=!?&|~^+-*%<>}")
+_JS_REGEX_PREV = set("([{:;,=!?&|~^+-*%<>") | {"${", "=>", "??"}
 _JS_REGEX_KW = {"return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "else", "do"}
-_JS_CTRL_PAREN_KW = {"if", "while", "for", "with"}
+_JS_CTRL_PAREN_KW = {"if", "while", "for", "with", "switch", "catch"}
+_JS_BLOCK_KW = {"else", "do", "try", "finally", "catch", "static"}
+_JS_EXPR_OP = set("([,=!?&|~^+-*%<>/") | {"${", "??"}
+_JS_EXPR_KW = {"return", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "case"}
 
 
 def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
     """Whole-file stateful JS/TS lexer: tracks strings (with escapes), template literals (with `${...}`),
-    statement-vs-expression regex literals (`if (true) /[/*]/`), and multi-line comments."""
+    block-vs-object braces and control parens for regex-vs-division (`if (true) /[/*]/` vs `{...} / 2`),
+    and multi-line comments."""
     toks: dict[str, list[int]] = {}
     line_comments: list[tuple[int, str]] = []
     state = "code"
-    tmpl_braces: list[int] = []
-    paren_ctrl: list[bool] = []
+    brace_stack: list[str] = []   # "stmt" | "expr" | "tmpl"
+    paren_stack: list[str] = []   # "ctrl" | "stmt_fn" | "expr_fn" | "expr"
+    bracket_depth = 0
+    ternary_depth = 0
+    pending_fn: str | None = None
+    pending_class: str | None = None
+    async_expr = False
+    colon_is_stmt = False
+    seen_nl = False
     in_regex_cls = False
     ln = 1
     line_has_code = False
     last_tok = ""
     line_start_state: dict[int, str] = {1: "code"}
     i, n = 0, len(text)
+
+    def _in_expr() -> bool:
+        return (last_tok in _JS_EXPR_OP or last_tok in _JS_EXPR_KW or last_tok == "=>"
+                or (last_tok == ":" and not colon_is_stmt))
+
     while i < n:
         ch = text[i]
         if state == "code":
             if ch == "\n":
                 ln += 1
                 line_has_code = False
+                seen_nl = True
                 line_start_state[ln] = "code"
                 i += 1
             elif ch in " \t\r":
@@ -1130,49 +1226,135 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     cleaned = seg.rstrip("\r").lstrip("* \t").strip()
                     for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
                         toks.setdefault(tok, []).append(cur_ln)
-                ln = start_ln + raw.count("\n")
-                if raw.count("\n") > 0:
+                nl_cnt = raw.count("\n")
+                ln = start_ln + nl_cnt
+                if nl_cnt > 0:
                     line_has_code = False
+                    seen_nl = True
                 i = (end + 2) if end != -1 else n
             elif ch in ("'", '"'):
                 state = "sq" if ch == "'" else "dq"
-                line_has_code = True
+                line_has_code, seen_nl = True, False
+                pending_fn = None
                 last_tok = ch
                 i += 1
             elif ch == "`":
                 state = "tmpl"
-                line_has_code = True
+                line_has_code, seen_nl = True, False
+                pending_fn = None
                 last_tok = "`"
                 i += 1
+            elif ch == "=" and i + 1 < n and text[i + 1] == ">":
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = "=>"
+                i += 2
+            elif ch in ("+", "-") and i + 1 < n and text[i + 1] == ch:
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = ch * 2
+                i += 2
+            elif ch == "?" and i + 1 < n and text[i + 1] == "." and not (i + 2 < n and text[i + 2].isdigit()):
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = "."
+                i += 2
+            elif ch == "?" and i + 1 < n and text[i + 1] == "?":
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = "??"
+                i += 2
+            elif ch == "?":
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                k = i + 1
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if k < n and text[k] not in (")", ",", ";", "}", "]"):
+                    ternary_depth += 1
+                last_tok = "?"
+                i += 1
+            elif ch == ":":
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                if ternary_depth > 0:
+                    ternary_depth -= 1
+                    colon_is_stmt = False
+                else:
+                    colon_is_stmt = (not paren_stack and bracket_depth == 0
+                                     and (not brace_stack or brace_stack[-1] == "stmt"))
+                last_tok = ":"
+                i += 1
             elif ch == "(":
-                paren_ctrl.append(last_tok in _JS_CTRL_PAREN_KW)
-                line_has_code = True
+                if pending_fn is not None:
+                    paren_stack.append(pending_fn)
+                    pending_fn = None
+                elif last_tok in _JS_CTRL_PAREN_KW:
+                    paren_stack.append("ctrl")
+                else:
+                    paren_stack.append("expr")
+                line_has_code, seen_nl = True, False
                 last_tok = "("
                 i += 1
             elif ch == ")":
-                was_ctrl = paren_ctrl.pop() if paren_ctrl else False
-                line_has_code = True
-                last_tok = ")stmt" if was_ctrl else ")"
+                pk = paren_stack.pop() if paren_stack else "expr"
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = ")stmt" if pk == "ctrl" else ")fnexpr" if pk == "expr_fn" else ")fndecl" if pk == "stmt_fn" else ")"
+                i += 1
+            elif ch == "[":
+                bracket_depth += 1
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = "["
+                i += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                last_tok = "]"
                 i += 1
             elif ch == "{":
-                if tmpl_braces:
-                    tmpl_braces[-1] += 1
-                line_has_code = True
+                if pending_class is not None:
+                    bkind = pending_class
+                    pending_class = None
+                elif last_tok in ("", ";", "}stmt", ")stmt", ")fndecl", "=>") or last_tok in _JS_BLOCK_KW:
+                    bkind = "stmt"
+                elif last_tok == "{":
+                    bkind = "stmt" if (brace_stack and brace_stack[-1] == "stmt") else "expr"
+                elif last_tok == ":":
+                    bkind = "stmt" if colon_is_stmt else "expr"
+                elif last_tok == ")":
+                    bkind = "stmt"
+                elif last_tok == ")fnexpr":
+                    bkind = "expr"
+                elif (seen_nl and last_tok not in _JS_EXPR_OP
+                      and (last_tok not in _JS_EXPR_KW or last_tok in ("return", "throw", "yield"))
+                      and not paren_stack and bracket_depth == 0
+                      and (not brace_stack or brace_stack[-1] == "stmt")):
+                    bkind = "stmt"
+                else:
+                    bkind = "expr"
+                brace_stack.append(bkind)
+                pending_fn = None
+                line_has_code, seen_nl = True, False
                 last_tok = "{"
                 i += 1
             elif ch == "}":
-                line_has_code = True
-                if tmpl_braces:
-                    if tmpl_braces[-1] == 0:
-                        tmpl_braces.pop()
-                        state = "tmpl"
-                    else:
-                        tmpl_braces[-1] -= 1
-                last_tok = "}"
+                bkind = brace_stack.pop() if brace_stack else "stmt"
+                pending_fn = None
+                pending_class = None
+                line_has_code, seen_nl = True, False
+                if bkind == "tmpl":
+                    state = "tmpl"
+                    last_tok = "`"
+                else:
+                    last_tok = "}stmt" if bkind == "stmt" else "}expr"
                 i += 1
             elif ch == "/":
-                line_has_code = True
-                if last_tok in ("", ")stmt") or last_tok in _JS_REGEX_PREV or last_tok in _JS_REGEX_KW:
+                line_has_code, seen_nl = True, False
+                pending_fn = None
+                if last_tok in ("", ")stmt", "}stmt") or last_tok in _JS_REGEX_PREV or last_tok in _JS_REGEX_KW:
                     state, in_regex_cls = "regex", False
                 else:
                     last_tok = "/"
@@ -1181,11 +1363,33 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 j = i + 1
                 while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
                     j += 1
-                last_tok = text[i:j]
-                line_has_code = True
+                word = text[i:j]
+                if last_tok == ".":
+                    last_tok = "prop"
+                    pending_fn = None
+                else:
+                    if word == "async":
+                        async_expr = _in_expr()
+                        pending_fn = None
+                    elif word == "function":
+                        is_expr = async_expr if (last_tok == "async" and not seen_nl) else _in_expr()
+                        pending_fn = "expr_fn" if is_expr else "stmt_fn"
+                    elif word == "class":
+                        pending_class = "expr" if _in_expr() else "stmt"
+                        pending_fn = None
+                    elif pending_fn is not None and last_tok not in ("function", "*"):
+                        pending_fn = None
+                    last_tok = word
+                line_has_code, seen_nl = True, False
                 i = j
             else:
-                line_has_code = True
+                if ch == ";":
+                    pending_fn = None
+                    pending_class = None
+                    ternary_depth = 0
+                elif ch != "*":
+                    pending_fn = None
+                line_has_code, seen_nl = True, False
                 last_tok = ch
                 i += 1
         elif state in ("sq", "dq"):
@@ -1199,6 +1403,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 ln += 1
                 state = "code"
                 line_has_code = False
+                seen_nl = True
                 line_start_state[ln] = "code"
                 i += 1
             elif ch == q:
@@ -1217,9 +1422,10 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 line_start_state[ln] = "tmpl"
                 i += 1
             elif ch == "$" and i + 1 < n and text[i + 1] == "{":
-                tmpl_braces.append(0)
+                brace_stack.append("tmpl")
                 state = "code"
-                last_tok = "{"
+                seen_nl = False
+                last_tok = "${"
                 i += 2
             elif ch == "`":
                 state = "code"
@@ -1234,6 +1440,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 ln += 1
                 state = "code"
                 line_has_code = False
+                seen_nl = True
                 line_start_state[ln] = "code"
                 i += 1
             elif ch == "[":
@@ -1244,7 +1451,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 1
             elif ch == "/" and not in_regex_cls:
                 state = "code"
-                last_tok = "/"
+                last_tok = "regex"
                 i += 1
             else:
                 i += 1

@@ -86,8 +86,13 @@ def _owns_mod(sp, mod_name, rf):
 def pytest_sessionfinish(session, exitstatus):
     root = _root(session.config)
     probe_dir = os.path.realpath(os.path.dirname(__file__))
-    pypath_dirs = [os.path.realpath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and os.path.isdir(p)]
-    pypath_dirs = [p for p in pypath_dirs if p != probe_dir and not _in_dir(p, root)]
+    pypath_dirs = []
+    for p in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if not p:
+            continue
+        rp = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p))
+        if rp != probe_dir and not _in_dir(rp, root) and not os.path.isfile(rp) and rp not in pypath_dirs:
+            pypath_dirs.append(rp)
     sys_path_real = [os.path.realpath(p or root) for p in sys.path]
     repo_sys_dirs = []
     for rp in sys_path_real:
@@ -132,6 +137,8 @@ def pytest_sessionfinish(session, exitstatus):
             in_ext_sp = (not in_repo_sp) and sp in pypath_dirs
             if not (in_repo_sp or in_ext_sp):
                 continue
+            if in_ext_sp and not os.path.exists(sp):
+                ext_shadow[sp] = None
             for stem in (top, mod_rel):
                 for cand_f in (os.path.join(sp, stem + ".py"), os.path.join(sp, stem, "__init__.py")):
                     if not os.path.exists(cand_f):
