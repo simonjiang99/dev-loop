@@ -3631,6 +3631,12 @@ class A1PolicyUnitTests(unittest.TestCase):
             self.assertEqual(
                 added("a.ts", f"// note{lt}/* eslint-disable no-console */\n"),
                 {"eslint-disable-block:no-console": [1]}, repr(lt))
+            self.assertEqual(
+                added("a.ts", f"/* eslint-disable no-console,{lt} no-alert */\n"),
+                {"eslint-disable-block:no-console": [1], "eslint-disable-block:no-alert": [1]}, repr(lt))
+            self.assertEqual(
+                added("a.ts", f"/* eslint-disable{lt} no-console */\n"),
+                {"eslint-disable-block:no-console": [1]}, repr(lt))
         self.assertEqual(added("a.ts", "const n = /a/ / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = a++ / 2; // eslint-disable-line no-console\n"),

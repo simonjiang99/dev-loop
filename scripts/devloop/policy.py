@@ -1237,10 +1237,9 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     cur_ln = start_ln + off
                     if off > 0:
                         line_start_state[cur_ln] = "block"
-                    for sub_i, sub in enumerate(_JS_NON_LF_LT_RX.split(seg.rstrip("\r"))):
-                        cleaned = sub.lstrip("* \t").strip()
-                        for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or sub_i > 0 or not start_has_code)):
-                            toks.setdefault(tok, []).append(cur_ln)
+                    cleaned = seg.rstrip("\r").lstrip("* \t").strip()
+                    for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
+                        toks.setdefault(tok, []).append(cur_ln)
                 nl_cnt = raw.count("\n")
                 ln = start_ln + nl_cnt
                 if nl_cnt > 0 or _JS_NON_LF_LT_RX.search(raw):
