@@ -86,13 +86,19 @@ def registered_paths(checks: Iterable[str]) -> set[str]:
     """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
     out: set[str] = set()
     for c in checks:
-        try:  # punctuation_chars splits shell operators: `python a/check.py&&true` -> a/check.py
-            lex = shlex.shlex(c, posix=True, punctuation_chars=True)
-            lex.whitespace_split = True
-            toks = list(lex)
-        except ValueError:
-            toks = c.split()
-        out.update(norm_path(t) for t in toks if t.strip())
+        for line in c.splitlines():
+            try:  # POSIX sh: `#` only starts a comment at the start of a word, never inside `check#prod.py`.
+                lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+                lex.commenters = ""
+                lex.whitespace_split = True
+                toks = []
+                for t in lex:
+                    if t.startswith("#"):
+                        break
+                    toks.append(t)
+            except ValueError:
+                toks = line.split()
+            out.update(norm_path(t) for t in toks if t.strip())
     return out
 
 
@@ -213,7 +219,7 @@ def p4_decide(
             return "out_of_scope", sev, "task_artifact"
         anchors = [path]
     elif path in product_diff:
-        anchors = [path]
+        anchors = [path] + ([caller] if caller and caller in product_diff else [])
     elif caller and caller in product_diff and cand_has(path):
         anchors = [path, caller]
     else:

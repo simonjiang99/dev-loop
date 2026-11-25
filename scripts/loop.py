@@ -792,7 +792,7 @@ def render_job_prompt(repo: Path, state: dict[str, Any], job: dict[str, Any]) ->
     if job["mode"] == "council":
         diff_cmd = f"git show {job['fingerprint']}:<path>" if not job["fingerprint"].startswith("plan") else f"read `{task['task_dir']}/` plan docs"
     if job["mode"] == "code":
-        excl = " ".join(f"':(exclude){d}'" for d in state.get("authorized_task_dirs") or [task["task_dir"]])
+        excl = " ".join(shlex.quote(f":(exclude){d}") for d in state.get("authorized_task_dirs") or [task["task_dir"]])
         diff_cmd = (
             f"git show {job['fingerprint']}:<path> (recheck disputed IDs only)" if job["scope"] == "recheck"
             else f"git diff --no-renames --no-ext-diff --no-textconv {job['from_tree'] or task['base_sha'] + '^{tree}'} {job['fingerprint']} -- . {excl}"
@@ -826,6 +826,9 @@ def is_review_payload(obj: Any, mode: str = "code") -> bool:
         return False
     return True
 
+_JSON_START = re.compile(r"[\[{]")
+_BROKEN_JSON_HEAD = re.compile(r'^\{\s*"|^\[\s*(?:[\{"\[]|-?\d|true\b|false\b|null\b)')
+
 def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | None, bool]:
     for m in reversed(list(re.finditer(r"```(?:jsonc?)?\s*\n(.*?)```", raw, re.I | re.S))):
         try:
@@ -834,18 +837,21 @@ def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | No
                 return obj, bool(raw[m.end():].strip())
         except json.JSONDecodeError:
             continue
-    # Bare JSON: decode only top-level objects (skip past each one), so a payload nested inside another
-    # object (e.g. {"votes": {"F1-1": {"new": []}}} in a code reply) is never unwrapped.
-    dec, pos, last = json.JSONDecoder(), raw.find("{"), None
-    while pos != -1:
+    # Bare JSON: decode only top-level JSON values (skipping arrays and objects completely) and never descend
+    # into a malformed/unclosed JSON container (e.g. [{"new":[]}], {"broken":{"new":[]}, {"votes":{"F1":{"new":[]}}}).
+    dec, pos, last = json.JSONDecoder(), 0, None
+    while m := _JSON_START.search(raw, pos):
+        start = m.start()
         try:
-            obj, end = dec.raw_decode(raw, pos)
+            obj, end = dec.raw_decode(raw, start)
         except json.JSONDecodeError:
-            pos = raw.find("{", pos + 1)
+            if _BROKEN_JSON_HEAD.match(raw[start:]):
+                break
+            pos = start + 1
             continue
-        if is_review_payload(obj, mode):
+        if isinstance(obj, dict) and is_review_payload(obj, mode):
             last = obj
-        pos = raw.find("{", end)
+        pos = end
     return (last, True) if last is not None else (None, False)
 
 def slot_stat(state: dict[str, Any], slot: str) -> dict[str, Any]:
@@ -1502,7 +1508,7 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             return {"status": "HALT", "action": "TIER2_DISPUTE", "run_id": run_id, **legacy}, EXIT_HALT
         if pend_p2 := [j for j in task["jobs"].values() if j["mode"] in ("plan", "council") and j["status"] == "pending"]:
             return {"status": "OK", "action": "AWAIT_REPLIES", "run_id": run_id, "mode": "plan", "pending_jobs": [pending_job_summary(state, j) for j in pend_p2]}, EXIT_OK
-        if v4 and (split := task.get("split")) and split.get("status") == "recommended":
+        if v4 and (split := task.get("split")) and split.get("status") == "recommended" and not any(f["status"] in kernel.LIVE for f in task["findings"]):
             return {
                 "status": "OK", "action": "SPLIT_TASK", "run_id": run_id, "task_dir": task["task_dir"], "split": split,
                 "message": "Create 2-3 child task dirs (prd.md + task.json with \"parent\": \"<this task dir>\"), then run "
@@ -2635,15 +2641,17 @@ _JOB_RE = re.compile(r"^(t\d+)-j(\d+)-(plan|code|council)-r(\d+)-(reviewer_\d+)-
 def replay_prompt_meta(prompt: str) -> dict[str, Any]:
     g = lambda rx: (m.group(1) if (m := re.search(rx, prompt)) else None)  # noqa: E731
     diff = re.search(r"git diff --no-renames --no-ext-diff --no-textconv (\S+) ([0-9a-f]{40}) -- \. ([^\n`]*)", prompt)
+    vline = g(r"Verified checks on this candidate: ([^\n]*)") or ""
+    checks_seg = vline.rsplit(") | implementer claims (unverified): ", 1)[0] + ")" if ") | implementer claims (unverified): " in vline else vline
+    checks_inner = cm.group(1) if (cm := re.match(r"^\d+/\d+ checks passed \((.*)\)$", checks_seg)) else ""
     return {
         "task_dir": g(r"Task (?:dir|docs): `([^`]+)`"),
         "base_sha": g(r"Base: `([0-9a-f]{7,40})`") or g(r"real codebase at `([0-9a-f]{7,40})`"),
         "candidate": g(r"Candidate tree: `([0-9a-f]{40})`"),
         "from_tree": diff.group(1) if diff else None,
         "task_dirs": re.findall(r":\(exclude\)([^'\s]+)'", diff.group(3)) if diff else [],
-        # Only backtick-quoted commands before the "| implementer claims" prose are registered checks.
-        # Only the "N/N checks passed (...)" segment holds registered checks; quoted commands may contain ")".
-        "checks": re.findall(r"`([^`]+)`", (g(r"Verified checks on this candidate:\s*\d+/\d+ checks passed \(([^\n]*)") or "").split(" | implementer claims")[0]),
+        # Only backtick-quoted commands inside the "N/N checks passed (...)" segment are registered checks.
+        "checks": re.findall(r"`([^`]+)`", checks_inner),
         "required": re.findall(r"^- \*\*([PF]\d+-\d+)\*\*", prompt, re.M),
     }
 
@@ -2702,15 +2710,18 @@ def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]]
             prefix = f"{'P' if mode == 'plan' else 'F'}{rnd}-"
             nums[prefix] = nums.get(prefix, 0) + 1
             fid = f"{prefix}{nums[prefix]}"
-            scenario = str(it.get("failure_scenario") or it.get("scenario") or it.get("impact") or "").strip()
-            rec = {"id": fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(raw_sev),
-                   "file": policy.resolve_plan_path(fpath, task_dir) if mode == "plan" else policy.norm_path(fpath),
+            ftext = lambda *keys: next((it[k].strip() for k in keys if isinstance(it.get(k), str) and it[k].strip()), "")  # noqa: E731
+            v4_sev_raw = ftext("severity").lower()
+            v4_fpath = ftext("file")
+            scenario = ftext("failure_scenario") if "failure_scenario" in it else ftext("scenario", "impact")
+            rec = {"id": fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(v4_sev_raw),
+                   "file": policy.resolve_plan_path(v4_fpath or fpath, task_dir) if mode == "plan" else policy.norm_path(v4_fpath or fpath),
                    "summary": summary, "failure_scenario": scenario, "class": policy.normalize_class(it.get("class")),
-                   "evidence_ref": it.get("evidence_ref") if isinstance(it.get("evidence_ref"), str) else None, "caller_of": policy.norm_path(it.get("caller_of")) or None, "line": it.get("line")}
+                   "evidence_ref": it.get("evidence_ref") if isinstance(it.get("evidence_ref"), str) else None, "caller_of": policy.norm_path(ftext("caller_of")) or None, "line": it.get("line")}
             v3_open[fid] = rec
             found_blocking = True
-            if not raw_sev or rec["severity"] is None or not fpath or not scenario:
-                decision, reason = "unverified_dropped", "missing_severity" if not raw_sev else "unknown_severity" if rec["severity"] is None else "missing_file" if not fpath else "missing_failure_scenario"
+            if not v4_sev_raw or rec["severity"] is None or not v4_fpath or not scenario:
+                decision, reason = "unverified_dropped", "missing_severity" if not v4_sev_raw else "unknown_severity" if rec["severity"] is None else "missing_file" if not v4_fpath else "missing_failure_scenario"
             elif mode == "plan":
                 # No historical plan snapshots: assume every contract doc changed in R2 (conservative = more blocking).
                 changed = {f"{task_dir}/{n}": set() for n in policy.P2_CONTRACT_DOCS}

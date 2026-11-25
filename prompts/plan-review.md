@@ -17,7 +17,7 @@ A finding blocks only when ALL hold:
 1. `class` is `irreversible` (data loss, destructive migration, no rollback, broken security boundary), `contract_conflict` (contradicts existing interfaces, callers, or base `.trellis/spec/` invariants), or `untestable_acceptance` (an acceptance criterion with no concrete check command or verifiable E2E step) — or `severity` is `Blocker`.
 2. `file` or `evidence_ref` (`path:line`) points to this task's contract docs or a file that exists at `{{base_sha}}`. Never cite sibling or parent `.trellis/tasks/*` dirs.
 3. `failure_scenario` states what concretely fails in implementation or production.
-4. In `delta`, a NEW finding additionally needs `class` `irreversible` / `contract_conflict` (or `Blocker`) and an anchor on a line changed since R1 (±2 lines). `irreversible` risks block wherever they are found.
+4. In `delta`, a NEW non-`irreversible` finding additionally needs `class` `contract_conflict` (or `Blocker`) and an anchor on a line changed since R1 (±2 lines). `irreversible` risks block wherever they are found.
 
 After `delta`, open non-`irreversible` findings are not re-litigated in the plan: they become binding obligations that P4 code reviewers verify against the real code. Open `irreversible` risks go to a cross-model council.
 

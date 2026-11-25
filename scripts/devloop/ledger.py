@@ -66,11 +66,22 @@ def append(repo: Path, entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def matches(entry: dict[str, Any], path: str, cls: str | None = None) -> bool:
-    m = entry.get("match") or {}
-    globs = m.get("globs") or []
-    if globs and not (path and match_globs([path], globs)):
+    if not isinstance(entry, dict):
         return False
-    return m.get("class") is None or m["class"] == cls
+    m = entry.get("match")
+    if m is None:
+        m = {}
+    if not isinstance(m, dict):
+        return False
+    globs, mcls = m.get("globs"), m.get("class")
+    if globs is not None:
+        if not (isinstance(globs, list) and all(isinstance(g, str) and g.strip() for g in globs)):
+            return False
+        if globs and not (path and match_globs([path], globs)):
+            return False
+    if mcls is not None:
+        return isinstance(mcls, str) and mcls in CLASSES and mcls == cls
+    return True
 
 
 def relevant(entries: list[dict[str, Any]], paths: Iterable[str]) -> list[dict[str, Any]]:
