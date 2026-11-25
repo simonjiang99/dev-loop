@@ -1320,8 +1320,11 @@ class Round2UnitTests(unittest.TestCase):
             '[{"new": []}]',
             '[, {"new": []}]',
             '{"broken": {"new": []}',
+            '{\n  "broken": {"new": []}',
+            '{broken: {"new": []}}',
             '[{"new": []}',
             '[1, {"new": []}',
+            'Example ``{"new": []}`` only.',
         ):
             self.assertEqual(loop.extract_last_json(bad, "code"), (None, False), bad)
         for ok in (
@@ -1329,6 +1332,9 @@ class Round2UnitTests(unittest.TestCase):
             'Note [see #1] and {foo}\n{"dispositions": {}, "new": []}',
             'Reviewed the `if (ready) {` branch.\n{"dispositions": {}, "new": []}',
             'Reviewed if (ready) { branch.\n{"dispositions": {}, "new": []}',
+            'if (ready) {\n{"dispositions": {}, "new": []}',
+            'Escaped \\`a\\` {"dispositions": {}, "new": []}',
+            'Escaped \\` {"dispositions": {}, "new": []} \\` end',
         ):
             self.assertEqual(loop.extract_last_json(ok, "code"), ({"dispositions": {}, "new": []}, True), ok)
         self.assertEqual(loop.extract_last_json('a {"new": [1]} b {"dispositions": {}} c', "code"), ({"dispositions": {}}, True))

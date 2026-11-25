@@ -856,16 +856,43 @@ def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | No
             i += 1
             continue
         if ch == "`":
-            end_tick = raw.find("`", i + 1)
-            if end_tick != -1 and "\n" not in raw[i + 1:end_tick]:
-                i = end_tick + 1
+            bs = 0
+            while i - 1 - bs >= 0 and raw[i - 1 - bs] == "\\":
+                bs += 1
+            if bs % 2 == 0:
+                k = 1
+                while i + k < n and raw[i + k] == "`":
+                    k += 1
+                nl = raw.find("\n", i + k)
+                limit = n if nl == -1 else nl
+                j = i + k
+                while j < limit:
+                    if raw[j] == "`":
+                        m_end = j
+                        while m_end < limit and raw[m_end] == "`":
+                            m_end += 1
+                        if m_end - j == k:
+                            i = m_end
+                            break
+                        j = m_end
+                    else:
+                        j += 1
+                else:
+                    i += k
                 continue
         if ch in "{[":
             try:
                 obj, end = dec.raw_decode(raw, i)
             except json.JSONDecodeError:
-                nxt = raw[i + 1:].lstrip()[:1]
-                if ch == "[" or nxt in ('"', "}", "{", "[", ",", ":"):
+                line_before = raw[raw.rfind("\n", 0, i) + 1:i].strip()
+                line_after = raw[i + 1:].split("\n", 1)[0].lstrip(" \t")
+                next_any = raw[i + 1:].lstrip()[:1]
+                if (
+                    ch == "["
+                    or line_after[:1] in ('"', "}", "{", "[", ",", ":")
+                    or ":" in line_after.split("}", 1)[0]
+                    or (not line_before and next_any == '"')
+                ):
                     depth = 1
                 i += 1
                 continue
