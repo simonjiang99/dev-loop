@@ -97,10 +97,11 @@ def near(line: int | None, lines: set[int] | None) -> bool:
     return line is None or not lines or any(abs(line - c) <= LINE_TOLERANCE for c in lines)
 
 
-def _shell_words(cmd: str) -> list[str]:
-    """Minimal POSIX-sh word splitter: preserves quotes, backslash escapes, multiline quotes, mid-word `#`,
-    and ignores unquoted `# ...` comments (including any stray quotes inside them) until newline."""
-    words: list[str] = []
+def _shell_segments(cmd: str) -> list[list[str]]:
+    """Minimal POSIX-sh command splitter: preserves quotes, backslash escapes, multiline quotes, mid-word `#`,
+    ignores unquoted `# ...` comments until newline, and splits segments on `;`, `\\n`, `&`, `|`, `(`, `)`."""
+    segs: list[list[str]] = []
+    cur: list[str] = []
     buf: list[str] = []
     in_word, quote, i, n = False, "", 0, len(cmd)
     while i < n:
@@ -125,6 +126,9 @@ def _shell_words(cmd: str) -> list[str]:
         else:
             if ch == "#" and not in_word:
                 nl = cmd.find("\n", i)
+                if cur:
+                    segs.append(cur)
+                    cur = []
                 i = n if nl == -1 else nl + 1
             elif ch == "\\" and i + 1 < n:
                 if cmd[i + 1] != "\n":
@@ -134,18 +138,32 @@ def _shell_words(cmd: str) -> list[str]:
             elif ch in ("'", '"'):
                 quote, in_word = ch, True
                 i += 1
-            elif ch in " \t\r\n&|;<>()":
+            elif ch in " \t\r<>":
                 if in_word:
-                    words.append("".join(buf))
+                    cur.append("".join(buf))
                     buf, in_word = [], False
+                i += 1
+            elif ch in "\n&|;()":
+                if in_word:
+                    cur.append("".join(buf))
+                    buf, in_word = [], False
+                if cur:
+                    segs.append(cur)
+                    cur = []
                 i += 1
             else:
                 buf.append(ch)
                 in_word = True
                 i += 1
     if in_word:
-        words.append("".join(buf))
-    return words
+        cur.append("".join(buf))
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def _shell_words(cmd: str) -> list[str]:
+    return [w for seg in _shell_segments(cmd) for w in seg]
 
 
 def registered_paths(checks: Iterable[str]) -> set[str]:
@@ -153,6 +171,127 @@ def registered_paths(checks: Iterable[str]) -> set[str]:
     out: set[str] = set()
     for c in checks:
         out.update(norm_path(t.split("::", 1)[0]) for t in _shell_words(c) if t.strip())  # pytest `file::node` -> file
+    return out
+
+
+_ENV_ASSIGN_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PY_INTERP_RX = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_SH_INTERPS = {"sh", "bash", "zsh"}
+_OTHER_INTERPS = {"node", "bun", "deno", "tsx", "ruby", "perl"}
+_LONG_CONFIG_FLAGS = {"--config", "--config-file", "--file", "--settings"}
+
+
+def _interpreter_kind(exe: str) -> str | None:
+    base = exe.rsplit("/", 1)[-1].lower()
+    if _PY_INTERP_RX.match(base):
+        return "python"
+    if base in _SH_INTERPS:
+        return "sh"
+    if base in _OTHER_INTERPS:
+        return base
+    return None
+
+
+def _repo_rel(raw: str) -> str | None:
+    if not raw or raw.startswith("/"):
+        return None
+    p = norm_path(raw.split("::", 1)[0])
+    return p if p and not p.startswith("/") else None
+
+
+def harness_command_paths(checks: Iterable[str]) -> set[str]:
+    """Repo-relative harness/config/test files referenced by gate or acceptance commands.
+
+    Unlike `registered_paths`, excludes product files passed as targets to compilers/linters
+    (e.g. `py_compile app.py`, `mypy src/core.py`).
+    """
+    out: set[str] = set()
+    harness_or_test = HARNESS_GLOBS + TEST_GLOBS
+    for cmd in checks:
+        for seg in _shell_segments(cmd):
+            i = 0
+            while i < len(seg) and _ENV_ASSIGN_RX.match(seg[i]):
+                i += 1
+            if i < len(seg) and seg[i].rsplit("/", 1)[-1] == "env":
+                i += 1
+                while i < len(seg) and (seg[i].startswith("-") or _ENV_ASSIGN_RX.match(seg[i])):
+                    i += 1
+            if i >= len(seg):
+                continue
+            exe, args = seg[i], seg[i + 1:]
+            # (1) Executable script itself (repo-relative path)
+            if "/" in exe and not exe.startswith("/") and (p := _repo_rel(exe)):
+                out.add(p)
+            # (2) First non-flag positional script arg to an interpreter (when not running -c/-m/-e)
+            interp = _interpreter_kind(exe)
+            py_mod_idx: int | None = None
+            py_mod_name: str | None = None
+            if interp:
+                j = 0
+                while j < len(args):
+                    a = args[j]
+                    if a == "--":
+                        j += 1
+                        if j < len(args) and (p := _repo_rel(args[j])):
+                            out.add(p)
+                        break
+                    if interp == "python":
+                        if a == "-m" or (a.startswith("-") and not a.startswith("--") and "m" in a[1:]):
+                            if j + 1 < len(args):
+                                py_mod_name, py_mod_idx = args[j + 1], j + 2
+                            break
+                        if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
+                            break
+                        if a in ("-W", "-X", "--check-hash-based-pycs"):
+                            j += 2
+                            continue
+                        if a.startswith("-"):
+                            j += 1
+                            continue
+                    elif interp == "sh":
+                        if a in ("-c", "-s") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "cs")):
+                            break
+                        if a in ("-o", "+o") or (a.startswith("-") and not a.startswith("--") and a.endswith("o")):
+                            j += 2
+                            continue
+                        if a.startswith(("-", "+")):
+                            j += 1
+                            continue
+                    else:
+                        if a in ("-e", "--eval", "-p", "--print", "-c", "--check") or (
+                                a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "ec")):
+                            break
+                        if a in ("-r", "--require", "--loader", "--import", "-I"):
+                            j += 2
+                            continue
+                        if a.startswith("-"):
+                            j += 1
+                            continue
+                    if p := _repo_rel(a):
+                        out.add(p)
+                    break
+            # (3) Explicit config flag values (-c/--config/--config-file/-f/--file/--settings)
+            short_ok = (not interp) or (py_mod_idx is not None and py_mod_name not in ("compileall", "py_compile"))
+            short_start = 0 if not interp else (py_mod_idx if py_mod_idx is not None else len(args))
+            j = 0
+            while j < len(args):
+                a = args[j]
+                val: str | None = None
+                if "=" in a:
+                    flag, rest = a.split("=", 1)
+                    if flag in _LONG_CONFIG_FLAGS:
+                        val = rest
+                elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in ("-c", "-f")):
+                    if j + 1 < len(args) and not args[j + 1].startswith("-"):
+                        val = args[j + 1]
+                        j += 1
+                if val and (p := _repo_rel(val)):
+                    out.add(p)
+                j += 1
+            # (4) File arguments matching HARNESS_GLOBS + TEST_GLOBS
+            for a in args:
+                if not a.startswith("-") and (p := _repo_rel(a)) and match_globs([p], harness_or_test):
+                    out.add(p)
     return out
 
 
@@ -375,6 +514,8 @@ def validate_scope_glob(g: str) -> str | None:
         return f"{s!r}: must be a repo-relative path"
     if any(c in s.split("/", 1)[0] for c in "*?["):  # `**`, `*/x/**`, `?*/**`, `*.py`: no anchor directory
         return f"{s!r}: unanchored wildcard is too broad to pre-authorize"
+    if "[" in s or "]" in s:
+        return f"{s!r}: character classes [...] are not supported in globs"
     if "migration" in s.lower() and any(c in s for c in "*?["):
         return f"{s!r}: migration files must be listed as exact file paths"
     return None
@@ -549,6 +690,36 @@ _SHORTCUT_RX = re.compile(r"^(?:#|//)\s*(shortcut|ponytail):\s*(.+)$")
 _JS_SKIP_RX = re.compile(r"^(?:(?:it|test|describe|context)\.(?:skip|only|todo)|x(?:it|describe|test)|f(?:it|describe))\s*\(")
 
 
+_GIT_C_ESC = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+
+
+def _parse_diff_path(raw: str) -> str:
+    """Decode one `--- ` or `+++ ` patch path (strips trailing `\\t...`, decodes Git C-quotes, strips `a/`/`b/`)."""
+    if raw == "/dev/null":
+        return raw
+    if raw.startswith('"'):
+        out = bytearray()
+        i, n = 1, len(raw)
+        while i < n and raw[i] != '"':
+            ch = raw[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = raw[i + 1]
+                if nxt in _GIT_C_ESC:
+                    out.append(_GIT_C_ESC[nxt])
+                    i += 2
+                    continue
+                if i + 3 < n and all(c in "01234567" for c in raw[i + 1:i + 4]):
+                    out.append(int(raw[i + 1:i + 4], 8))
+                    i += 4
+                    continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        decoded = out.decode("utf-8", "replace")
+    else:
+        decoded = raw.split("\t", 1)[0]
+    return decoded[2:] if decoded[:2] in ("a/", "b/") else decoded
+
+
 def hunk_lines(diff: str) -> dict[str, tuple[set[int], set[int]]]:
     """`git diff -U0` -> {path: (removed base line numbers, added candidate line numbers)}."""
     out: dict[str, tuple[set[int], set[int]]] = {}
@@ -557,11 +728,10 @@ def hunk_lines(diff: str) -> dict[str, tuple[set[int], set[int]]]:
         if line.startswith("diff --git "):
             path, old, header = None, None, True
         elif header and line.startswith("--- "):
-            old = line[4:]
+            old = _parse_diff_path(line[4:])
         elif header and line.startswith("+++ "):
-            new = line[4:]
-            raw = new if new != "/dev/null" else (old or "")
-            path = raw[2:] if raw[:2] in ("a/", "b/") else raw
+            new = _parse_diff_path(line[4:])
+            path = new if new != "/dev/null" else (old or "")
             out.setdefault(path, (set(), set()))
         elif line.startswith("@@") and path is not None:
             header = False
@@ -583,7 +753,7 @@ def _py_comment_tokens(comment: str) -> list[str]:
     toks: list[str] = []
     for seg in comment.split("#")[1:]:
         s = seg.strip()
-        if m := re.match(r"(?i)noqa\b(?:\s*:\s*([A-Z]+[0-9]+(?:[\s,]+[A-Z]+[0-9]+)*))?", s):
+        if m := re.match(r"(?i)(?:(?:ruff|flake8)\s*:\s*)?noqa\b(?:\s*:\s*([A-Z]+[0-9]+(?:[\s,]+[A-Z]+[0-9]+)*))?", s):
             toks += _codes(m.group(1), "noqa", upper=True)
         elif m := re.match(r"type:\s*ignore\b(?:\[([^\]]*)\])?", s):
             toks += _codes(m.group(1), "type-ignore")
@@ -626,6 +796,18 @@ def _js_rules(kind: str, rest: str) -> list[str]:
     return _codes(rest.replace(",", " "), kind)
 
 
+def _js_trailing_tokens(body: str, allow_block: bool) -> list[str]:
+    toks: list[str] = []
+    if allow_block and (m := re.match(r"eslint-disable(-next-line|-line)?(?=\s|\*/|$)(.*)", body)):
+        kind = {"-next-line": "eslint-disable-next-line", "-line": "eslint-disable-line"}.get(m.group(1) or "", "eslint-disable-block")
+        toks += _js_rules(kind, m.group(2))
+    elif not allow_block and (m := re.match(r"eslint-disable-(next-line|line)(?=\s|$)(.*)", body)):
+        toks += _js_rules(f"eslint-disable-{m.group(1)}", m.group(2))
+    elif re.match(r"(?:istanbul|c8|v8)\s+ignore\b", body):
+        toks.append("cov-ignore:*")
+    return toks
+
+
 def _js_line_tokens(line: str) -> list[str]:
     s = line.lstrip()
     toks: list[str] = []
@@ -645,14 +827,28 @@ def _js_line_tokens(line: str) -> list[str]:
         elif re.match(r"(?:istanbul|c8|v8)\s+ignore\b", body):
             toks.append("cov-ignore:*")
     else:
-        i = s.find("//")
-        while i != -1:  # trailing `// eslint-disable-line` only outside a string literal
-            pre = s[:i]
-            if all(pre.count(q) % 2 == 0 for q in ("'", '"', "`")):
-                if m := re.match(r"\s*eslint-disable-line\b(.*)", s[i + 2:]):
-                    toks += _js_rules("eslint-disable-line", m.group(1))
+        pos = 0
+        while pos < len(s):  # trailing `//` and `/* ... */` only outside a string literal
+            i_line = s.find("//", pos)
+            i_blk = s.find("/*", pos)
+            if i_line == -1 and i_blk == -1:
                 break
-            i = s.find("//", i + 2)
+            is_blk = i_blk != -1 and (i_line == -1 or i_blk < i_line)
+            idx = i_blk if is_blk else i_line
+            pre = s[:idx]
+            if not all(pre.count(q) % 2 == 0 for q in ("'", '"', "`")):
+                pos = idx + 2
+                continue
+            if is_blk:
+                end = s.find("*/", idx + 2)
+                inner = s[idx + 2:end if end != -1 else len(s)].lstrip("*").strip()
+                toks += _js_trailing_tokens(inner, allow_block=True)
+                if end == -1:
+                    break
+                pos = end + 2
+            else:
+                toks += _js_trailing_tokens(s[idx + 2:].strip(), allow_block=False)
+                break
     if _JS_SKIP_RX.match(s):
         toks.append("test-skip:*")
     return toks

@@ -64,9 +64,10 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_exception_interact(node, call, report):
+    import pytest
     exc = call.excinfo
     _write({"kind": "exc", "nodeid": report.nodeid, "when": getattr(report, "when", "collect"),
-            "assertion": bool(exc and (exc.errisinstance(AssertionError) or exc.typename == "Failed"))})
+            "assertion": bool(exc and exc.errisinstance((AssertionError, pytest.fail.Exception)))})
 
 
 def pytest_sessionfinish(session, exitstatus):
