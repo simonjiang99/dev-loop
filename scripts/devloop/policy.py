@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import difflib
 import re
-import shlex
 from typing import Any, Callable, Iterable
 
 CLASSES = {
@@ -82,32 +81,62 @@ def near(line: int | None, lines: set[int] | None) -> bool:
     return line is None or not lines or any(abs(line - c) <= LINE_TOLERANCE for c in lines)
 
 
+def _shell_words(cmd: str) -> list[str]:
+    """Minimal POSIX-sh word splitter: preserves quotes, backslash escapes, multiline quotes, mid-word `#`,
+    and ignores unquoted `# ...` comments (including any stray quotes inside them) until newline."""
+    words: list[str] = []
+    buf: list[str] = []
+    in_word, quote, i, n = False, "", 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            else:
+                buf.append(ch)
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
+                if cmd[i + 1] != "\n":
+                    buf.append(cmd[i + 1])
+                i += 2
+            elif ch == '"':
+                quote = ""
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+        else:
+            if ch == "#" and not in_word:
+                nl = cmd.find("\n", i)
+                i = n if nl == -1 else nl + 1
+            elif ch == "\\" and i + 1 < n:
+                if cmd[i + 1] != "\n":
+                    buf.append(cmd[i + 1])
+                    in_word = True
+                i += 2
+            elif ch in ("'", '"'):
+                quote, in_word = ch, True
+                i += 1
+            elif ch in " \t\r\n&|;<>()":
+                if in_word:
+                    words.append("".join(buf))
+                    buf, in_word = [], False
+                i += 1
+            else:
+                buf.append(ch)
+                in_word = True
+                i += 1
+    if in_word:
+        words.append("".join(buf))
+    return words
+
+
 def registered_paths(checks: Iterable[str]) -> set[str]:
     """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
     out: set[str] = set()
     for c in checks:
-        try:  # posix=False preserves quotes so '# label' is not treated as a comment, and keeps multiline quotes intact.
-            lex = shlex.shlex(c, posix=False, punctuation_chars=True)
-            lex.commenters = ""
-            lex.whitespace = " \t\r"
-            lex.whitespace_split = True
-            in_comment = False
-            for raw_tok in lex:
-                if raw_tok == "\n":
-                    in_comment = False
-                    continue
-                if in_comment:
-                    continue
-                if raw_tok.startswith("#"):
-                    in_comment = True
-                    continue
-                try:
-                    toks = shlex.split(raw_tok)
-                except ValueError:
-                    toks = [raw_tok]
-                out.update(norm_path(t) for t in toks if t.strip())
-        except ValueError:
-            out.update(norm_path(t) for t in c.split() if t.strip())
+        out.update(norm_path(t) for t in _shell_words(c) if t.strip())
     return out
 
 

@@ -834,8 +834,8 @@ def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | No
                 return obj, bool(raw[m.end():].strip())
         except json.JSONDecodeError:
             continue
-    # Bare JSON: only decode complete top-level values at container depth 0, skipping balanced arrays/objects
-    # and never descending into unclosed or malformed containers (e.g. [, {"new": []}], {"broken":{"new":[]}).
+    # Bare JSON: only decode complete top-level values at container depth 0, skipping inline markdown code spans
+    # and balanced arrays/objects, and never descending into unclosed/malformed JSON containers.
     dec, i, n, depth, in_str, esc, last = json.JSONDecoder(), 0, len(raw), 0, False, False, None
     while i < n:
         ch = raw[i]
@@ -855,11 +855,18 @@ def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | No
                 depth -= 1
             i += 1
             continue
+        if ch == "`":
+            end_tick = raw.find("`", i + 1)
+            if end_tick != -1 and "\n" not in raw[i + 1:end_tick]:
+                i = end_tick + 1
+                continue
         if ch in "{[":
             try:
                 obj, end = dec.raw_decode(raw, i)
             except json.JSONDecodeError:
-                depth = 1
+                nxt = raw[i + 1:].lstrip()[:1]
+                if ch == "[" or nxt in ('"', "}", "{", "[", ",", ":"):
+                    depth = 1
                 i += 1
                 continue
             if isinstance(obj, dict) and is_review_payload(obj, mode):

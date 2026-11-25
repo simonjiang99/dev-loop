@@ -1301,13 +1301,15 @@ class Round2UnitTests(unittest.TestCase):
         paths = policy.registered_paths([
             "python3 a/check.py&&true",
             "x;sh ./b/run.sh",
-            "python3 .trellis/tasks/t/check#prod.py # .trellis/tasks/t/commented.py",
+            "python3 .trellis/tasks/t/check#prod.py # don't run .trellis/tasks/t/commented.py\npython3 .trellis/tasks/t/next.py",
             "printf '%s' '# label' >/dev/null && python3 .trellis/tasks/t/after_hash.py",
             "python3 -c 'line1\n# not comment\nline2' .trellis/tasks/t/multiline.py",
+            r"python3 .trellis/tasks/t/my\ check.py",
         ])
         self.assertTrue({
             "a/check.py", "b/run.sh", ".trellis/tasks/t/check#prod.py",
-            ".trellis/tasks/t/after_hash.py", ".trellis/tasks/t/multiline.py",
+            ".trellis/tasks/t/next.py", ".trellis/tasks/t/after_hash.py",
+            ".trellis/tasks/t/multiline.py", ".trellis/tasks/t/my check.py",
         } <= paths)
         self.assertNotIn(".trellis/tasks/t/commented.py", paths)
 
@@ -1325,6 +1327,8 @@ class Round2UnitTests(unittest.TestCase):
         for ok in (
             'Review [1/2] complete.\n{"dispositions": {}, "new": []}',
             'Note [see #1] and {foo}\n{"dispositions": {}, "new": []}',
+            'Reviewed the `if (ready) {` branch.\n{"dispositions": {}, "new": []}',
+            'Reviewed if (ready) { branch.\n{"dispositions": {}, "new": []}',
         ):
             self.assertEqual(loop.extract_last_json(ok, "code"), ({"dispositions": {}, "new": []}, True), ok)
         self.assertEqual(loop.extract_last_json('a {"new": [1]} b {"dispositions": {}} c', "code"), ({"dispositions": {}}, True))
