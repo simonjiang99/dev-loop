@@ -1170,7 +1170,7 @@ _JS_REGEX_KW = {"return", "case", "throw", "typeof", "void", "delete", "in", "in
 _JS_CTRL_PAREN_KW = {"if", "while", "for", "with", "switch", "catch"}
 _JS_BLOCK_KW = {"else", "do", "try", "finally", "catch", "static"}
 _JS_EXPR_OP = set("([,=!?&|~^+-*%<>/") | {"${", "??"}
-_JS_EXPR_KW = {"return", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "case"}
+_JS_EXPR_KW = {"return", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await", "new", "case", "extends"}
 
 
 def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
@@ -1184,7 +1184,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
     paren_stack: list[str] = []   # "ctrl" | "stmt_fn" | "expr_fn" | "expr"
     bracket_depth = 0
     ternary_stack: list[int] = [0]
-    class_stack: list[str | None] = [None]
+    class_stack: list[list[str]] = [[]]
     pending_fn: str | None = None
     async_expr = False
     colon_is_stmt = False
@@ -1197,6 +1197,8 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
     i, n = 0, len(text)
 
     def _in_expr() -> bool:
+        if last_tok in ("return", "throw", "yield") and seen_nl:
+            return False
         return (last_tok in _JS_EXPR_OP or last_tok in _JS_EXPR_KW or last_tok == "=>"
                 or (last_tok == ":" and not colon_is_stmt))
 
@@ -1300,7 +1302,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 else:
                     paren_stack.append("expr")
                 ternary_stack.append(0)
-                class_stack.append(None)
+                class_stack.append([])
                 line_has_code, seen_nl = True, False
                 last_tok = "("
                 i += 1
@@ -1317,7 +1319,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
             elif ch == "[":
                 bracket_depth += 1
                 ternary_stack.append(0)
-                class_stack.append(None)
+                class_stack.append([])
                 line_has_code, seen_nl = True, False
                 pending_fn = None
                 last_tok = "["
@@ -1333,9 +1335,8 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 last_tok = "]"
                 i += 1
             elif ch == "{":
-                if class_stack[-1] is not None:
-                    bkind = class_stack[-1]
-                    class_stack[-1] = None
+                if class_stack[-1]:
+                    bkind = class_stack[-1].pop()
                 elif last_tok in ("", ";", "}stmt", ")stmt", ")fndecl", "=>") or last_tok in _JS_BLOCK_KW:
                     bkind = "stmt"
                 elif last_tok == "{":
@@ -1355,7 +1356,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     bkind = "expr"
                 brace_stack.append(bkind)
                 ternary_stack.append(0)
-                class_stack.append(None)
+                class_stack.append([])
                 pending_fn = None
                 line_has_code, seen_nl = True, False
                 last_tok = "{"
@@ -1398,7 +1399,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                         is_expr = async_expr if (last_tok == "async" and not seen_nl) else _in_expr()
                         pending_fn = "expr_fn" if is_expr else "stmt_fn"
                     elif word == "class":
-                        class_stack[-1] = "expr" if _in_expr() else "stmt"
+                        class_stack[-1].append("expr" if _in_expr() else "stmt")
                         pending_fn = None
                     elif pending_fn is not None and last_tok not in ("function", "*"):
                         pending_fn = None
@@ -1408,7 +1409,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
             else:
                 if ch == ";":
                     pending_fn = None
-                    class_stack[-1] = None
+                    class_stack[-1].clear()
                     ternary_stack[-1] = 0
                 elif ch != "*":
                     pending_fn = None
@@ -1447,7 +1448,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
             elif ch == "$" and i + 1 < n and text[i + 1] == "{":
                 brace_stack.append("tmpl")
                 ternary_stack.append(0)
-                class_stack.append(None)
+                class_stack.append([])
                 state = "code"
                 seen_nl = False
                 last_tok = "${"

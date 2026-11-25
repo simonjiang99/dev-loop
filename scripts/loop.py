@@ -530,6 +530,7 @@ def probe_drifted_files(
     repo: Path, results: list[dict[str, Any]], snapshot: dict[str, str | None] | None = None,
     ignored: dict[str, str | None] | None = None, *, work_sha: str | None = None,
     task_dir: str | None = None, arch_rel: str | None = None, require_snapshot: bool = False,
+    allow_legacy_probe: bool = False,
 ) -> list[str]:
     """Any dynamically observed, shadowed, external, or git-ignored harness file that changed since the recorded run."""
     has_pytest = any(r.get("kind") == "pytest" for r in results)
@@ -558,7 +559,7 @@ def probe_drifted_files(
     for r in results:
         if r.get("kind") == "pytest":
             pr = r.get("probe") or {}
-            if require_snapshot and pr.get("schema_rev") != PROBE_SCHEMA_REV:
+            if require_snapshot and not allow_legacy_probe and pr.get("schema_rev") != PROBE_SCHEMA_REV:
                 drifted.add("<legacy_probe_schema_rev>")
             for p, sha in (pr.get("files") or {}).items():
                 check_repo_path(p, sha)
@@ -675,18 +676,19 @@ def credential_missing(task: dict[str, Any]) -> list[str]:
     ok = passed_checks(task)
     return [r["cmd"] for r in required_checks(task) if (r["kind"], r["cmd"]) not in ok]
 
-def credential_drifted_files(repo: Path, task: dict[str, Any], *, work_sha: str | None = None, arch_rel: str | None = None) -> list[str]:
+def credential_drifted_files(repo: Path, task: dict[str, Any], *, work_sha: str | None = None, arch_rel: str | None = None, allow_legacy_probe: bool = False) -> list[str]:
     v = task.get("verification") or {}
     return probe_drifted_files(repo, v.get("checks") or [], v.get("harness_snapshot"), v.get("ignored_files"),
-                               work_sha=work_sha, task_dir=task.get("task_dir"), arch_rel=arch_rel, require_snapshot=True)
+                               work_sha=work_sha, task_dir=task.get("task_dir"), arch_rel=arch_rel,
+                               require_snapshot=True, allow_legacy_probe=allow_legacy_probe)
 
-def credential_ok(task: dict[str, Any], repo: Path | None = None, *, work_sha: str | None = None, arch_rel: str | None = None) -> bool:
+def credential_ok(task: dict[str, Any], repo: Path | None = None, *, work_sha: str | None = None, arch_rel: str | None = None, allow_legacy_probe: bool = False) -> bool:
     """Coverage containment, not digest equality: a new required check or drifted dynamic harness file voids the credential."""
     v = task.get("verification") or {}
     if not (v.get("status") == "passed" and bool(task.get("candidate_tree")) and v.get("tree") == task["candidate_tree"]
             and v.get("contract_digest") == contract_digest(task) and not credential_missing(task)):
         return False
-    if repo is not None and credential_drifted_files(repo, task, work_sha=work_sha, arch_rel=arch_rel):
+    if repo is not None and credential_drifted_files(repo, task, work_sha=work_sha, arch_rel=arch_rel, allow_legacy_probe=allow_legacy_probe):
         return False
     return True
 
@@ -735,7 +737,8 @@ def collect_watched_harness(repo: Path, task: dict[str, Any]) -> tuple[dict[str,
 
 def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], adir: Path, expect_tree: str,
                phase: str = "candidate", acc_files: dict[str, Any] | None = None,
-               watched: tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+               watched: tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]] | None = None,
+               expect_head: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Run every item; after EACH one (whatever its rc) branch, snapshot tree, and dynamic/ignored/external harness files must be unchanged."""
     task = state["task"]
     runner = list((task.get("manifest") or {}).get("pytest") or policy.DEFAULT_PYTEST)
@@ -775,9 +778,14 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
             for p in sorted(art.rglob("*")) if p.is_file() and not p.is_symlink() and p != probe_p
         ]
         results.append(res)
-        if git_out(repo, "rev-parse", "--abbrev-ref", "HEAD") != state["branch"]:
-            return results, {"reason": "CHECK_MUTATED_WORKTREE", "cmd": it["cmd"], "detail": "Branch changed during check"}
-        tree_mid, err_mid = compute_snapshot_tree(repo, task["base_sha"], True)
+        if expect_head is not None:
+            if git_out(repo, "rev-parse", "HEAD") != expect_head:
+                return results, {"reason": "CHECK_MUTATED_WORKTREE", "cmd": it["cmd"], "detail": "HEAD changed during check"}
+            tree_mid, err_mid = compute_snapshot_tree(repo, expect_head, True)
+        else:
+            if git_out(repo, "rev-parse", "--abbrev-ref", "HEAD") != state["branch"]:
+                return results, {"reason": "CHECK_MUTATED_WORKTREE", "cmd": it["cmd"], "detail": "Branch changed during check"}
+            tree_mid, err_mid = compute_snapshot_tree(repo, task["base_sha"], True)
         if err_mid or tree_mid != expect_tree:
             mutated = (diff_files(repo, expect_tree, tree_mid)[0] or ["<diff unavailable>"]) if tree_mid else []
             return results, {"reason": "CHECK_MUTATED_WORKTREE", "cmd": it["cmd"], "mutated_files": mutated, "detail": err_mid}
@@ -915,7 +923,22 @@ def acceptance_drifted_problems(repo: Path, task: dict[str, Any], *, archived: b
     return probs
 
 
-def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = None) -> list[str]:
+def find_finish_work_sha(repo: Path, state: dict[str, Any]) -> str | None:
+    task = state["task"]
+    fin = task["finish"]
+    if fin.get("work_sha"):
+        return fin["work_sha"]
+    if fin.get("stage") == "commit":
+        found = git_out(
+            repo, "log", "--format=%H", "-n", "1", "--fixed-strings", "--all-match",
+            f"--grep=Dev-Loop-Run: {state['run_id']}", f"--grep=Dev-Loop-Task: {task['task_dir']}", f"{task['base_sha']}..HEAD",
+        )
+        return found or None
+    return None
+
+
+def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = None,
+                allow_legacy_probe: bool = False, skip_verification: bool = False) -> list[str]:
     """Everything a PASS needs, re-checked before commit, before archive commit, on archive/journal resume, and before PASS."""
     task = state["task"]
     cand, ap = task.get("candidate_tree"), task.get("approvals") or {}
@@ -951,8 +974,8 @@ def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = Non
         elif run_cmd(["git", "merge-base", "--is-ancestor", work_sha, "HEAD"], cwd=repo).returncode != 0:
             probs.append(f"work commit {work_sha} is not an ancestor of HEAD")
     probs.extend(acceptance_drifted_problems(repo, task, archived=archived, arch_rel=arch_rel))
-    if not credential_ok(task, repo, work_sha=work_sha, arch_rel=arch_rel):
-        drifted = credential_drifted_files(repo, task, work_sha=work_sha, arch_rel=arch_rel)
+    if not skip_verification and not credential_ok(task, repo, work_sha=work_sha, arch_rel=arch_rel, allow_legacy_probe=allow_legacy_probe):
+        drifted = credential_drifted_files(repo, task, work_sha=work_sha, arch_rel=arch_rel, allow_legacy_probe=allow_legacy_probe)
         detail = f"drifted harness files: {drifted}" if drifted else f"missing: {credential_missing(task)}"
         probs.append(f"verification credential does not cover candidate {cand} ({detail})")
     hits, _ = unauthorized_hits(repo, state)
@@ -2452,9 +2475,25 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             "candidate_tree": task["candidate_tree"], "committed_tree": fin.get("committed_tree"),
             "recovery": f"git reset --mixed {task['base_sha']} && re-run loop.py snapshot so hook edits are verified & reviewed.",
         }, EXIT_HALT
+    if fin["stage"] == "archive_mutated_head":
+        return {
+            "status": "TAMPERED", "action": "TIER2_HALT", "reason": "ARCHIVE_MUTATED_HEAD",
+            "run_id": run_id, "work_sha": fin.get("work_sha"),
+            "expected_head": fin.get("expected_head"), "actual_head": fin.get("actual_head"),
+            "expected_branch": fin.get("expected_branch"), "actual_branch": fin.get("actual_branch"),
+            "recovery": f"Archive subcommand mutated HEAD/branch before close_guard. Reset to {fin.get('expected_head')} or `finish-run --abort`.",
+        }, EXIT_TAMPERED
     if fin["stage"] in ("commit", "archive", "journal"):
-        wsha = fin.get("work_sha") if fin["stage"] != "commit" else None
+        wsha = find_finish_work_sha(repo, state)
         if rev2(state) and (probs := close_guard(repo, state, work_sha=wsha)):
+            if (fin.get("legacy_probe_reverify") and not close_guard(repo, state, work_sha=wsha, skip_verification=True)) or (
+                    not close_guard(repo, state, work_sha=wsha, allow_legacy_probe=True)):
+                return {
+                    "status": "OK", "action": "FIX_CHECKS", "reason": "VERIFICATION_STALE",
+                    "run_id": run_id, "resume_stage": fin["stage"], "work_sha": wsha,
+                    "drifted_files": ["<legacy_probe_schema_rev>"],
+                    "recovery": f"Re-run `loop.py snapshot --run {run_id} --actor-family <family>` to refresh the verification credential under probe rev {PROBE_SCHEMA_REV}, then resume `finish-task`.",
+                }, EXIT_OK
             return {"status": "HALT", "action": "TIER2_HALT", "reason": "CLOSE_GUARD_FAILED",
                     "run_id": run_id, "resume_stage": fin["stage"], "work_sha": wsha, "problems": probs}, EXIT_HALT
         return {"status": "OK", "action": "FINISH_TASK", "run_id": run_id, "resume_stage": fin["stage"]}, EXIT_OK
@@ -2986,6 +3025,142 @@ def cmd_next(args: argparse.Namespace) -> None:
         assert_lease(repo, args.run)
         emit(*route(repo, load_state(repo, args.run)))
 
+def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argparse.Namespace) -> NoReturn:
+    """Re-verify the pinned candidate under PROBE_SCHEMA_REV during an interrupted finish stage (`commit`/`archive`/`journal`)."""
+    task = state["task"]
+    fin = task["finish"]
+    wsha = find_finish_work_sha(repo, state)
+    can_reverify = rev2(state) and bool(close_guard(repo, state, work_sha=wsha)) and (
+        (bool(fin.get("legacy_probe_reverify")) and not close_guard(repo, state, work_sha=wsha, skip_verification=True))
+        or not close_guard(repo, state, work_sha=wsha, allow_legacy_probe=True)
+    )
+    if not can_reverify:
+        halt("FINISH_ALREADY_IN_PROGRESS")
+    if args.check or args.attest or args.no_checks_reason:
+        halt("FINISH_REVERIFY_NO_CONTRACT_EDITS", detail="Legacy finish re-verification runs the pinned required checks unchanged.")
+    if git_out(repo, "rev-parse", "--abbrev-ref", "HEAD") != state["branch"]:
+        halt("BRANCH_CHANGED")
+    new_authors = list(dict.fromkeys(state["code_author_families"] + [args.actor_family]))
+    if errs := check_heterogeneity(new_authors, {s: state["roles"][s] for s in state["reviewer_names"]}):
+        halt("HETEROGENEITY_VIOLATION", errors=errs)
+    cand = task["candidate_tree"]
+    acc = task.get("acceptance") or {}
+    required = required_checks(task)
+    watched_before = collect_watched_harness(repo, task)
+    task["attempt"] = n = int(task.get("attempt") or 0) + 1
+    adir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "attempts" / f"a{n}"
+    prev_v = task.get("verification") or {}
+    base_v = {
+        "attempt": n, "tree": cand, "contract_digest": contract_digest(task),
+        "attestations": list(prev_v.get("attestations") or []),
+        "no_checks_reason": prev_v.get("no_checks_reason"),
+        "dir": str(adir),
+        "watched_repo": sorted(watched_before[1]), "watched_ext": sorted(watched_before[2]),
+    }
+    task_dir = task["task_dir"]
+    archived = bool(wsha and not (repo / task_dir).exists())
+    arch_rel: str | None = None
+    if archived:
+        apaths = fin.get("archive_paths") or []
+        if len(apaths) >= 2 and isinstance(apaths[1], str) and (repo / apaths[1]).is_dir():
+            arch_rel = apaths[1]
+        else:
+            matches = sorted((repo / ".trellis" / "tasks" / "archive").glob(f"*/{Path(task_dir).name}"))
+            if len(matches) != 1:
+                halt("ARCHIVE_VERIFICATION_FAILED", task_dir=task_dir, matches=len(matches))
+            arch_rel = str(matches[0].relative_to(repo)).replace("\\", "/")
+
+    if not wsha:
+        if git_out(repo, "rev-parse", "HEAD") != task["base_sha"]:
+            halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail=f"HEAD != base_sha {task['base_sha']} before work commit")
+        if has_staged_changes(repo, task["base_sha"]):
+            idx_tree = git_out(repo, "write-tree")
+            wt_matches_idx = run_cmd(["git", "diff", "--quiet", "--", ".", *ledger_spec(True)], cwd=repo).returncode == 0
+            no_untracked = not git_out(repo, "ls-files", "--others", "--exclude-standard", "--", ".", *ledger_spec(True))
+            if idx_tree == cand and wt_matches_idx and no_untracked:
+                run_cmd(["git", "reset", "-q", "--mixed", "HEAD"], cwd=repo)
+            else:
+                halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail="Real git index has staged changes that do not match candidate_tree.")
+        cur_tree, err = compute_snapshot_tree(repo, task["base_sha"], True)
+        if err or cur_tree != cand:
+            halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail=err or f"tree {cur_tree} != {cand}")
+        fin["legacy_probe_reverify"] = True
+        task["verification"] = {**base_v, "status": "in_progress", "checks": []}
+        save_state(repo, state)
+        results, problem = run_checks(repo, state, required, adir, cand, "candidate", acc.get("files"), watched=watched_before)
+        new_hsnap = harness_snapshot_files(repo, acc, results)
+        new_ign = ignored_python_files(repo)
+        new_har = harness_state(repo, state, cand, results)
+    else:
+        fin["legacy_probe_reverify"] = True
+        task["verification"] = {**base_v, "status": "in_progress", "checks": []}
+        save_state(repo, state)
+        raw_ign = ignored_python_files(repo)
+        mapped_ign = {(task_dir + p[len(arch_rel):]) if (archived and arch_rel and is_under_any(p, [arch_rel])) else p: s for p, s in raw_ign.items()}
+        with tempfile.TemporaryDirectory(prefix="dev-loop-reverify-") as rtmp:
+            wt = Path(rtmp) / "wt"
+            add_r = run_cmd(["git", "worktree", "add", "--detach", str(wt), wsha], cwd=repo)
+            if add_r.returncode != 0:
+                task["verification"] = {**base_v, "status": "failed", "reason": "REVERIFY_WORKTREE_FAILED", "checks": []}
+                save_state(repo, state)
+                halt("REVERIFY_WORKTREE_FAILED", stderr=add_r.stderr.strip(), stdout=add_r.stdout.strip())
+            try:
+                # Mirror repo-level git-ignored harness files and preserve exact CRLF endings of task_dir files on disk.
+                for src_rel in sorted(raw_ign):
+                    dst_rel = (task_dir + src_rel[len(arch_rel):]) if (archived and arch_rel and is_under_any(src_rel, [arch_rel])) else src_rel
+                    src_p, dst_p = repo / src_rel, wt / dst_rel
+                    if src_p.is_file() and not dst_p.exists():
+                        dst_p.parent.mkdir(parents=True, exist_ok=True)
+                        dst_p.write_bytes(src_p.read_bytes())
+                wt_td = wt / task_dir
+                disk_td = (repo / arch_rel) if (archived and arch_rel) else (repo / task_dir)
+                if wt_td.is_dir() and disk_td.is_dir():
+                    for dp in sorted(wt_td.rglob("*")):
+                        if not dp.is_file() or dp.is_symlink():
+                            continue
+                        sp = disk_td / dp.relative_to(wt_td)
+                        if sp.is_file():
+                            sb, db = sp.read_bytes(), dp.read_bytes()
+                            if sb != db and sb.replace(b"\r\n", b"\n") == db.replace(b"\r\n", b"\n"):
+                                dp.write_bytes(sb)
+                for p_rel in sorted(watched_before[1]):
+                    if not is_under_any(p_rel, [task_dir]):
+                        sp, dp = repo / p_rel, wt / p_rel
+                        if sp.is_file() and dp.is_file() and not dp.is_symlink():
+                            sb, db = sp.read_bytes(), dp.read_bytes()
+                            if sb != db and sb.replace(b"\r\n", b"\n") == db.replace(b"\r\n", b"\n"):
+                                dp.write_bytes(sb)
+                wt_watched = (
+                    ignored_python_files(wt),
+                    {p: file_sha(wt / p) for p in sorted(watched_before[1])},
+                    dict(watched_before[2]),
+                )
+                results, problem = run_checks(wt, state, required, adir, cand, "candidate", acc.get("files"),
+                                              watched=wt_watched, expect_head=wsha)
+                new_hsnap = harness_snapshot_files(wt, acc, results)
+                new_ign = mapped_ign
+                new_har = harness_state(wt, state, cand, results)
+            finally:
+                run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
+
+    failed = [r for r in results if not check_passed(r)]
+    if problem or failed:
+        outs = {r["outcome"] for r in failed}
+        reason = (problem or {}).get("reason") or ("ACCEPTANCE_EXEC_ERROR" if "exec_error" in outs else "ACCEPTANCE_STILL_RED" if "red" in outs else "CHECKS_FAILED")
+        task["verification"] = {**base_v, "status": "failed", "reason": reason, "checks": results}
+        save_state(repo, state)
+        emit({"status": "OK", "action": "FIX_CHECKS", **(problem or {}), "reason": reason, "attempt": n, "dir": str(adir),
+              "checks": [{k: r.get(k) for k in ("cmd", "sources", "rc", "outcome", "per_node", "log")} for r in results],
+              "missing": [r["cmd"] for r in failed] + [r["cmd"] for r in required[len(results):]], "resume_stage": fin["stage"]})
+    task["verification"] = {**base_v, "status": "passed", "checks": results,
+                            "harness_snapshot": new_hsnap, "ignored_files": new_ign}
+    task["harness"] = new_har
+    fin.pop("legacy_probe_reverify", None)
+    state["code_author_families"] = new_authors
+    save_state(repo, state)
+    emit(*route(repo, state))
+
+
 def cmd_snapshot(args: argparse.Namespace) -> None:
     repo = git_root()
     with RepoLock(repo):
@@ -3001,6 +3176,8 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             if git_out(repo, "rev-parse", "HEAD") != task["base_sha"]:
                 halt("HOOK_MODIFIED_TREE_NOT_RESET", base_sha=task["base_sha"], recovery=f"Run `git reset --mixed {task['base_sha']}` before re-snapshotting.")
             task["finish"] = {"stage": None, "title": None, "summary": None, "branch": None, "work_sha": None, "idempotency_key": None}
+        elif task["finish"]["stage"] in ("commit", "archive", "journal"):
+            reverify_finish_legacy_probe(repo, state, args)
         elif task["finish"]["stage"] is not None:
             halt("FINISH_ALREADY_IN_PROGRESS")
         if task.get("terminal_state"):
@@ -3553,13 +3730,10 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             save_state(repo, state)
 
         if fin["stage"] == "commit":
-            work_sha = fin.get("work_sha") or git_out(
-                repo, "log", "--format=%H", "-n", "1", "--fixed-strings", "--all-match",
-                f"--grep=Dev-Loop-Run: {state['run_id']}", f"--grep=Dev-Loop-Task: {task['task_dir']}", f"{task['base_sha']}..HEAD",
-            )
+            work_sha = find_finish_work_sha(repo, state) or ""
             # OBL-A1-3: also on a resumed `commit` stage (crash after commit, before the state save) the full
             # close guard re-runs; an existing commit must further sit on base_sha with the candidate tree (below).
-            if rev2(state) and (probs := close_guard(repo, state)):
+            if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha or None)):
                 halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha or None)
             if not work_sha:
                 reuse_index = False
@@ -3659,8 +3833,15 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                     head_after = git_out(repo, "rev-parse", "HEAD")
                     branch_after = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
                     if head_after != head_before or branch_after != branch_before:
+                        fin.update({
+                            "stage": "archive_mutated_head",
+                            "expected_head": head_before, "actual_head": head_after,
+                            "expected_branch": branch_before, "actual_branch": branch_after,
+                        })
+                        save_state(repo, state)
                         halt("ARCHIVE_MUTATED_HEAD", EXIT_TAMPERED, expected_head=head_before, actual_head=head_after,
-                             expected_branch=branch_before, actual_branch=branch_after)
+                             expected_branch=branch_before, actual_branch=branch_after,
+                             recovery=f"Archive subcommand mutated HEAD/branch before close_guard. Reset to {head_before} or `finish-run --abort`.")
                     if ar.returncode != 0 and not (commit_blocked and not (repo / task["task_dir"]).exists()):
                         halt("ARCHIVE_FAILED", stderr=ar.stderr.strip(), stdout=ar.stdout.strip())
                 else:

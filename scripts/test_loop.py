@@ -3194,10 +3194,36 @@ class DevLoopV4Tests(_Harness):
         finally:
             self.extra_env = saved_env
         self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), work_sha)  # ZERO archive commit written!
-        task_py_p.write_text(orig_task_py, encoding="utf-8")
+        # Also verify a hostile task.py that explicitly bypasses env hooks via `git -c core.hooksPath=/dev/null commit`
+        # persists `archive_mutated_head` so retrying finish-task or next NEVER accepts the rejected archive commit!
+        saved_state_pre_mut = self.state_path(run_id2).read_text(encoding="utf-8")
         arch_dir = self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2r"
-        # Restore test_acc.py from work_sha before running the rest of the archive-resume tampering checks.
-        (arch_dir / "test_acc.py").write_bytes(run_git(self.repo, "show", f"{work_sha}:{tdir2}/test_acc.py").stdout.encode())
+        shutil.move(str(arch_dir), str(self.repo / tdir2))
+        (self.repo / tdir2 / "test_acc.py").write_bytes(run_git(self.repo, "show", f"{work_sha}:{tdir2}/test_acc.py").stdout.encode())
+        task_py_p.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, shutil, subprocess, sys\n"
+            "repo, name = pathlib.Path.cwd(), sys.argv[2]\n"
+            "dst = repo / '.trellis' / 'tasks' / 'archive' / '2026-11' / name\n"
+            "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+            "shutil.move(str(repo / '.trellis' / 'tasks' / name), str(dst))\n"
+            "subprocess.run(['git', 'add', '-A', '.trellis/tasks'], check=True)\n"
+            "subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'bypassed archive'], check=True)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        self.assertEqual(self.state(run_id2)["task"]["finish"]["stage"], "archive_mutated_head")
+        # Retrying next or finish-task MUST keep rejecting the mutated HEAD, never accepting it as archive_sha!
+        self.assertEqual(self.loop("next", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=30)[1]["reason"], "ARCHIVE_MUTATED_HEAD")
+        # Reset repo + state back to post-move pre-commit for the remaining archive-resume checks.
+        run_git(self.repo, "reset", "--hard", work_sha)
+        shutil.rmtree(arch_dir, ignore_errors=True)
+        task_py_p.write_text(orig_task_py, encoding="utf-8")
+        self.state_path(run_id2).write_text(saved_state_pre_mut, encoding="utf-8")
+        arch_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.repo / tdir2), str(arch_dir))
+        (arch_dir / "helper_r.py").write_bytes(b"FACTOR = 1\r\n")
+        (arch_dir / "ignored_helper.py").write_text("BONUS = 0\n")
         # Tampering with archived helper, frozen red test, or prd.md acceptance block BEFORE archive commits must be blocked!
         (arch_dir / "helper_r.py").write_bytes(b"FACTOR = 99\r\n")
         self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
@@ -3270,6 +3296,75 @@ class DevLoopV4Tests(_Harness):
         res2 = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
         self.assertEqual((res2["action"], res2["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
         self.assertIn(str(ext_mod.resolve()), res2["mutated_files"])
+
+    def test_a1_f02d_legacy_probe_upgrade_reverify_across_finish_stages(self) -> None:
+        self.commit({".gitignore": "__pycache__/\n*.pyc\ngen_mod.py\nignored_helper.py\n", ".gitattributes": "* text=auto\n"})
+        (self.repo / "gen_mod.py").write_text("OK = True\n")
+        tdir = self.create_task("11-25-f2d")
+        (self.repo / tdir / "helper_d.py").write_bytes(b"FACTOR = 1\r\n")
+        (self.repo / tdir / "ignored_helper.py").write_text("BONUS = 0\n")
+        (self.repo / tdir / "test_acc.py").write_text(
+            "import pathlib, sys\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))\n"
+            "import app, gen_mod, helper_d, ignored_helper\n\n\n"
+            "def test_new():\n    assert gen_mod.OK and getattr(app, 'mul', lambda a, b: 0)(2, 3) * helper_d.FACTOR + ignored_helper.BONUS == 6\n"
+        )
+        with open(self.repo / tdir / "prd.md", "a") as fh:
+            fh.write(f"```acceptance\nred: {tdir}/test_acc.py::test_new\n```\n")
+        run_id = self.start(tdir)["run_id"]
+        self.code_round(run_id, MUL_OK, PASS, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+
+        def strip_rev() -> None:
+            st = self.state(run_id)
+            for c in st["task"]["verification"]["checks"]:
+                if c.get("kind") == "pytest":
+                    c["probe"].pop("schema_rev", None)
+            self.state_path(run_id).write_text(json.dumps(st))
+
+        # (1) Interrupted in `commit` (pre-commit) with legacy probe -> route prompts reverify, snapshot refreshes in place.
+        st = self.state(run_id)
+        st["task"]["finish"].update(stage="commit", title="feat: f2d", summary="s", branch=st["branch"])
+        self.state_path(run_id).write_text(json.dumps(st))
+        strip_rev()
+        nx1 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((nx1["action"], nx1["reason"], nx1["resume_stage"]), ("FIX_CHECKS", "VERIFICATION_STALE", "commit"))
+        self.assertEqual(self.loop("finish-task", "--run", run_id, expected_rc=20)[1]["reason"], "VERIFICATION_STALE")
+        rs1 = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((rs1["action"], rs1["resume_stage"]), ("FINISH_TASK", "commit"))
+        # Normal finish-task commits work_sha, archives, and journals to PASS.
+        self.loop("finish-task", "--run", run_id, expected_rc=0)
+        self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
+        # (2) Simulate post-archive `journal` resume with legacy probe -> snapshot re-verifies pinned work_sha in temp worktree!
+        st_j = self.state(run_id)
+        st_j["task"]["finish"]["stage"] = "journal"
+        st_j["task"]["terminal_state"] = None
+        self.state_path(run_id).write_text(json.dumps(st_j))
+        # Valid schema_rev=2 credential in journal stage must STILL refuse snapshot!
+        self.assertEqual(self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=20)[1]["reason"], "FINISH_ALREADY_IN_PROGRESS")
+        strip_rev()
+        nx2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((nx2["action"], nx2["reason"], nx2["resume_stage"]), ("FIX_CHECKS", "VERIFICATION_STALE", "journal"))
+        rs2 = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((rs2["action"], rs2["resume_stage"]), ("FINISH_TASK", "journal"))
+        self.loop("finish-task", "--run", run_id, expected_rc=0)
+        self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
+        # (3) Simulate `archive` resume (pre-archive, work_sha committed) with legacy probe -> snapshot re-verifies work_sha!
+        st_a = self.state(run_id)
+        work_sha = st_a["task"]["finish"]["work_sha"]
+        run_git(self.repo, "reset", "--hard", work_sha)
+        shutil.rmtree(self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2d", ignore_errors=True)
+        (self.repo / tdir / "helper_d.py").write_bytes(b"FACTOR = 1\r\n")
+        (self.repo / tdir / "ignored_helper.py").write_text("BONUS = 0\n")
+        st_a["task"]["finish"].update(stage="archive", archive_paths=None, archive_sha=None, journal_sha=None)
+        st_a["task"]["terminal_state"] = None
+        self.state_path(run_id).write_text(json.dumps(st_a))
+        strip_rev()
+        nx3 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual((nx3["action"], nx3["reason"], nx3["resume_stage"]), ("FIX_CHECKS", "VERIFICATION_STALE", "archive"))
+        rs3 = self.loop("snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((rs3["action"], rs3["resume_stage"]), ("FINISH_TASK", "archive"))
+        self.loop("finish-task", "--run", run_id, expected_rc=0)
+        self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
 
     def test_a1_f07_manifest_protect_and_gate_indirect_config_inside_task_dir(self) -> None:
         tdir = ".trellis/tasks/11-25-f7"
@@ -3462,6 +3557,16 @@ class A1PolicyUnitTests(unittest.TestCase):
                          {"eslint-disable-block:no-console": [1]})
         self.assertEqual(added("a.ts", 'class Outer extends (class Mid extends (class Inner {}) {}) {} /[/*]/.test("/"); // @ts-ignore\n'),
                          {"ts-ignore:*": [1]})
+        self.assertEqual(added("a.ts", 'function f(flag) {\n  if (flag) return\n  class C extends (class {}) {}\n  /[/*]/.test("/") && console.log("x"); // eslint-disable-line no-console\n}\n'),
+                         {"eslint-disable-line:no-console": [4]})
+        self.assertEqual(added("a.ts", "const n = class extends class {} {} / 2; // eslint-disable-line no-console\n"),
+                         {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const n = class extends class {} {} / 2; /* eslint-disable no-console */\n"),
+                         {"eslint-disable-block:no-console": [1]})
+        self.assertEqual(added("a.ts", 'class C extends class {} {} /[/*]/.test("/"); // @ts-ignore\n'),
+                         {"ts-ignore:*": [1]})
+        self.assertEqual(added("a.ts", "const n = class extends class extends class {} {} {} / 2; // eslint-disable-line no-console\n"),
+                         {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = /a/ / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = a++ / 2; // eslint-disable-line no-console\n"),
