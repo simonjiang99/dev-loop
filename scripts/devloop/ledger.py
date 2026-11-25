@@ -68,9 +68,7 @@ def append(repo: Path, entry: dict[str, Any]) -> dict[str, Any]:
 def matches(entry: dict[str, Any], path: str, cls: str | None = None) -> bool:
     if not isinstance(entry, dict):
         return False
-    m = entry.get("match")
-    if m is None:
-        m = {}
+    m = entry.get("match", {})
     if not isinstance(m, dict):
         return False
     globs, mcls = m.get("globs"), m.get("class")

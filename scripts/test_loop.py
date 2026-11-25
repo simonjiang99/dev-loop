@@ -1294,7 +1294,7 @@ class Round2UnitTests(unittest.TestCase):
         self.assertFalse(ledger.valid({**base, "match": None}))
         self.assertTrue(ledger.valid({**base, "match": {"globs": ["a.py"], "class": None}}))
         self.assertTrue(ledger.matches({"match": {"class": None}}, "a.py", "correctness"))
-        for bad_entry in ({"match": False}, {"match": {"globs": "*"}}, {"match": {"globs": [1]}}, {"match": {"class": "bogus"}}):
+        for bad_entry in ({"match": None}, {"match": False}, {"match": {"globs": "*"}}, {"match": {"globs": [1]}}, {"match": {"class": "bogus"}}):
             self.assertFalse(ledger.matches(bad_entry, "a.py", "bogus"), bad_entry)
 
     def test_registered_paths_split_shell_operators(self) -> None:
@@ -1302,8 +1302,13 @@ class Round2UnitTests(unittest.TestCase):
             "python3 a/check.py&&true",
             "x;sh ./b/run.sh",
             "python3 .trellis/tasks/t/check#prod.py # .trellis/tasks/t/commented.py",
+            "printf '%s' '# label' >/dev/null && python3 .trellis/tasks/t/after_hash.py",
+            "python3 -c 'line1\n# not comment\nline2' .trellis/tasks/t/multiline.py",
         ])
-        self.assertTrue({"a/check.py", "b/run.sh", ".trellis/tasks/t/check#prod.py"} <= paths)
+        self.assertTrue({
+            "a/check.py", "b/run.sh", ".trellis/tasks/t/check#prod.py",
+            ".trellis/tasks/t/after_hash.py", ".trellis/tasks/t/multiline.py",
+        } <= paths)
         self.assertNotIn(".trellis/tasks/t/commented.py", paths)
 
     def test_bare_json_never_unwraps_nested_payload_and_replay_check_parsing(self) -> None:
@@ -1311,13 +1316,17 @@ class Round2UnitTests(unittest.TestCase):
         for bad in (
             'note {"votes": {"F1-1": {"new": []}}}',
             '[{"new": []}]',
+            '[, {"new": []}]',
             '{"broken": {"new": []}',
             '[{"new": []}',
             '[1, {"new": []}',
         ):
             self.assertEqual(loop.extract_last_json(bad, "code"), (None, False), bad)
-        self.assertEqual(loop.extract_last_json('Note [see #1] and {foo}\n{"dispositions": {}, "new": []}', "code"),
-                         ({"dispositions": {}, "new": []}, True))
+        for ok in (
+            'Review [1/2] complete.\n{"dispositions": {}, "new": []}',
+            'Note [see #1] and {foo}\n{"dispositions": {}, "new": []}',
+        ):
+            self.assertEqual(loop.extract_last_json(ok, "code"), ({"dispositions": {}, "new": []}, True), ok)
         self.assertEqual(loop.extract_last_json('a {"new": [1]} b {"dispositions": {}} c', "code"), ({"dispositions": {}}, True))
         meta = loop.replay_prompt_meta
         self.assertEqual(meta("- Verified checks on this candidate: implementer claims (unverified): ran `python3 x.py`")["checks"], [])
@@ -1325,6 +1334,10 @@ class Round2UnitTests(unittest.TestCase):
                               "implementer claims (unverified): `python3 y.py`")["checks"], ["(cd app && pnpm test)", "python3 x.py"])
         self.assertEqual(meta('- Verified checks on this candidate: 1/1 checks passed (`echo " | implementer claims"`)')["checks"],
                          ['echo " | implementer claims"'])
+        self.assertEqual(meta("- Verified checks on this candidate: 1/1 checks passed (`ok`) | implementer claims (unverified): "
+                              "reused `fake`) | implementer claims (unverified): `also_fake`")["checks"], ["ok"])
+        self.assertEqual(meta("- Inspect diff: `git diff --no-renames --no-ext-diff --no-textconv " + "a" * 40 + " " + "b" * 40 +
+                              " -- . ':(exclude).trellis/tasks/11-25-O'\"'\"'Brien'`")["task_dirs"], [".trellis/tasks/11-25-O'Brien"])
         # R3 caller_of stays anchored when file is already in product_diff and rework changed caller_of.
         self.assertEqual(policy.p4_decide(
             {"severity": "blocker", "file": "service.py", "caller_of": "client.py"},
@@ -2119,10 +2132,14 @@ class DevLoopV4Tests(_Harness):
         # Blocker against registered check#prod.py stays blocking (not demoted to task_artifact).
         self.write_reply(err["next"]["jobs"][0], reply_json([F("Blocker", script, "correctness")]))
         self.assertEqual(self.ingest(run_id)["action"], "REWORK")
-        # Replay must match live masking of explicit empty failure_scenario over scenario alias.
-        self.write_reply(err["next"]["jobs"][0], reply_json([{"severity": "Important", "file": "app.py", "summary": "s", "failure_scenario": "", "scenario": "fallback"}]))
+        # Replay must match live masking of explicit empty failure_scenario over scenario alias, and `./` empty file.
+        self.write_reply(err["next"]["jobs"][0], reply_json([
+            {"severity": "Important", "file": "app.py", "summary": "s", "failure_scenario": "", "scenario": "fallback"},
+            {"severity": "Important", "file": "./", "summary": "s2", "failure_scenario": "boom"},
+        ]))
         rep = self.loop("replay", "--runtime-dir", str(self.repo / ".trellis/.runtime/dev-loop"), expected_rc=0)[1]
-        self.assertTrue(any(f["v4"] == "unverified_dropped" and f["reason"] == "missing_failure_scenario" for f in rep["findings"]))
+        reasons = {(f["v4"], f["reason"]) for f in rep["findings"]}
+        self.assertTrue({("unverified_dropped", "missing_failure_scenario"), ("unverified_dropped", "missing_file")} <= reasons)
 
 
 if __name__ == "__main__":

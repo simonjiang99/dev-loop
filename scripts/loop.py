@@ -826,9 +826,6 @@ def is_review_payload(obj: Any, mode: str = "code") -> bool:
         return False
     return True
 
-_JSON_START = re.compile(r"[\[{]")
-_BROKEN_JSON_HEAD = re.compile(r'^\{\s*"|^\[\s*(?:[\{"\[]|-?\d|true\b|false\b|null\b)')
-
 def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | None, bool]:
     for m in reversed(list(re.finditer(r"```(?:jsonc?)?\s*\n(.*?)```", raw, re.I | re.S))):
         try:
@@ -837,21 +834,39 @@ def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | No
                 return obj, bool(raw[m.end():].strip())
         except json.JSONDecodeError:
             continue
-    # Bare JSON: decode only top-level JSON values (skipping arrays and objects completely) and never descend
-    # into a malformed/unclosed JSON container (e.g. [{"new":[]}], {"broken":{"new":[]}, {"votes":{"F1":{"new":[]}}}).
-    dec, pos, last = json.JSONDecoder(), 0, None
-    while m := _JSON_START.search(raw, pos):
-        start = m.start()
-        try:
-            obj, end = dec.raw_decode(raw, start)
-        except json.JSONDecodeError:
-            if _BROKEN_JSON_HEAD.match(raw[start:]):
-                break
-            pos = start + 1
+    # Bare JSON: only decode complete top-level values at container depth 0, skipping balanced arrays/objects
+    # and never descending into unclosed or malformed containers (e.g. [, {"new": []}], {"broken":{"new":[]}).
+    dec, i, n, depth, in_str, esc, last = json.JSONDecoder(), 0, len(raw), 0, False, False, None
+    while i < n:
+        ch = raw[i]
+        if depth > 0:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            i += 1
             continue
-        if isinstance(obj, dict) and is_review_payload(obj, mode):
-            last = obj
-        pos = end
+        if ch in "{[":
+            try:
+                obj, end = dec.raw_decode(raw, i)
+            except json.JSONDecodeError:
+                depth = 1
+                i += 1
+                continue
+            if isinstance(obj, dict) and is_review_payload(obj, mode):
+                last = obj
+            i = end
+            continue
+        i += 1
     return (last, True) if last is not None else (None, False)
 
 def slot_stat(state: dict[str, Any], slot: str) -> dict[str, Any]:
@@ -2641,15 +2656,23 @@ _JOB_RE = re.compile(r"^(t\d+)-j(\d+)-(plan|code|council)-r(\d+)-(reviewer_\d+)-
 def replay_prompt_meta(prompt: str) -> dict[str, Any]:
     g = lambda rx: (m.group(1) if (m := re.search(rx, prompt)) else None)  # noqa: E731
     diff = re.search(r"git diff --no-renames --no-ext-diff --no-textconv (\S+) ([0-9a-f]{40}) -- \. ([^\n`]*)", prompt)
+    task_dirs: list[str] = []
+    if diff:
+        try:
+            dtoks = shlex.split(diff.group(3))
+        except ValueError:
+            dtoks = diff.group(3).split()
+        task_dirs = [t[len(":(exclude)"):] for t in dtoks if t.startswith(":(exclude)")]
     vline = g(r"Verified checks on this candidate: ([^\n]*)") or ""
-    checks_seg = vline.rsplit(") | implementer claims (unverified): ", 1)[0] + ")" if ") | implementer claims (unverified): " in vline else vline
+    sep = "`) | implementer claims (unverified): "
+    checks_seg = vline.split(sep, 1)[0] + "`)" if sep in vline else vline
     checks_inner = cm.group(1) if (cm := re.match(r"^\d+/\d+ checks passed \((.*)\)$", checks_seg)) else ""
     return {
         "task_dir": g(r"Task (?:dir|docs): `([^`]+)`"),
         "base_sha": g(r"Base: `([0-9a-f]{7,40})`") or g(r"real codebase at `([0-9a-f]{7,40})`"),
         "candidate": g(r"Candidate tree: `([0-9a-f]{40})`"),
         "from_tree": diff.group(1) if diff else None,
-        "task_dirs": re.findall(r":\(exclude\)([^'\s]+)'", diff.group(3)) if diff else [],
+        "task_dirs": task_dirs,
         # Only backtick-quoted commands inside the "N/N checks passed (...)" segment are registered checks.
         "checks": re.findall(r"`([^`]+)`", checks_inner),
         "required": re.findall(r"^- \*\*([PF]\d+-\d+)\*\*", prompt, re.M),
@@ -2712,10 +2735,10 @@ def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]]
             fid = f"{prefix}{nums[prefix]}"
             ftext = lambda *keys: next((it[k].strip() for k in keys if isinstance(it.get(k), str) and it[k].strip()), "")  # noqa: E731
             v4_sev_raw = ftext("severity").lower()
-            v4_fpath = ftext("file")
+            v4_fpath = policy.resolve_plan_path(ftext("file"), task_dir) if mode == "plan" else policy.norm_path(ftext("file"))
             scenario = ftext("failure_scenario") if "failure_scenario" in it else ftext("scenario", "impact")
             rec = {"id": fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(v4_sev_raw),
-                   "file": policy.resolve_plan_path(v4_fpath or fpath, task_dir) if mode == "plan" else policy.norm_path(v4_fpath or fpath),
+                   "file": v4_fpath or (policy.resolve_plan_path(fpath, task_dir) if mode == "plan" else policy.norm_path(fpath)),
                    "summary": summary, "failure_scenario": scenario, "class": policy.normalize_class(it.get("class")),
                    "evidence_ref": it.get("evidence_ref") if isinstance(it.get("evidence_ref"), str) else None, "caller_of": policy.norm_path(ftext("caller_of")) or None, "line": it.get("line")}
             v3_open[fid] = rec

@@ -86,19 +86,28 @@ def registered_paths(checks: Iterable[str]) -> set[str]:
     """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
     out: set[str] = set()
     for c in checks:
-        for line in c.splitlines():
-            try:  # POSIX sh: `#` only starts a comment at the start of a word, never inside `check#prod.py`.
-                lex = shlex.shlex(line, posix=True, punctuation_chars=True)
-                lex.commenters = ""
-                lex.whitespace_split = True
-                toks = []
-                for t in lex:
-                    if t.startswith("#"):
-                        break
-                    toks.append(t)
-            except ValueError:
-                toks = line.split()
-            out.update(norm_path(t) for t in toks if t.strip())
+        try:  # posix=False preserves quotes so '# label' is not treated as a comment, and keeps multiline quotes intact.
+            lex = shlex.shlex(c, posix=False, punctuation_chars=True)
+            lex.commenters = ""
+            lex.whitespace = " \t\r"
+            lex.whitespace_split = True
+            in_comment = False
+            for raw_tok in lex:
+                if raw_tok == "\n":
+                    in_comment = False
+                    continue
+                if in_comment:
+                    continue
+                if raw_tok.startswith("#"):
+                    in_comment = True
+                    continue
+                try:
+                    toks = shlex.split(raw_tok)
+                except ValueError:
+                    toks = [raw_tok]
+                out.update(norm_path(t) for t in toks if t.strip())
+        except ValueError:
+            out.update(norm_path(t) for t in c.split() if t.strip())
     return out
 
 
