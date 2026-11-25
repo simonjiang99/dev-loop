@@ -12,11 +12,12 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from .policy import match_globs
+from .policy import CLASSES, match_globs
 
 LEDGER_REL = ".trellis/decisions.jsonl"
 KINDS = ("do", "dont", "waive_class")
 SETTLING_KINDS = ("dont", "waive_class")
+_DEC_RE = re.compile(r"DEC-(\d+)")  # module-level: no backslash inside f-string expressions (Python <= 3.11)
 
 
 def valid(rec: Any) -> bool:
@@ -25,8 +26,10 @@ def valid(rec: Any) -> bool:
     m = rec.get("match", {})
     if not isinstance(rec.get("text"), str) or not rec["text"].strip() or not isinstance(m, dict):
         return False
-    globs = m.get("globs") or []
-    return isinstance(globs, list) and all(isinstance(g, str) and g.strip() for g in globs) and isinstance(m.get("class") or "", str)
+    globs, cls = m.get("globs"), m.get("class")
+    if globs is not None and not (isinstance(globs, list) and all(isinstance(g, str) and g.strip() for g in globs)):
+        return False
+    return cls is None or (isinstance(cls, str) and cls in CLASSES)
 
 
 def parse(text: str) -> list[dict[str, Any]]:
@@ -50,7 +53,8 @@ def append(repo: Path, entry: dict[str, Any]) -> dict[str, Any]:
     """Caller must hold the repo lock. Ids are monotonic over every DEC-<n> ever written, even malformed lines."""
     p = repo / LEDGER_REL
     raw = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else ""
-    rec = {"id": f"DEC-{max((int(n) for n in re.findall(r'DEC-(\d+)', raw)), default=0) + 1}", **entry}
+    nxt = max((int(n) for n in _DEC_RE.findall(raw)), default=0) + 1
+    rec = {"id": f"DEC-{nxt}", **entry}
     if not valid(rec):
         raise ValueError("ledger entry needs a valid kind, non-empty text, and a {globs: [str], class: str} match")
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -66,7 +70,7 @@ def matches(entry: dict[str, Any], path: str, cls: str | None = None) -> bool:
     globs = m.get("globs") or []
     if globs and not (path and match_globs([path], globs)):
         return False
-    return not m.get("class") or m["class"] == cls
+    return m.get("class") is None or m["class"] == cls
 
 
 def relevant(entries: list[dict[str, Any]], paths: Iterable[str]) -> list[dict[str, Any]]:
@@ -79,7 +83,7 @@ def settling_entries(entries: list[dict[str, Any]], path: str, cls: str | None) 
     for e in entries:
         m = e.get("match") or {}
         # An unscoped entry (or a class waiver without a class) would settle every finding.
-        if (e["kind"] == "waive_class" and not m.get("class")) or not (m.get("globs") or m.get("class")):
+        if (e["kind"] == "waive_class" and m.get("class") is None) or not (m.get("globs") or m.get("class") is not None):
             continue
         if e["kind"] in SETTLING_KINDS and matches(e, path, cls):
             out.append(e)

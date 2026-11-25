@@ -9,7 +9,7 @@
 {{base_review_md_block}}{{decisions_block}}
 ## Required Finding Dispositions
 {{required_findings_block}}
-For `delta`, verify every required ID against the revised plan docs. Only raise a NEW finding if it is introduced by the changes shown below.
+For `delta`, verify every required ID against the revised plan docs. Only raise a NEW finding if it is introduced by the changes shown below (except `irreversible` risks, which block anywhere).
 {{inline_diff_block}}
 ## What This Gate Blocks On (and Nothing Else)
 The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `implement.jsonl` are the implementer's notes: a finding whose `file` is one of them is advice and never blocks, even if its `evidence_ref` cites code.

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -212,12 +213,15 @@ def log_event(repo: Path, state: dict[str, Any], kind: str, **data: Any) -> None
     rec = {"ts": iso_now(), "run_id": state["run_id"], "task_uid": (state.get("task") or {}).get("task_uid"), "kind": kind, **data}
     _EVENTS.append((rt_dir(repo) / "runs" / f"{state['run_id']}.events.jsonl", rec))
 
+def _append_event(p: Path, rec: dict[str, Any]) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
 def flush_events() -> None:
+    """Called only by save_state: events become durable together with the state that produced them."""
     while _EVENTS:
-        p, rec = _EVENTS.pop(0)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _append_event(*_EVENTS.pop(0))
 
 def kstep(repo: Path, state: dict[str, Any], event: dict[str, Any]) -> None:
     _, effects = kernel.step(state["task"], event)
@@ -336,24 +340,6 @@ def product_files(files: list[str] | None, task_dirs: list[str], checks: list[st
     """Drop task-dir docs (never shown to code reviewers) but keep registered check scripts."""
     keep = policy.registered_paths(checks)
     return None if files is None else [p for p in files if not is_under_any(p, task_dirs) or p in keep]
-
-def diff_hunks(repo: Path, from_tree: str | None, to_tree: str | None) -> tuple[dict[str, set[int]] | None, str | None]:
-    """Changed file -> edited new-side line numbers (empty set = whole file, e.g. binary/unparsed); None fails closed."""
-    files, err = diff_files(repo, from_tree, to_tree)
-    if files is None:
-        return None, err
-    r = run_cmd(["git", "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", str(from_tree), str(to_tree), "--"], cwd=repo)
-    if r.returncode != 0:
-        return None, f"git diff -U0 failed (rc={r.returncode}): {r.stderr.strip()}"
-    out: dict[str, set[int]] = {f: set() for f in files}
-    cur = None
-    for line in r.stdout.splitlines():
-        if line.startswith("+++ "):
-            cur = line[6:] if line.startswith("+++ b/") else None
-        elif line.startswith("@@") and cur in out and (m := re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)):
-            start, cnt = int(m.group(1)), int(m.group(2) or 1)
-            out[cur].update(range(start, start + cnt) if cnt else {max(1, start)})
-    return out, None
 
 def base_ledger(repo: Path, task: dict[str, Any]) -> list[dict[str, Any]]:
     r = run_cmd(["git", "show", f"{task['base_sha']}:{ledger.LEDGER_REL}"], cwd=repo)
@@ -766,7 +752,7 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
         base_args = ["git", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", job["from_tree"] or f"{task['base_sha']}^{{tree}}", job["fingerprint"], "--"]
         r = run_cmd([*base_args, ".", *excl], cwd=repo)
         if r.returncode == 0 and (scripts := task_check_scripts(state)):
-            r2 = run_cmd([*base_args, *scripts], cwd=repo)
+            r2 = run_cmd([*base_args, *(f":(literal){x}" for x in scripts)], cwd=repo)
             r = subprocess.CompletedProcess(r.args, r2.returncode, r.stdout + r2.stdout, r2.stderr)
         if r.returncode == 0 and len(r.stdout.encode()) <= INLINE_DIFF_LIMIT:
             out["{{inline_diff_block}}"] = f"\n## Inline Diff\n```diff\n{r.stdout}```\n"
@@ -812,7 +798,7 @@ def render_job_prompt(repo: Path, state: dict[str, Any], job: dict[str, Any]) ->
             else f"git diff --no-renames --no-ext-diff --no-textconv {job['from_tree'] or task['base_sha'] + '^{tree}'} {job['fingerprint']} -- . {excl}"
         )
         if is_v4(state) and job["scope"] != "recheck" and (scripts := task_check_scripts(state)):
-            diff_cmd += f"` and registered check scripts: `git diff --no-ext-diff {job['from_tree'] or task['base_sha'] + '^{tree}'} {job['fingerprint']} -- {' '.join(scripts)}"
+            diff_cmd += f"` and registered check scripts: `git diff --no-ext-diff {job['from_tree'] or task['base_sha'] + '^{tree}'} {job['fingerprint']} -- {' '.join(shlex.quote(f':(literal){x}') for x in scripts)}"
 
     for k, val in {
         "{{review_job_id}}": job["job_id"], "{{slot}}": job["slot"], "{{round}}": str(job["round"]),
@@ -848,15 +834,19 @@ def extract_last_json(raw: str, mode: str = "code") -> tuple[dict[str, Any] | No
                 return obj, bool(raw[m.end():].strip())
         except json.JSONDecodeError:
             continue
-    dec = json.JSONDecoder()
-    for pos in reversed([m.start() for m in re.finditer(r"\{", raw)][-120:]):
+    # Bare JSON: decode only top-level objects (skip past each one), so a payload nested inside another
+    # object (e.g. {"votes": {"F1-1": {"new": []}}} in a code reply) is never unwrapped.
+    dec, pos, last = json.JSONDecoder(), raw.find("{"), None
+    while pos != -1:
         try:
-            obj, _ = dec.raw_decode(raw, pos)
-            if is_review_payload(obj, mode):
-                return obj, True
+            obj, end = dec.raw_decode(raw, pos)
         except json.JSONDecodeError:
+            pos = raw.find("{", pos + 1)
             continue
-    return None, False
+        if is_review_payload(obj, mode):
+            last = obj
+        pos = raw.find("{", end)
+    return (last, True) if last is not None else (None, False)
 
 def slot_stat(state: dict[str, Any], slot: str) -> dict[str, Any]:
     s = state["stats"].setdefault("slots", {})
@@ -930,9 +920,10 @@ def apply_new_v4(repo: Path, state: dict[str, Any], job: dict[str, Any], raw_new
     entries = base_ledger(repo, task)  # only rules committed at base_sha may settle findings (REVIEW.md trust boundary)
     base_has = lambda p: git_has(repo, task["base_sha"], p)  # noqa: E731
     changed = plan_changes(repo, state)[0] if plan and job["round"] >= 2 else None
-    rework: dict[str, set[int]] | None = None
+    rework: set[str] | None = None
     if not plan:  # None = fail closed (treated as rework-anchored)
-        rework = diff_hunks(repo, job["from_tree"] or git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}"), job["fingerprint"])[0]
+        files, _err = diff_files(repo, job["from_tree"] or git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}"), job["fingerprint"])
+        rework = set(files) if files is not None else None
 
     def record_advice(rec: dict[str, Any], decision: str, reason: str) -> None:
         nonlocal next_adv
@@ -950,7 +941,7 @@ def apply_new_v4(repo: Path, state: dict[str, Any], job: dict[str, Any], raw_new
         fpath = text("file")
         fpath = policy.resolve_plan_path(fpath, task["task_dir"]) if plan else policy.norm_path(fpath)
         summary = text("summary", "title", "message")
-        scenario = text("failure_scenario", "scenario", "impact")
+        scenario = text("failure_scenario") if "failure_scenario" in it else text("scenario", "impact")  # canonical key masks aliases
         if sev in ("nit", "pre_existing"):
             continue
         # Non-string or blank evidence fields are missing evidence, never coerced.
@@ -1158,7 +1149,8 @@ def parse_and_apply_reply(repo: Path, state: dict[str, Any], job: dict[str, Any]
     job.update({"status": "ingested", "ingested_at": iso_now(), "computed_verdict": verdict})
     slot_st = task["slots"][job["slot"]]
     slot_st["active_job_id"] = None
-    if job["mode"] == "plan":
+    if job["mode"] == "plan" and (not v4 or job["scope"] != "recheck"):
+        # v4: a recheck only re-judges disputed IDs; it never certifies the current plan for the credential.
         slot_st["p2_done"] = True
         slot_st["p2_round"] = max(int(slot_st.get("p2_round", 0)), int(job["round"]))
         slot_st["p2_fp"] = job["fingerprint"]
@@ -1448,12 +1440,18 @@ def dispatch_review_specs(repo: Path, state: dict[str, Any], mode: str, specs: l
     return {"status": "OK", "action": "REVIEW", "run_id": state["run_id"], "mode": mode, "jobs": mint_jobs(repo, state, specs), "quota_warnings": warns, **extra}, EXIT_OK
 
 def route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[str, Any], int]:
-    payload, code = _route(repo, state, peek)
+    was_stopped = state["task"].get("terminal_state") == "STOPPED_WITH_EVIDENCE"
+    try:
+        payload, code = _route(repo, state, peek)
+    finally:
+        _EVENTS.clear()  # mutations route did not save (e.g. a skip before FIX_PREFLIGHT) must not reach the log
     act = str(payload.get("action") or "")
-    if not peek and (act in ("NEEDS_DECISION", "STOPPED_WITH_EVIDENCE", "SPLIT_TASK") or act.startswith("TIER2")):
-        log_event(repo, state, "escalation", action=act, gate=payload.get("gate"), reason=payload.get("reason"))
-    if not peek:
-        flush_events()  # route runs after the command's save; escalations are observations, not mutations
+    if not peek and not (act == "STOPPED_WITH_EVIDENCE" and was_stopped) and (
+            act in ("NEEDS_DECISION", "STOPPED_WITH_EVIDENCE", "SPLIT_TASK") or act.startswith("TIER2")):
+        # An observation, not a state mutation: appended directly.
+        _append_event(rt_dir(repo) / "runs" / f"{state['run_id']}.events.jsonl",
+                      {"ts": iso_now(), "run_id": state["run_id"], "task_uid": state["task"].get("task_uid"), "kind": "escalation",
+                       "action": act, "gate": payload.get("gate"), "reason": payload.get("reason")})
     return payload, code
 
 def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[str, Any], int]:
@@ -1730,10 +1728,12 @@ def validate_task_dir(repo: Path, raw_dir: str) -> str:
         rel = rel[2:]
     if not rel.startswith(".trellis/tasks/") or rel.startswith(".trellis/tasks/archive") or ".." in rel.split("/"):
         halt("INVALID_TASK_DIR", task_dir=raw_dir)
+    repo_real = repo.resolve()
     tasks_root = (repo / ".trellis" / "tasks").resolve()
-    real = (repo / rel).resolve()  # symlinks must not escape .trellis/tasks or land in the archive
-    if tasks_root not in real.parents or real.is_relative_to(tasks_root / "archive"):
+    real = (repo / rel).resolve()  # symlinks must not escape .trellis/tasks (or a symlinked root) or land in the archive
+    if tasks_root != repo_real / ".trellis" / "tasks" or tasks_root not in real.parents or real.is_relative_to(tasks_root / "archive"):
         halt("INVALID_TASK_DIR", task_dir=raw_dir, resolved=str(real))
+    rel = real.relative_to(repo_real).as_posix()  # canonical spelling for dedupe / cycle checks
     if not (repo / rel / "prd.md").is_file():
         halt("TASK_DIR_OR_PRD_MISSING", task_dir=rel)
     return rel
@@ -1799,8 +1799,8 @@ def cmd_start(args: argparse.Namespace) -> None:
             state["task_seq"] = int(state.get("task_seq", 1)) + 1
             state["code_author_families"] = [state["roles"]["implementer"]["family"]]
             state["task"] = new_task
-            save_state(repo, state)
             log_event(repo, state, "task_start", task_dir=next_dir)
+            save_state(repo, state)
             emit(*route(repo, state))
 
         if not args.owner_thread or not args.orchestrator_family:
@@ -1867,9 +1867,9 @@ def cmd_start(args: argparse.Namespace) -> None:
         }
         if args.sensitive_scope and schema < 4:
             halt("SENSITIVE_SCOPE_REQUIRES_V4_CONFIG")
+        log_event(repo, state, "task_start", task_dir=task_dir, schema_version=schema)
         save_state(repo, state)
         atomic_json(rt_dir(repo) / "active-run.json", {"run_id": run_id, "owner_thread_id": args.owner_thread, "acquired_at": iso_now()})
-        log_event(repo, state, "task_start", task_dir=task_dir, schema_version=schema)
         emit(*route(repo, state))
 
 def cmd_next(args: argparse.Namespace) -> None:
@@ -1899,8 +1899,10 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             halt("FINISH_ALREADY_IN_PROGRESS")
         if task.get("terminal_state"):
             halt("TASK_TERMINAL", terminal_state=task["terminal_state"])
-        if is_v4(state) and not task["candidate_tree"] and not task["needs_p2"] and (repo / task["task_dir"] / "design.md").is_file():
-            halt("DESIGN_ADDED_REQUIRES_P2", recovery="design.md was added after start; run `loop.py next` to run the P2 risk gate first.")
+        if is_v4(state) and not task["needs_p2"] and (repo / task["task_dir"] / "design.md").is_file():
+            halt("DESIGN_ADDED_REQUIRES_P2", recovery=(
+                "design.md was added after start. Before the first snapshot: run `loop.py next` to run the P2 risk gate. "
+                "After it: remove design.md, or `finish-run --abort` and restart so the plan is risk-gated."))
         if not task["candidate_tree"] and task.get("schema_halted"):
             halt("TIER2_SCHEMA_HALT", schema_halted=task["schema_halted"])
         if not task["candidate_tree"] and task["needs_p2"]:
@@ -2211,6 +2213,9 @@ def cmd_approve(args: argparse.Namespace) -> None:
             halt("UNKNOWN_APPROVAL_TARGET", target=args.target)
         assert_not_terminal(task)
         rec = {"user_said": args.user_said.strip(), "approved_at": iso_now()}
+        ids = lambda kind: {t.split(":", 1)[1] for t in targets if t.startswith(kind + ":")}  # noqa: E731
+        if both := sorted(ids("dispute") & ids("rework")):
+            halt("CONTRADICTORY_APPROVAL", detail=f"cannot both waive and rework {both}", targets=targets)
         pre = route(repo, state, peek=True)[0] if any(t.startswith("extend:") for t in targets) else None
         if pre is not None:
             open_ids = {f["id"] for f in task["findings"] if f["status"] == "open"}
@@ -2505,8 +2510,8 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
             except FileNotFoundError:
                 pass
         out = {"status": "OK", "action": "DONE", "run_id": state["run_id"], "run_status": state["status"], "refs_cleaned": cleaned, "stats_rows": rows}
-        if state["status"] == "stopped_with_evidence":
-            out.update(preserved_evidence_ref=state["task"].get("evidence_ref"), unprocessed_queue=state.get("queue") or [])
+        if state["task"].get("evidence_ref"):  # also on --abort: the pinned evidence tree outlives the run
+            out.update(preserved_evidence_ref=state["task"]["evidence_ref"], unprocessed_queue=state.get("queue") or [])
         emit(out)
 
 def assert_not_terminal(task: dict[str, Any]) -> None:
@@ -2559,8 +2564,9 @@ def cmd_split(args: argparse.Namespace) -> None:
             halt("SPLIT_NOT_RECOMMENDED", split=task.get("split"))
         if task.get("split_parent"):
             halt("SPLIT_DEPTH_EXCEEDED", parent=task["split_parent"])
-        if owed := [f["id"] for f in task["findings"] if f["status"] == "deferred_to_p4"
-                    or (f["status"] in kernel.LIVE and (f["severity"] == "blocker" or f.get("class") == "irreversible"))]:
+        if pend := [j["job_id"] for j in task["jobs"].values() if j["mode"] in ("plan", "council") and j["status"] == "pending"]:
+            halt("SPLIT_PENDING_JOBS", jobs=pend, recovery="Ingest the outstanding reviews before splitting.")
+        if owed := [f["id"] for f in task["findings"] if f["status"] in kernel.LIVE]:
             halt("PARENT_OBLIGATIONS_UNRESOLVED", findings=owed, recovery="Resolve or waive these before splitting; children do not inherit them.")
         children = list(dict.fromkeys(validate_task_dir(repo, x) for x in (args.children or "").split(",") if x.strip()))
         if not 2 <= len(children) <= 3:
@@ -2636,7 +2642,8 @@ def replay_prompt_meta(prompt: str) -> dict[str, Any]:
         "from_tree": diff.group(1) if diff else None,
         "task_dirs": re.findall(r":\(exclude\)([^'\s]+)'", diff.group(3)) if diff else [],
         # Only backtick-quoted commands before the "| implementer claims" prose are registered checks.
-        "checks": re.findall(r"`([^`]+)`", (g(r"Verified checks on this candidate: ([^\n]*)") or "").split(" | implementer claims")[0]),
+        # Only the "N/N checks passed (...)" segment holds registered checks; quoted commands may contain ")".
+        "checks": re.findall(r"`([^`]+)`", (g(r"Verified checks on this candidate:\s*\d+/\d+ checks passed \(([^\n]*)") or "").split(" | implementer claims")[0]),
         "required": re.findall(r"^- \*\*([PF]\d+-\d+)\*\*", prompt, re.M),
     }
 
@@ -2676,11 +2683,12 @@ def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]]
         task_dir = meta["task_dir"] or ""
         cand, base = meta["candidate"], meta["base_sha"]
         product: set[str] | None = None
-        rework: dict[str, set[int]] | None = None
+        rework: set[str] | None = None
         if mode == "code" and git_ok and cand and base:
             files, _e = diff_files(repo, f"{base}^{{tree}}", cand)
             product = {p for p in files if not is_under_any(p, meta["task_dirs"] or [task_dir])} if files is not None else None
-            rework = diff_hunks(repo, meta["from_tree"] or f"{base}^{{tree}}", cand)[0]
+            rfiles, _e = diff_files(repo, meta["from_tree"] or f"{base}^{{tree}}", cand)
+            rework = set(rfiles) if rfiles is not None else None
         found_blocking = False
         for it in obj.get("new") or []:
             if not isinstance(it, dict):

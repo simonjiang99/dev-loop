@@ -86,8 +86,10 @@ def registered_paths(checks: Iterable[str]) -> set[str]:
     """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
     out: set[str] = set()
     for c in checks:
-        try:
-            toks = shlex.split(c)
+        try:  # punctuation_chars splits shell operators: `python a/check.py&&true` -> a/check.py
+            lex = shlex.shlex(c, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            toks = list(lex)
         except ValueError:
             toks = c.split()
         out.update(norm_path(t) for t in toks if t.strip())
@@ -194,15 +196,14 @@ def validate_split(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
 # ---------------------------------------------------------------------------
 
 def p4_decide(
-    f: dict[str, Any], *, rnd: int, scope: str, product_diff: set[str], rework_changed: dict[str, set[int]] | None,
+    f: dict[str, Any], *, rnd: int, scope: str, product_diff: set[str], rework_changed: set[str] | None,
     task_dirs: list[str], registered_checks: list[str], cand_has: Callable[[str], bool],
 ) -> tuple[str, str, str]:
     """Return (blocking|advice|out_of_scope, effective_severity, reason) for one new code finding.
 
-    `rework_changed` maps rework-changed files to edited new-side lines (empty set = whole file, None = unknown).
+    `rework_changed` is the set of rework-changed files (None = unknown diff, fails closed).
     """
     sev, path, caller = f.get("severity"), norm_path(f.get("file")), norm_path(f.get("caller_of"))
-    line = line_of(f.get("line"))
     if scope in ("recheck", "council"):
         return "advice", sev, "scope_rejects_new"
     if sev == "blocker" and match_globs([path], SPEC_PROSE_GLOBS):
@@ -210,19 +211,18 @@ def p4_decide(
     if is_under_any(path, task_dirs):  # checked first: caller_of cannot smuggle a task-dir scratch file in
         if path not in registered_paths(registered_checks):
             return "out_of_scope", sev, "task_artifact"
-        anchors = [(path, line)]
+        anchors = [path]
     elif path in product_diff:
-        anchors = [(path, line)]
+        anchors = [path]
     elif caller and caller in product_diff and cand_has(path):
-        anchors = [(path, line), (caller, None)]
+        anchors = [path, caller]
     else:
         return "advice", sev, "outside_product_diff"
     if rnd <= 1:
         return "blocking", sev, "round1_full"
-    # R2 anchors per rework-changed file: replay showed rework-induced bugs ~20 lines from the edited hunk
-    # (postArchive.ts:114 after a fix at :95). R3+ (Blocker-only convergence) anchors on the edited hunks.
-    in_rework = rework_changed is None or any(
-        a in rework_changed and (rnd == 2 or near(ln, rework_changed[a])) for a, ln in anchors)
+    # File-level, not hunk-level: replay showed a real rework-induced bug ~20 lines from the edited hunk
+    # (postArchive.ts:114 after a fix at :95). Later rounds narrow by severity, never by line distance.
+    in_rework = rework_changed is None or any(a in rework_changed for a in anchors)
     if rnd == 2 and (sev == "blocker" or in_rework):
         return "blocking", sev, "round2_funnel"
     if rnd >= 3 and sev == "blocker" and in_rework:

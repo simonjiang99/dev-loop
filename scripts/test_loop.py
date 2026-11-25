@@ -1164,9 +1164,9 @@ class PolicyUnitTests(unittest.TestCase):
         self.assertEqual(self.p2({**f, "class": "untestable_acceptance"}, 2, {f"{self.TD}/prd.md": {4}}), ("advice", "class_not_blocking"))
         self.assertEqual(policy.changed_lines("a\nb\nc\n", "a\nB\nc\nd\n"), {2, 4})
 
-    def p4(self, f: dict, rnd: int = 1, scope: str = "full", rework: dict | None = None, checks: list | None = None, fail_closed: bool = False) -> tuple[str, str, str]:
+    def p4(self, f: dict, rnd: int = 1, scope: str = "full", rework: set | None = None, checks: list | None = None, fail_closed: bool = False) -> tuple[str, str, str]:
         return policy.p4_decide(f, rnd=rnd, scope=scope, product_diff={"app.py", "lib.py", "REVIEW.md", ".trellis/spec/a.md"},
-                                rework_changed=None if fail_closed else (rework or {"app.py": {10, 11}}), task_dirs=[self.TD], registered_checks=checks or [],
+                                rework_changed=None if fail_closed else (rework or {"app.py"}), task_dirs=[self.TD], registered_checks=checks or [],
                                 cand_has=lambda p: p == "caller.py")
 
     def test_p4_artifact_boundary_and_contract_drift_cap(self) -> None:
@@ -1255,8 +1255,9 @@ class PolicyUnitTests(unittest.TestCase):
         self.assertEqual(self.p4({"severity": "important", "file": hero}, checks=[f"python3 ./{hero} shot.png"])[0], "blocking")
         self.assertEqual(self.p4({"severity": "important", "file": f"{self.TD}/notes.md", "caller_of": "app.py"})[0], "out_of_scope")
         self.assertEqual(self.p4({"severity": "important", "file": "app.py", "line": 40}, 2)[0], "blocking")  # R2: rework-changed file
-        self.assertEqual(self.p4({"severity": "blocker", "file": "app.py", "line": 12}, 3)[0], "blocking")  # R3: within the rework hunk
-        self.assertEqual(self.p4({"severity": "blocker", "file": "app.py", "line": 40}, 3), ("advice", "blocker", "round_funnel"))
+        # R3: Blocker-only but still file-level: a fix at :95 that breaks :114 must keep blocking.
+        self.assertEqual(self.p4({"severity": "blocker", "file": "app.py", "line": 114}, 3)[0], "blocking")
+        self.assertEqual(self.p4({"severity": "important", "file": "app.py", "line": 114}, 3), ("advice", "important", "round_funnel"))
         self.assertTrue(policy.impact_triggers(["src/a.py", "tests/validation_test.py"], 5, ["src/a.py"], [], 120, None)[0].startswith("outside_open_findings"))
         self.assertEqual(policy.impact_triggers(["src/a.py", "tests/test_a.py", "src/a.test.ts"], 5, ["src/a.py"], [], 120, None), [])
         self.assertFalse(policy.scope_covers("db/migrations/001.sql", ["db/**"]))
@@ -1277,6 +1278,52 @@ class PolicyUnitTests(unittest.TestCase):
         self.assertFalse(loop.is_review_payload({"votes": {"F1-1": "uphold"}}, "code"))
         self.assertFalse(loop.is_review_payload({"new": [], "dispositions": {}}, "council"))
         self.assertTrue(loop.is_review_payload({"votes": {}}, "council"))
+
+
+class Round2UnitTests(unittest.TestCase):
+    @unittest.skipUnless(Path("/usr/bin/python3").exists(), "no system python3")
+    def test_sources_compile_on_system_python(self) -> None:
+        r = subprocess.run(["/usr/bin/python3", "-m", "py_compile", str(LOOP_PY), *map(str, (SKILL_DIR / "scripts" / "devloop").glob("*.py"))],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)  # macOS ships 3.9: no 3.12-only syntax (e.g. backslash in f-string expr)
+
+    def test_ledger_schema_rejects_falsy_or_unknown_class(self) -> None:
+        base = {"id": "DEC-1", "kind": "dont", "text": "x"}
+        for bad in ({"class": False}, {"class": ""}, {"class": "bogus"}, {"globs": [""]}, {"globs": "app.py"}):
+            self.assertFalse(ledger.valid({**base, "match": bad}), bad)
+        self.assertFalse(ledger.valid({**base, "match": None}))
+        self.assertTrue(ledger.valid({**base, "match": {"globs": ["a.py"], "class": None}}))
+        self.assertTrue(ledger.matches({"match": {"class": None}}, "a.py", "correctness"))
+
+    def test_registered_paths_split_shell_operators(self) -> None:
+        self.assertTrue({"a/check.py", "b/run.sh"} <= policy.registered_paths(["python3 a/check.py&&true", "x;sh ./b/run.sh"]))
+
+    def test_bare_json_never_unwraps_nested_payload_and_replay_check_parsing(self) -> None:
+        loop = load_loop_module()
+        self.assertEqual(loop.extract_last_json('note {"votes": {"F1-1": {"new": []}}}', "code"), (None, False))
+        self.assertEqual(loop.extract_last_json('a {"new": [1]} b {"dispositions": {}} c', "code"), ({"dispositions": {}}, True))
+        meta = loop.replay_prompt_meta
+        self.assertEqual(meta("- Verified checks on this candidate: implementer claims (unverified): ran `python3 x.py`")["checks"], [])
+        self.assertEqual(meta("- Verified checks on this candidate: 2/2 checks passed (`(cd app && pnpm test)`, `python3 x.py`) | "
+                              "implementer claims (unverified): `python3 y.py`")["checks"], ["(cd app && pnpm test)", "python3 x.py"])
+
+    def test_validate_task_dir_canonical_and_symlinked_root(self) -> None:
+        import contextlib
+        import io
+        loop = load_loop_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, outside = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "outside"
+            (repo / ".trellis/tasks/x").mkdir(parents=True)
+            (repo / ".trellis/tasks/x/prd.md").write_text("# PRD\n")
+            self.assertEqual(loop.validate_task_dir(repo, "./.trellis/tasks//x/"), ".trellis/tasks/x")
+            (outside / "x").mkdir(parents=True)
+            (outside / "x/prd.md").write_text("# PRD\n")
+            repo2 = Path(tmp).resolve() / "repo2"
+            (repo2 / ".trellis").mkdir(parents=True)
+            os.symlink(outside, repo2 / ".trellis/tasks")
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+                loop.validate_task_dir(repo2, ".trellis/tasks/x")
+            self.assertIn("INVALID_TASK_DIR", out.getvalue())
 
 
 def load_loop_module():
@@ -1464,6 +1511,7 @@ class DevLoopV4Tests(_Harness):
                 prompt = Path(snap["jobs"][0]["prompt_path"]).read_text()
                 self.assertIn("registered check scripts", prompt)
                 self.assertIn("+print('ok')", prompt)  # reviewable script shows up in the inline diff
+                self.assertIn("':(literal)" + hero + "'", prompt)
             self.assertTrue(snap["jobs"])
 
     def test_v4_05_spec_prose_capped_but_review_md_drift_stays_blocker(self) -> None:
@@ -1596,6 +1644,11 @@ class DevLoopV4Tests(_Harness):
         ev = json.loads(Path(stop["evidence_path"]).read_text())
         self.assertEqual([f["id"] for f in ev["residual_obligations"]], ["F1-1"])
         self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "TASK_TERMINAL")
+        events = self.state_path(run_id).with_suffix(".events.jsonl")
+        count = lambda: sum('"escalation"' in x for x in events.read_text().splitlines())  # noqa: E731
+        before = count()
+        self.loop("next", "--run", run_id, expected_rc=0)
+        self.assertEqual(count(), before)  # repeated `next` on a stopped task logs no duplicate escalation
         for cmd in (("ingest",), ("dispute", "--id", "F1-1", "--evidence", "e"), ("approve", "--target", "dispute:F1-1", "--user-said", "x"),
                     ("defer", "--id", "F1-1", "--verify", "x"), ("split", "--decline", "--reason", "x"), ("finish-task", "--title", "t", "--summary", "s")):
             self.assertEqual(self.loop(cmd[0], "--run", run_id, *cmd[1:], expected_rc=20)[1]["reason"], "TASK_TERMINAL", cmd)
@@ -1603,6 +1656,8 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual((done["run_status"], done["unprocessed_queue"]), ("stopped_with_evidence", []))
         self.assertTrue(done["preserved_evidence_ref"].startswith("refs/dev-loop-evidence/"))
         self.assertIn(done["preserved_evidence_ref"], run_git(self.repo, "show-ref").stdout)  # survives finish-run cleanup
+        again = self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)[1]
+        self.assertEqual(again["preserved_evidence_ref"], done["preserved_evidence_ref"])
         st = self.state(run_id)
         self.assertEqual((st["tasks_completed"], st["completed_tasks"]), (0, []))
         rows = [json.loads(x) for x in (self.repo / ".trellis/.runtime/dev-loop/stats.jsonl").read_text().splitlines()]
@@ -1792,11 +1847,12 @@ class DevLoopV4Tests(_Harness):
         run_id = self.start(self.create_task("11-25-schema"))["run_id"]
         self.code_round(run_id, "w = 1\n", '{"votes": {}}', reply_json([
             {"severity": "Important", "file": ["app.py"], "summary": "s", "failure_scenario": "x"},
-            {"severity": 2, "file": "app.py", "summary": "s", "failure_scenario": "x"}]))
+            {"severity": 2, "file": "app.py", "summary": "s", "failure_scenario": "x"},
+            {"severity": "Important", "file": "app.py", "summary": "s", "failure_scenario": "", "scenario": "alias must not mask it"}]))
         er = self.ingest(run_id, 40)
         self.assertEqual(er["rejected"][0]["slot"], "reviewer_1")  # a votes-only reply never passes a code review
         self.assertIsNone(self.state(run_id)["task"]["slots"]["reviewer_1"]["covered"])
-        self.assertEqual(sorted(w["reason"] for w in er["ingested"][0]["unverified_warnings"]), ["missing_file", "missing_severity"])
+        self.assertEqual(sorted(w["reason"] for w in er["ingested"][0]["unverified_warnings"]), ["missing_failure_scenario", "missing_file", "missing_severity"])
 
     def test_v4_21_snapshot_gated_on_council_and_rework_of_deferred_p2_obligation(self) -> None:
         tdir = self.create_task("11-25-gate", with_design=True)
@@ -1822,6 +1878,8 @@ class DevLoopV4Tests(_Harness):
         rc = self.loop("dispute", "--run", run_id, "--id", "P1-1", "--evidence", "it passes", expected_rc=0)[1]
         self.write_reply(rc["jobs"][0], reply_json(disp={"P1-1": {"status": "still_open", "evidence": "no"}}))
         self.assertEqual(self.ingest(run_id, 20)["gate"], "TIER2_DISPUTE")
+        self.assertEqual(self.loop("approve", "--run", run_id, "--target", "dispute:P1-1,rework:P1-1", "--user-said", "both",
+                                   expected_rc=20)[1]["reason"], "CONTRADICTORY_APPROVAL")
         # P4-phase rework of a deferred P2 obligation is not limited by the P2 round cap.
         self.assertEqual(self.loop("approve", "--run", run_id, "--target", "rework:P1-1", "--user-said", "fix it", expected_rc=0)[1]["action"], "REWORK")
 
@@ -1958,6 +2016,62 @@ class DevLoopV4Tests(_Harness):
             self.write_reply(j, PASS)
         nd = self.ingest(run_id, 20)
         self.assertEqual((nd["gate"], nd["sensitive_hits"]), ("TIER2_SENSITIVE", ["db/migrations/001.sql"]))
+
+
+    def test_v4_28_p2_recheck_never_certifies_a_revised_plan(self) -> None:
+        tdir = self.create_task("11-25-recheck", with_design=True)
+        r1 = self.start(tdir)
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Blocker", "prd.md", "untestable_acceptance", line=2)]))
+        self.ingest(run_id)
+        (self.repo / tdir / "prd.md").write_text("# PRD\nRevised, never fully re-reviewed.\n")
+        rc = self.loop("dispute", "--run", run_id, "--id", "P1-1", "--evidence", "criterion is testable", expected_rc=0)[1]
+        self.assertEqual(rc["jobs"][0]["scope"], "recheck")
+        self.write_reply(rc["jobs"][0], reply_json(disp={"P1-1": {"status": "withdrawn", "evidence": "ok"}}))
+        nxt = self.ingest(run_id)
+        st = self.state(run_id)["task"]
+        self.assertIsNone(st["p2_credential"])  # the recheck only judged P1-1, not the revised plan
+        self.assertEqual((nxt["action"], nxt["mode"], nxt["jobs"][0]["scope"]), ("REVIEW", "plan", "plan"))
+
+    def test_v4_29_design_added_after_first_snapshot_halts(self) -> None:
+        tdir = self.create_task("11-25-late-p4")
+        run_id = self.start(tdir)["run_id"]
+        self.code_round(run_id, "p4 = 1\n")
+        (self.repo / tdir / "design.md").write_text("# Design\n")
+        (self.repo / tdir / "implement.md").write_text("# Implementation\n")
+        (self.repo / "app.py").write_text("p4 = 2\n")
+        self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "DESIGN_ADDED_REQUIRES_P2")
+
+    def test_v4_30_split_refuses_pending_reviews_and_live_findings(self) -> None:
+        parent = self.create_task("11-25-split-live", with_design=True)
+        r1 = self.start(parent, "--risk", "high")
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Important", "prd.md", "contract_conflict")],
+                                                   split={"reason": "big", "slices": [{"name": "a", "acceptance": "x"}, {"name": "b", "acceptance": "y"}]}))
+        self.assertEqual(self.ingest(run_id)["action"], "AWAIT_REPLIES")
+        kids = [f".trellis/tasks/11-25-sl-{n}" for n in ("a", "b")]
+        self.assertEqual(self.loop("split", "--run", run_id, "--children", ",".join(kids), expected_rc=20)[1]["reason"], "SPLIT_PENDING_JOBS")
+        self.write_reply(r1["jobs"][1], PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "SPLIT_TASK")
+        for k in kids:
+            self.create_task(k.rsplit("/", 1)[1])
+            (self.repo / k / "task.json").write_text(json.dumps({"parent": parent}))
+        res = self.loop("split", "--run", run_id, "--children", ",".join(kids), expected_rc=20)[1]
+        self.assertEqual((res["reason"], res["findings"]), ("PARENT_OBLIGATIONS_UNRESOLVED", ["P1-1"]))  # open Important too
+
+    def test_v4_31_unsaved_route_mutations_never_reach_the_event_log(self) -> None:
+        tdir = self.create_task("11-25-events")
+        run_id = self.start(tdir)["run_id"]
+        self.code_round(run_id, "e = 1\n", reply_json([F("Important", "app.py")]), PASS)
+        self.ingest(run_id)
+        (self.repo / tdir / "check.jsonl").write_text("not json\n")  # preflight will refuse the delta dispatch
+        (self.repo / "app.py").write_text("e = 2\n")
+        res = self.snapshot(run_id)
+        self.assertEqual(res["action"], "FIX_PREFLIGHT")
+        events = self.state_path(run_id).with_suffix(".events.jsonl").read_text()
+        self.assertNotIn("regression_only_skipped", events)  # reviewer_2's skip was computed, never saved
+        self.assertNotIn("regression_only_skipped", self.state(run_id)["task"]["metrics"])
+        self.assertIn('"task_start"', events)
 
 
 if __name__ == "__main__":
