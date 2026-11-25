@@ -12,6 +12,7 @@ import sys
 
 _SKIP_DIRS = (".venv", "venv", "site-packages", "node_modules")
 _ALL_SUFFIXES = tuple(importlib.machinery.all_suffixes())
+PROBE_SCHEMA_REV = 2
 
 
 def _write(rec):
@@ -151,5 +152,5 @@ def pytest_sessionfinish(session, exitstatus):
                                     shadow[crel] = None
                             else:
                                 ext_shadow[os.path.realpath(cand_f)] = None
-    _write({"kind": "harness", "conftests": conftests, "loaded": loaded, "external": external,
-            "shadow": shadow, "ext_shadow": ext_shadow, "exitstatus": int(exitstatus)})
+    _write({"kind": "harness", "probe_rev": PROBE_SCHEMA_REV, "conftests": conftests, "loaded": loaded,
+            "external": external, "shadow": shadow, "ext_shadow": ext_shadow, "exitstatus": int(exitstatus)})

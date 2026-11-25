@@ -33,6 +33,7 @@ LEDGER_EXCLUDE = f":(exclude){ledger.LEDGER_REL}"
 INLINE_DIFF_LIMIT = 40 * 1024
 MAX_RUN_TASKS = 6
 POLICY_REV = 2
+PROBE_SCHEMA_REV = 2
 PROBE_DIR = SKILL_DIR / "scripts" / "probe"
 MANIFEST_REL = ".devloop/manifest.json"
 CHECK_TIMEOUT_S = 600
@@ -89,10 +90,14 @@ def halt(reason: str, code: int = EXIT_HALT, **extra: Any) -> NoReturn:
     emit({"status": "TAMPERED" if code == EXIT_TAMPERED else "HALT", "reason": reason, **extra}, code)
 
 def run_cmd(
-    args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None,
+    args: list[str], cwd: Path | None = None, env: dict[str, str | None] | None = None,
     stdin_text: str | None = None, timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    merged = {**os.environ, **env} if env else os.environ
+    if env is not None:
+        merged = {k: v for k, v in os.environ.items() if k not in env or env[k] is not None}
+        merged.update({k: v for k, v in env.items() if v is not None})
+    else:
+        merged = os.environ
     return subprocess.run(
         args, cwd=str(cwd) if cwd else None, env=merged,
         input=stdin_text, text=True, capture_output=True, timeout=timeout,
@@ -553,6 +558,8 @@ def probe_drifted_files(
     for r in results:
         if r.get("kind") == "pytest":
             pr = r.get("probe") or {}
+            if require_snapshot and pr.get("schema_rev") != PROBE_SCHEMA_REV:
+                drifted.add("<legacy_probe_schema_rev>")
             for p, sha in (pr.get("files") or {}).items():
                 check_repo_path(p, sha)
             for p, sha in (pr.get("shadow") or {}).items():
@@ -696,6 +703,7 @@ def probe_fingerprint(repo: Path, records: list[dict[str, Any]], tree: str, acc_
     # Capture ignored/untracked imports outside the pinned tree AND helper modules inside authorized task dirs (F3).
     files.update({p: s for p, s in loaded.items() if p not in in_tree or is_under_any(p, auth_list)})
     return {
+        "schema_rev": har.get("probe_rev"),
         "env": {k: env.get(k) for k in ("executable", "version", "pytest", "deps")} if env else None,
         "files": files,
         "external": dict(har.get("external") or {}),
@@ -3614,6 +3622,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             if (repo / task["task_dir"]).exists():
                 if rev2(state):
                     # rev2: archive subcommand may ONLY move the task dir; the engine commits after close_guard passes.
+                    head_before = git_out(repo, "rev-parse", "HEAD")
+                    branch_before = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
                     task_py = repo / ".trellis" / "scripts" / "task.py"
                     ar_cmd = [sys.executable, "./.trellis/scripts/task.py", "archive", task_name]
                     if task_py.is_file() and "--no-commit" in task_py.read_text(encoding="utf-8", errors="ignore"):
@@ -3629,10 +3639,15 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                             hp = hdir / hname
                             hp.write_text(hbody, encoding="utf-8")
                             hp.chmod(0o755)
-                        cfg_n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
-                        ar_env = {
+                        try:
+                            cfg_n = max(0, int(os.environ.get("GIT_CONFIG_COUNT") or 0))
+                        except ValueError:
+                            cfg_n = 0
+                        ar_env: dict[str, str | None] = {
                             "TRELLIS_CONTEXT_ID": state["owner_thread_id"],
                             "DEVLOOP_ARCHIVE_NO_COMMIT": "1",
+                            # Strip GIT_CONFIG_PARAMETERS (`git -c ...` alias env) so it cannot outrank GIT_CONFIG_COUNT.
+                            "GIT_CONFIG_PARAMETERS": None,
                             "GIT_CONFIG_COUNT": str(cfg_n + 1),
                             f"GIT_CONFIG_KEY_{cfg_n}": "core.hooksPath",
                             f"GIT_CONFIG_VALUE_{cfg_n}": str(hdir),
@@ -3641,6 +3656,11 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                         commit_blocked = blocked_flag.exists()
                     if commit_blocked:
                         run_cmd(["git", "reset", "-q", "--mixed", "HEAD"], cwd=repo)
+                    head_after = git_out(repo, "rev-parse", "HEAD")
+                    branch_after = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
+                    if head_after != head_before or branch_after != branch_before:
+                        halt("ARCHIVE_MUTATED_HEAD", EXIT_TAMPERED, expected_head=head_before, actual_head=head_after,
+                             expected_branch=branch_before, actual_branch=branch_after)
                     if ar.returncode != 0 and not (commit_blocked and not (repo / task["task_dir"]).exists()):
                         halt("ARCHIVE_FAILED", stderr=ar.stderr.strip(), stdout=ar.stdout.strip())
                 else:

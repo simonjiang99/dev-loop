@@ -3123,11 +3123,22 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual((stale["action"], stale["reason"]), ("FIX_CHECKS", "VERIFICATION_STALE"))
         self.assertIn("shadow_mod.py", stale["drifted_files"])
         (self.repo / "shadow_mod.py").unlink()
-        # Legacy credential missing harness_snapshot/ignored_files must be rejected on re-check.
+        # Legacy credential missing harness_snapshot/ignored_files OR missing probe schema_rev must be rejected!
         loop = load_loop_module()
         legacy_task = json.loads(json.dumps(self.state(run_id)["task"]))
         del legacy_task["verification"]["ignored_files"]
         self.assertFalse(loop.credential_ok(legacy_task, self.repo))
+        legacy_rev_task = json.loads(json.dumps(self.state(run_id)["task"]))
+        for c in legacy_rev_task["verification"]["checks"]:
+            if c.get("kind") == "pytest":
+                c["probe"].pop("schema_rev", None)
+        self.assertFalse(loop.credential_ok(legacy_rev_task, self.repo))
+        self.assertIn("<legacy_probe_schema_rev>", loop.credential_drifted_files(self.repo, legacy_rev_task))
+        legacy_pre = json.loads(json.dumps(self.state(run_id)["task"]["acceptance_pre"]))
+        for c in legacy_pre["base"]["results"]:
+            if c.get("kind") == "pytest":
+                c["probe"].pop("schema_rev", None)
+        self.assertFalse(loop.base_probe_fresh(self.repo, legacy_pre))
         # (b) Normal archive + archive/journal crash resume + mid-archive crash (moved before archive_paths saved) + CRLF helper!
         self.loop("finish-task", "--run", run_id, "--title", "feat: f2s", "--summary", "s", expected_rc=0)
         self.assertEqual(self.state(run_id)["task"]["terminal_state"], "PASS")
@@ -3162,7 +3173,7 @@ class DevLoopV4Tests(_Harness):
         self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), work_sha)
         shutil.rmtree(dup_arch)
         # Verify even an adversarial task.py that ignores --no-commit, mutates archived test_acc.py, and runs git commit
-        # is stopped BEFORE writing any archive commit to Git history!
+        # under an inherited GIT_CONFIG_PARAMETERS (`git -c core.hooksPath=/dev/null`) is STILL stopped BEFORE committing!
         task_py_p = self.repo / ".trellis" / "scripts" / "task.py"
         orig_task_py = task_py_p.read_text(encoding="utf-8")
         task_py_p.write_text(
@@ -3176,7 +3187,12 @@ class DevLoopV4Tests(_Harness):
             "subprocess.run(['git', 'commit', '-m', 'evil archive'], check=True)\n",
             encoding="utf-8",
         )
-        self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        saved_env = dict(self.extra_env)
+        self.extra_env["GIT_CONFIG_PARAMETERS"] = "'core.hooksPath=/dev/null'"
+        try:
+            self.assertEqual(self.loop("finish-task", "--run", run_id2, expected_rc=20)[1]["reason"], "CLOSE_GUARD_FAILED")
+        finally:
+            self.extra_env = saved_env
         self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), work_sha)  # ZERO archive commit written!
         task_py_p.write_text(orig_task_py, encoding="utf-8")
         arch_dir = self.repo / ".trellis" / "tasks" / "archive" / "2026-11" / "11-25-f2r"
@@ -3440,6 +3456,12 @@ class A1PolicyUnitTests(unittest.TestCase):
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const C = class extends (function() { const b = Base; return b; })() { static valueOf() { return 6; } } / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const n = class extends (class {}) {} / 2; // eslint-disable-line no-console\n"),
+                         {"eslint-disable-line:no-console": [1]})
+        self.assertEqual(added("a.ts", "const n = class extends (class {}) {} / 2; /* eslint-disable no-console */\n"),
+                         {"eslint-disable-block:no-console": [1]})
+        self.assertEqual(added("a.ts", 'class Outer extends (class Mid extends (class Inner {}) {}) {} /[/*]/.test("/"); // @ts-ignore\n'),
+                         {"ts-ignore:*": [1]})
         self.assertEqual(added("a.ts", "const n = /a/ / 2; // eslint-disable-line no-console\n"),
                          {"eslint-disable-line:no-console": [1]})
         self.assertEqual(added("a.ts", "const n = a++ / 2; // eslint-disable-line no-console\n"),
