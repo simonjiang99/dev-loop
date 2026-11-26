@@ -27,6 +27,9 @@ CLASS_ALIASES = {
 }
 P2_CONTRACT_DOCS = ("prd.md", "design.md", "check.jsonl")
 P2_ADVICE_DOCS = ("implement.md", "implement.jsonl")
+TASK_ROOTS = (".devloop/tasks", ".trellis/tasks")
+EPHEMERAL_ROOT = ".devloop/.runtime/tasks"
+ALL_TASK_ROOTS = (*TASK_ROOTS, EPHEMERAL_ROOT)
 P2_R1_CLASSES = {"irreversible", "contract_conflict", "untestable_acceptance"}
 P2_R2_CLASSES = {"irreversible", "contract_conflict"}
 # Files whose main purpose is lint/type/test configuration: changing them can silently weaken a gate.
@@ -662,7 +665,7 @@ def classify_plan_artifact(path: str, task_dir: str) -> str:
     if is_under_any(path, [task_dir]):
         rel = path[len(task_dir.rstrip("/")) + 1:]
         return "contract" if rel in P2_CONTRACT_DOCS else "advice_doc" if rel in P2_ADVICE_DOCS else "task_other"
-    if path.startswith(".trellis/tasks/"):
+    if any(path.startswith(r + "/") for r in ALL_TASK_ROOTS) or path.startswith(".devloop/.runtime/"):
         return "out_of_scope"
     return "repo"
 

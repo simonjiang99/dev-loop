@@ -1,4 +1,4 @@
-"""Append-only decision ledger at `.trellis/decisions.jsonl`.
+"""Append-only decision ledger at `.devloop/decisions.jsonl` (legacy read compat: `.trellis/decisions.jsonl`).
 
 Trust boundary: only entries committed at the task's `base_sha` may auto-settle findings (like REVIEW.md);
 the working-tree file only adds non-settling context such as council follow-up notes.
@@ -14,7 +14,9 @@ from typing import Any, Iterable
 
 from .policy import CLASSES, match_globs
 
-LEDGER_REL = ".trellis/decisions.jsonl"
+LEDGER_REL = ".devloop/decisions.jsonl"
+LEGACY_LEDGER_REL = ".trellis/decisions.jsonl"
+LEDGER_RELS = (LEGACY_LEDGER_REL, LEDGER_REL)  # merge order: legacy first, new second (never deduped by id)
 KINDS = ("do", "dont", "waive_class")
 SETTLING_KINDS = ("waive_class",)  # `dont` is binding guidance for reviewers, never an auto-settlement
 _DEC_RE = re.compile(r"DEC-(\d+)")  # module-level: no backslash inside f-string expressions (Python <= 3.11)
@@ -45,15 +47,24 @@ def parse(text: str) -> list[dict[str, Any]]:
 
 
 def read(repo: Path) -> list[dict[str, Any]]:
-    p = repo / LEDGER_REL
-    return parse(p.read_text(encoding="utf-8", errors="ignore")) if p.is_file() else []
+    out: list[dict[str, Any]] = []
+    for rel in LEDGER_RELS:
+        p = repo / rel
+        if p.is_file():
+            out.extend(parse(p.read_text(encoding="utf-8", errors="ignore")))
+    return out
 
 
 def append(repo: Path, entry: dict[str, Any]) -> dict[str, Any]:
-    """Caller must hold the repo lock. Ids are monotonic over every DEC-<n> ever written, even malformed lines."""
+    """Caller must hold the repo lock. Ids are monotonic over every DEC-<n> ever written across both ledgers."""
+    max_id = 0
+    for rel in LEDGER_RELS:
+        lp = repo / rel
+        if lp.is_file():
+            raw = lp.read_text(encoding="utf-8", errors="ignore")
+            max_id = max(max_id, max((int(n) for n in _DEC_RE.findall(raw)), default=0))
+    nxt = max_id + 1
     p = repo / LEDGER_REL
-    raw = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else ""
-    nxt = max((int(n) for n in _DEC_RE.findall(raw)), default=0) + 1
     rec = {"id": f"DEC-{nxt}", **entry}
     if not valid(rec):
         raise ValueError("ledger entry needs a valid kind, non-empty text, and a {globs: [str], class: str} match")
