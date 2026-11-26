@@ -42,7 +42,7 @@ POLICY_REV = 2
 PROBE_SCHEMA_REV = 2
 PROBE_DIR = SKILL_DIR / "scripts" / "probe"
 MANIFEST_REL = ".devloop/manifest.json"
-CHECK_TIMEOUT_S = 600
+CHECK_TIMEOUT_S = 1200
 
 EXIT_OK, EXIT_SLEEP, EXIT_HALT, EXIT_TAMPERED, EXIT_SCHEMA_ERR = 0, 10, 20, 30, 40
 MAX_ROUNDS_HARD_CAP = 3
@@ -2737,25 +2737,151 @@ def json_skeleton(job: dict[str, Any]) -> str:
         body = {"dispositions": {fid: {"status": "fixed|still_open|withdrawn", "evidence": ""} for fid in job["required_ids"]}, "new": []}
     return "```json\n" + json.dumps(body, ensure_ascii=False, indent=2) + "\n```"
 
-def finding_line(f: dict[str, Any]) -> str:
-    loc = f"{f['file']}:{f['line']}" if f.get("line") else f.get("file", "")
-    cls = f" `{f['class']}`" if f.get("class") else ""
-    line = f"- **{f['id']}** (`{f['mode']}`, `{f['severity']}`{cls}, `{loc}`): {f['summary']}\n  - Scenario: {f['failure_scenario']}"
+def _single_line(raw: Any) -> str:
+    return " ".join(str(raw if raw is not None else "").replace("\r\n", "\n").replace("\r", "\n").splitlines()).strip()
+
+def _indent_lines(raw: Any, pad: str = "    ") -> str:
+    lines = str(raw if raw is not None else "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    return ("\n" + pad).join(lines).strip() if lines else ""
+
+_REPLAY_REQ_HEADER_RX = re.compile(r"^- \*\*[PF]\d+-\d+\*\*")
+
+def _guard_non_required_block(text: str, *, allow_first_line: bool = False) -> str:
+    if not text:
+        return ""
+    out: list[str] = []
+    for idx, ln in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+        if not (allow_first_line and idx == 0) and _REPLAY_REQ_HEADER_RX.match(ln):
+            out.append("    " + ln)
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+def council_anchor_excerpts(
+    repo: Path, state: dict[str, Any], job: dict[str, Any], f: dict[str, Any],
+    seen_lines: dict[tuple[str, str], set[int]],
+) -> str:
+    task = state["task"]
+    fp = str(job.get("fingerprint") or "")
+    is_plan_council = fp.startswith("plan")
+    raw_anchors: list[tuple[str, int | None]] = []
+    if f.get("file"):
+        f_resolved = policy.resolve_plan_path(f["file"], task["task_dir"])
+        fln = policy.ref_line(f["file"]) if f_resolved == "user_request" else (policy.line_of(f.get("line")) or policy.ref_line(f["file"]))
+        raw_anchors.append((str(f["file"]), fln))
+    if f.get("evidence_ref"):
+        raw_anchors.append((str(f["evidence_ref"]), policy.ref_line(f["evidence_ref"])))
+    if not is_plan_council and f.get("caller_of"):
+        raw_anchors.append((str(f["caller_of"]), None))
+
+    reg_paths = policy.registered_paths(check_cmds(task)) if not is_plan_council else set()
+    p4_dirs = p4_task_dirs(state) if not is_plan_council else []
+    visited: set[tuple[str, str, int | None]] = set()
+    parts: list[str] = []
+    for raw_p, ln in raw_anchors:
+        text: str | None = None
+        rev_key = ""
+        p = ""
+        label = ""
+        if is_plan_council:
+            rp = policy.resolve_plan_path(raw_p, task["task_dir"])
+            kind = policy.classify_plan_artifact(rp, task["task_dir"])
+            if kind == "contract":
+                rel = rp[len(task["task_dir"].rstrip("/")) + 1:]
+                sp, serr = safe_task_file(repo, task["task_dir"], rel)
+                if not serr and sp is not None:
+                    p, text = rp, sp.read_text(encoding="utf-8", errors="replace")
+                    rev_key, label = f"contract:{task['task_dir']}", f"`{_single_line(rp)}` (task contract)"
+            elif kind == "repo" and git_has(repo, task["base_sha"], rp):
+                p, text = rp, git_text(repo, task["base_sha"], rp)
+                rev_key, label = f"base:{task['base_sha']}", f"`{_single_line(rp)}` @ base `{task['base_sha'][:12]}`"
+        else:
+            # P4 code council: findings authored in P2 (`mode == "plan"`) classify via P2 rules first so contract/non-repo
+            # references never fall through to same-named product files in candidate_tree; only `repo` anchors query candidate_tree.
+            if f.get("mode") == "plan":
+                rp = policy.resolve_plan_path(raw_p, task["task_dir"])
+                p_kind = policy.classify_plan_artifact(rp, task["task_dir"])
+                if p_kind == "contract":
+                    rel = rp[len(task["task_dir"].rstrip("/")) + 1:]
+                    sp, serr = safe_task_file(repo, task["task_dir"], rel)
+                    if not serr and sp is not None:
+                        p, text = rp, sp.read_text(encoding="utf-8", errors="replace")
+                        rev_key, label = f"contract:{task['task_dir']}", f"`{_single_line(rp)}` (frozen contract)"
+                    elif (f"contract:{task['task_dir']}", rp, ln) not in visited:
+                        visited.add((f"contract:{task['task_dir']}", rp, ln))
+                        parts.append(
+                            f"\n  - Anchor target: `{_single_line(rp)}` "
+                            f"(line {ln or 1}, task contract file absent — inspect `{_single_line(task['task_dir'])}/`)"
+                        )
+                        continue
+                elif p_kind == "repo":
+                    np = policy.norm_path(raw_p)
+                    if np and (not is_under_any(np, p4_dirs) or np in reg_paths) and git_has(repo, fp, np):
+                        p, text = np, git_text(repo, fp, np)
+                        rev_key, label = f"cand:{fp}", f"`{_single_line(np)}` @ candidate `{fp[:12]}`"
+            else:
+                np = policy.norm_path(raw_p)
+                if np and (not is_under_any(np, p4_dirs) or np in reg_paths) and git_has(repo, fp, np):
+                    p, text = np, git_text(repo, fp, np)
+                    rev_key, label = f"cand:{fp}", f"`{_single_line(np)}` @ candidate `{fp[:12]}`"
+        if text is None or not p or (rev_key, p, ln) in visited:
+            continue
+        visited.add((rev_key, p, ln))
+        lines = text.splitlines()
+        total = len(lines)
+        if total <= 1 or ln is None or ln < 1 or ln > total:
+            parts.append(f"\n  - Anchor target: {label} (line {ln or 1}, {total} line(s) total — read via inspect command above)")
+            continue
+        start, end = max(1, ln - 3), min(total, ln + 3)
+        prior = seen_lines.setdefault((rev_key, p), set())
+        cand_set = set(range(start, end + 1))
+        if len(prior | cand_set) >= total:
+            start = end = ln
+            cand_set = {ln}
+        if len(prior | cand_set) >= total:
+            parts.append(f"\n  - Anchor target: {label} (line {ln}, {total} line(s) total — read via inspect command above)")
+            continue
+        prior.update(cand_set)
+        snippet = "\n".join(f"    > {i}| {lines[i - 1][:200]}" for i in range(start, end + 1))
+        parts.append(f"\n  - Anchor excerpt ({label}, lines {start}-{end} of {total}):\n{snippet}")
+    return "".join(parts)
+
+def finding_line(
+    f: dict[str, Any], *, repo: Path | None = None, state: dict[str, Any] | None = None,
+    job: dict[str, Any] | None = None, seen_lines: dict[tuple[str, str], set[int]] | None = None,
+    is_required: bool = True,
+) -> str:
+    f_file, f_line = _single_line(f.get("file", "")), _single_line(f.get("line", ""))
+    loc = f"{f_file}:{f_line}" if f_line else f_file
+    cls_tok = _single_line(f.get("class", ""))
+    cls = f" `{cls_tok}`" if cls_tok else ""
+    fid, fmode, fsev = _single_line(f.get("id", "")), _single_line(f.get("mode", "")), _single_line(f.get("severity", ""))
+    head_prefix = f"- **{fid}**" if is_required else f"- Finding `{fid}`"
+    line = (f"{head_prefix} (`{fmode}`, `{fsev}`{cls}, `{loc}`): {_indent_lines(f.get('summary', ''))}\n"
+            f"  - Scenario: {_indent_lines(f.get('failure_scenario', ''))}")
+    if f.get("caller_of"):
+        line += f"\n  - Caller broken by changed file: `{_indent_lines(f['caller_of'])}`"
+    if f.get("evidence_ref"):
+        line += f"\n  - Evidence ref: `{_indent_lines(f['evidence_ref'])}`"
+    if f.get("fix"):
+        line += f"\n  - Preferred fix: {_indent_lines(f['fix'])}"
     if f.get("verify_by"):
-        line += f"\n  - **Verify by**: {f['verify_by']}"
+        line += f"\n  - **Verify by**: {_indent_lines(f['verify_by'])}"
     if f.get("close_evidence"):
-        line += f"\n  - Last still_open note: {f['close_evidence']}"
+        line += f"\n  - Last still_open note: {_indent_lines(f['close_evidence'])}"
     if proof := f.get("dispute_proof"):
-        parts = [f"`{c['path']}:{c['lines']}` (sha256 {c['sha256'][:12]}, from {c.get('source') or proof['source']['kind']} {str(c.get('rev') or proof['source']['rev'])[:12]}):\n"
+        parts = [f"`{_single_line(c['path'])}:{_single_line(c['lines'])}` (sha256 {c['sha256'][:12]}, from {_single_line(c.get('source') or proof['source']['kind'])} {str(c.get('rev') or proof['source']['rev'])[:12]}):\n"
                  + "\n".join(f"    > {x}" for x in c["excerpt"].splitlines()) for c in proof.get("cites") or []]
-        parts += [f"`{c['cmd']}` exited {c['rc']} on tree {c['tree_before'][:12]} (log `{c['log']}`)" for c in proof.get("checks") or []]
+        parts += [f"`{_single_line(c['cmd'])}` exited {c['rc']} on tree {c['tree_before'][:12]} (log `{_single_line(c['log'])}`)" for c in proof.get("checks") or []]
         line += "\n  - **Engine-verified dispute evidence**:\n" + "\n".join(f"    - {p}" for p in parts)
-        line += f"\n  - Implementer prose (unverified): {f.get('dispute_evidence') or proof.get('claim')}"
+        line += f"\n  - Implementer prose (unverified): {_indent_lines(f.get('dispute_evidence') or proof.get('claim'))}"
     elif f.get("dispute_evidence"):
-        line += f"\n  - **Implementer Dispute Evidence**: {f['dispute_evidence']}"
+        line += f"\n  - **Implementer Dispute Evidence**: {_indent_lines(f['dispute_evidence'])}"
+    elif repo is not None and state is not None and job is not None and job.get("mode") == "council":
+        line += council_anchor_excerpts(repo, state, job, f, seen_lines if seen_lines is not None else {})
     if f.get("repro"):
-        line += f"\n  - Reviewer repro (rendered only, never executed): {f['repro']}"
-    return line
+        line += f"\n  - Reviewer repro (rendered only, never executed): {_indent_lines(f['repro'])}"
+    return _guard_non_required_block(line, allow_first_line=is_required)
 
 def user_request_block(state: dict[str, Any]) -> str:
     ur = state.get("user_request") or {}
@@ -2849,29 +2975,70 @@ def acceptance_tests_block(repo: Path, state: dict[str, Any], job: dict[str, Any
             chunks.append(f"- `{f}` (sha256 `{sha12}`): exceeds inline cap; read directly from `{f}`.\n")
     return f"\n## {heading}\n" + "".join(chunks) if chunks else ""
 
+def rework_context_block(state: dict[str, Any], job: dict[str, Any]) -> str:
+    if not is_v4(state) or job.get("mode") != "code" or job.get("scope") not in ("delta", "regression_only"):
+        return ""
+    task = state["task"]
+    prod = [_single_line(p) for p in (task.get("product_diff") or [])]
+    prod_str = ", ".join(f"`{p}`" for p in prod) if prod else "none"
+    rows = [
+        f"- Full task product diff (`base..candidate`, {len(prod)} file(s)): {prod_str} "
+        f"(inspect full stat: `git diff --stat {task['base_sha']}^{{tree}} {job['fingerprint']}`)"
+    ]
+    if job.get("impact"):
+        rows.append("- Regression-check triggers: " + "; ".join(_single_line(x) for x in job["impact"]))
+    req_set = set(job.get("required_ids") or [])
+    peers = [
+        f for f in task["findings"]
+        if f.get("status") in ("open", "disputed", "recheck_failed", "deferred_to_p4") and f.get("id") not in req_set
+    ]
+    if peers:
+        rows.append("- Concurrent rework targets in other slots (context only — do NOT include in `dispositions`):")
+        for pf in peers:
+            pfile, pline = _single_line(pf.get("file", "")), _single_line(pf.get("line", ""))
+            ploc = f"{pfile}:{pline}" if pline else pfile
+            rows.append(
+                f"  - Peer target `{_single_line(pf.get('id', ''))}` "
+                f"(`{_single_line(pf.get('mode', 'code'))}`, `{_single_line(pf.get('severity', ''))}`, `{ploc}`): "
+                f"{_indent_lines(pf.get('summary', ''))}"
+            )
+    return _guard_non_required_block("\n## Rework & Impact Context\n" + "\n".join(rows) + "\n", allow_first_line=False)
+
 def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> dict[str, str]:
     task = state["task"]
-    out = {"{{decisions_block}}": "", "{{checklist_block}}": "", "{{inline_diff_block}}": "", "{{acceptance_tests_block}}": ""}
+    out = {
+        "{{decisions_block}}": "", "{{checklist_block}}": "", "{{inline_diff_block}}": "",
+        "{{acceptance_tests_block}}": "", "{{rework_context_block}}": "", "{{task_docs_note}}": "",
+    }
     if not is_v4(state):
         return out
+    if contract_mode(task) == "goal":
+        out["{{task_docs_note}}"] = " (goal-only mode: Clarified Goal below is the binding contract; no separate design.md)"
     paths = list(task.get("product_diff") or []) + [f"{task['task_dir']}/{n}" for n in policy.P2_CONTRACT_DOCS]
     base = base_ledger(repo, task)
-    fmt = lambda es: "\n".join(f"- **{e['id']}** `{e['kind']}` {json.dumps(e.get('match') or {}, ensure_ascii=False)}: {e['text']}" for e in es)  # noqa: E731
+    fmt = lambda es: "\n".join(f"- **{_single_line(e['id'])}** `{_single_line(e['kind'])}` {json.dumps(e.get('match') or {}, ensure_ascii=False)}: {_indent_lines(e['text'])}" for e in es)  # noqa: E731
     if rev2(state):
         binding = [e for e in base if ledger.is_settling(e)]
         context = [e for e in base + ledger.read(repo) if e not in binding]
         blocks = []
         if entries := ledger.relevant(binding, paths)[-20:]:
-            blocks.append(f"\n## Decision Ledger (binding at base `{task['base_sha'][:12]}`; do not re-raise settled items unless you set `\"reopens\": \"<DEC-id>\"` with new `evidence`)\n" + fmt(entries) + "\n")
+            blocks.append(_guard_non_required_block(
+                f"\n## Decision Ledger (binding at base `{task['base_sha'][:12]}`; do not re-raise settled items unless you set `\"reopens\": \"<DEC-id>\"` with new `evidence`)\n" + fmt(entries) + "\n"
+            ))
         if entries := ledger.relevant(list({e["id"]: e for e in context}.values()), paths)[-20:]:
-            blocks.append("\n## Ledger context (NOT binding; raise findings freely)\n" + fmt(entries) + "\n")
+            blocks.append(_guard_non_required_block("\n## Ledger context (NOT binding; raise findings freely)\n" + fmt(entries) + "\n"))
         out["{{decisions_block}}"] = "".join(blocks)
     elif entries := ledger.relevant(base + [e for e in ledger.read(repo) if e["kind"] == "do" and e not in base], paths)[-20:]:
-        out["{{decisions_block}}"] = "\n## Decision Ledger (binding; do not re-raise settled items unless you set `\"reopens\": \"<DEC-id>\"` with new `evidence`)\n" + fmt(entries) + "\n"
+        out["{{decisions_block}}"] = _guard_non_required_block(
+            "\n## Decision Ledger (binding; do not re-raise settled items unless you set `\"reopens\": \"<DEC-id>\"` with new `evidence`)\n" + fmt(entries) + "\n"
+        )
     if job["mode"] == "code" and job["scope"] == "full":
-        items = [f"- **{a['id']}** (advice, `{a.get('file', '')}`): {a['summary']}" for a in task.get("plan_advice") or []]
+        items = [f"  - Advice `{_single_line(a['id'])}` (`{_single_line(a.get('file', ''))}`): {_indent_lines(a.get('summary', ''))}" for a in task.get("plan_advice") or []]
         if items:
-            out["{{checklist_block}}"] = "\n## P2 Plan Advice Checklist (non-blocking unless the code actually violates the plan contract)\n" + "\n".join(items) + "\n"
+            out["{{checklist_block}}"] = _guard_non_required_block(
+                "\n## P2 Plan Advice Checklist (non-blocking unless the code actually violates the plan contract)\n" + "\n".join(items) + "\n"
+            )
+    out["{{rework_context_block}}"] = rework_context_block(state, job)
     diff_inlined = False
     if job["mode"] == "code" and job["scope"] != "recheck":
         excl = [f":(exclude){d}" for d in auth_dirs(state)]
@@ -2898,6 +3065,118 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
     out["{{acceptance_tests_block}}"] = acceptance_tests_block(repo, state, job, diff_inlined)
     return out
 
+def render_implementer_prompt(
+    repo: Path, state: dict[str, Any], action: str, *,
+    plan_items: list[dict[str, Any]] | None = None,
+    open_findings: list[dict[str, Any]] | None = None,
+    reason: str | None = None,
+) -> str:
+    task = state["task"]
+    tmpl = (PROMPTS_DIR / "implement.md").read_text(encoding="utf-8")
+    rev_md = run_cmd(["git", "show", f"{task['base_sha']}:REVIEW.md"], cwd=repo)
+    base_review = f"\n## Project REVIEW.md (frozen from base {task['base_sha'][:12]})\n{rev_md.stdout.strip()}\n" if rev_md.returncode == 0 and rev_md.stdout.strip() else ""
+    v4_blocks = render_v4_blocks(repo, state, {"mode": "implement", "scope": "implement", "required_ids": []})
+    acc = task.get("acceptance") or (task.get("acceptance_pre") or acceptance_spec(repo, task)[0])
+    gates = (task.get("manifest") or {}).get("gate") or []
+    gate_lines = [
+        "- Manifest gates: " + (", ".join(f"`{_single_line(g['name'])}` (`{_single_line(g['cmd'])}`)" for g in gates) if gates else "none configured at base_sha (gate=0/0)")
+    ]
+    acc_items = acc.get("items") or []
+    if acc_items:
+        acc_strs = [red_cmd(it) if it["kind"] == "red" else f"pass: {it['cmd']}" for it in acc_items]
+        gate_lines.append("- Frozen acceptance checks: " + "; ".join(f"`{_single_line(x)}`" for x in acc_strs))
+    red_files = sorted((acc.get("files") or {}).keys())
+    if red_files:
+        gate_lines.append("- Frozen `red:` test files (READ-ONLY — never edit): " + ", ".join(f"`{_single_line(p)}`" for p in red_files))
+    reg_chks = task.get("registered_checks") or []
+    if reg_chks:
+        gate_lines.append("- Registered monotonic `--check` commands: " + "; ".join(f"`{_single_line(c)}`" for c in reg_chks))
+    prot = protected_globs(task)
+    gate_lines.append("- Protected globs (require explicit human approval if touched): " + ", ".join(f"`{_single_line(g)}`" for g in prot))
+    preauth = preauth_globs(repo, state)
+    if preauth:
+        gate_lines.append("- Pre-authorized sensitive scope: " + ", ".join(f"`{_single_line(g)}`" for g in preauth))
+    sens = list(state.get("sensitive_globs") or [])
+    if sens:
+        gate_lines.append("- Sensitive globs (avoid touching outside declared scope): " + ", ".join(f"`{_single_line(g)}`" for g in sens))
+
+    work_rows: list[str] = []
+    if action == "IMPLEMENT":
+        phase_lbl = "IMPLEMENT (initial)"
+        for it in plan_items or []:
+            tag = "OBLIGATION (P4 will verify)" if it.get("obligation") else "ADVICE"
+            vby = f" | Verify by: `{_indent_lines(it['verify_by'])}`" if it.get("verify_by") else ""
+            fix_s = f" | Fix: {_indent_lines(it['fix'])}" if it.get("fix") else ""
+            work_rows.append(f"  - [{tag}] `{_single_line(it.get('id', ''))}` (`{_single_line(it.get('file', ''))}`): {_indent_lines(it.get('summary', ''))}{fix_s}{vby}")
+        if not work_rows:
+            work_rows.append("- Implement all requirements in the Clarified Goal and Task docs above, and verify against required gates/acceptance.")
+    else:
+        phase_lbl = f"REWORK (round {task['round']}, reason={reason})" if reason else f"REWORK (round {task['round'] + 1})"
+        if reason == "GATE_REJECTED_REWORK":
+            _, har, _, sup = unapproved_gate_items(task)
+            if har:
+                work_rows.append("- Unapproved harness drift to revert/clean on candidate `" + str(task.get("candidate_tree") or "")[:12] + "`: "
+                                 + ", ".join(f"`{_single_line(d['path'])}`" for d in har))
+            if sup:
+                work_rows.append("- Unapproved suppression/slop hits to remove on candidate `" + str(task.get("candidate_tree") or "")[:12] + "`: "
+                                 + ", ".join(f"`{_single_line(h['file'])}` (+{h['net']} `{_single_line(h['token'])}` lines {h['lines']})" for h in sup))
+        for f in open_findings or []:
+            work_rows.append(finding_line(f, is_required=False))
+        if not work_rows:
+            work_rows.append("- Resolve the rejected gate/check issues on the working tree and verify all required checks.")
+
+    for k, val in {
+        "{{implement_phase}}": phase_lbl,
+        "{{task_dir}}": task["task_dir"],
+        "{{task_docs_note}}": v4_blocks["{{task_docs_note}}"],
+        "{{base_sha}}": task["base_sha"],
+        "{{user_request_block}}": user_request_block(state) if rev2(state) else "",
+        "{{base_review_md_block}}": base_review,
+        "{{decisions_block}}": v4_blocks["{{decisions_block}}"],
+        "{{gates_and_boundaries_block}}": _guard_non_required_block("\n".join(gate_lines)),
+        "{{work_items_block}}": _guard_non_required_block("\n".join(work_rows)),
+    }.items():
+        tmpl = tmpl.replace(k, val)
+    return tmpl
+
+def mint_implementer_prompt(
+    repo: Path, state: dict[str, Any], action: str, *,
+    plan_items: list[dict[str, Any]] | None = None,
+    open_findings: list[dict[str, Any]] | None = None,
+    reason: str | None = None,
+) -> dict[str, str]:
+    task = state["task"]
+    tuid = task["task_uid"]
+    shared_jdir = rt_dir(repo) / state["run_id"] / tuid / "jobs"
+    shared_jdir.mkdir(parents=True, exist_ok=True)
+    if is_native_layout(state):
+        assert_view_ready(repo)
+        pub_jdir = safe_view_path(repo, state["run_id"], tuid, "jobs")
+        pub_jdir.mkdir(parents=True, exist_ok=True)
+    else:
+        pub_jdir = shared_jdir
+    if action == "IMPLEMENT":
+        fp_raw = state_plan_fp(repo, state) if task.get("needs_p2") else task["base_sha"]
+        fp12 = fp_raw.split("-", 1)[-1][:12]
+        fname = f"{tuid}-implement.prompt.md"
+        req_id = f"dev-loop:{state['run_id']}:{tuid}-implement-{fp12}"
+    elif reason == "GATE_REJECTED_REWORK":
+        cand12 = str(task.get("candidate_tree") or "none")[:12]
+        stem = f"{tuid}-rework-r{task['round']}-gate-{cand12}"
+        fname = f"{stem}.prompt.md"
+        req_id = f"dev-loop:{state['run_id']}:{stem}"
+    else:
+        cand12 = str(task.get("candidate_tree") or "none")[:12]
+        stem = f"{tuid}-rework-r{task['round'] + 1}-{cand12}"
+        fname = f"{stem}.prompt.md"
+        req_id = f"dev-loop:{state['run_id']}:{stem}"
+    pp = safe_view_path(repo, state["run_id"], tuid, "jobs", fname) if is_native_layout(state) else (pub_jdir / fname)
+    prompt_text = render_implementer_prompt(repo, state, action, plan_items=plan_items, open_findings=open_findings, reason=reason)
+    atomic_write(pp, prompt_text)
+    if pub_jdir != shared_jdir:
+        atomic_write(shared_jdir / fname, prompt_text)
+    return {"prompt_path": str(pp), "client_request_id": req_id}
+
 def render_job_prompt(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> str:
     task, fam = state["task"], state["roles"][job["slot"]]["family"]
     tmpl = (PROMPTS_DIR / {"plan": "plan-review.md", "council": "council.md"}.get(job["mode"], "review.md")).read_text(encoding="utf-8")
@@ -2906,7 +3185,11 @@ def render_job_prompt(repo: Path, state: dict[str, Any], job: dict[str, Any]) ->
     base_review = f"\n## Project REVIEW.md (frozen from base {task['base_sha'][:12]})\n{rev_md.stdout.strip()}\n" if rev_md.returncode == 0 and rev_md.stdout.strip() else ""
 
     by_id = {f["id"]: f for f in task["findings"]}
-    req_lines = [finding_line(by_id[fid]) for fid in job["required_ids"] if fid in by_id]
+    seen_council_lines: dict[tuple[str, str], set[int]] = {}
+    req_lines = [
+        finding_line(by_id[fid], repo=repo, state=state, job=job, seen_lines=seen_council_lines, is_required=True)
+        for fid in job["required_ids"] if fid in by_id
+    ]
 
     rev = rev2(state)
     drift = (
@@ -2916,7 +3199,11 @@ def render_job_prompt(repo: Path, state: dict[str, Any], job: dict[str, Any]) ->
 
     diff_cmd = ""
     if job["mode"] == "council":
-        diff_cmd = f"git show {job['fingerprint']}:<path>" if not job["fingerprint"].startswith("plan") else f"read `{task['task_dir']}/` plan docs"
+        diff_cmd = (
+            f"git show {job['fingerprint']}:<path>` | `git diff --no-renames --no-ext-diff --no-textconv {task['base_sha']}^{{tree}} {job['fingerprint']} -- <path>"
+            if not job["fingerprint"].startswith("plan")
+            else f"read `{task['task_dir']}/` contract docs and `git show {task['base_sha']}:<path>"
+        )
     if job["mode"] == "code":
         excl = " ".join(shlex.quote(f":(exclude){d}") for d in auth_dirs(state))
         diff_cmd = (
@@ -3560,6 +3847,21 @@ def preauth_globs(repo: Path, state: dict[str, Any]) -> list[str]:
 
 GATE_DRIFT_GATES = ("TIER2_HARNESS_DRIFT", "TIER2_SUPPRESSION", "TIER2_SUPPRESSION_AND_HARNESS")
 
+def unapproved_gate_items(task: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]], str | None, list[dict[str, Any]]]:
+    har = task.get("harness") or {}
+    sup = task.get("suppression") or {}
+    ap = task.get("approvals") or {}
+    hd = har.get("digest")
+    sd = sup.get("digest")
+    need_har = bool(hd) and f"harness:{hd}" not in ap
+    need_sup = bool(sd) and f"suppress:{sd}" not in ap
+    return (
+        hd if need_har else None,
+        list(har.get("drift") or []) if need_har else [],
+        sd if need_sup else None,
+        list(sup.get("hits") or []) if need_sup else [],
+    )
+
 def gate_drift_decision(state: dict[str, Any]) -> tuple[dict[str, Any], int] | None:
     if not rev2(state):
         return None
@@ -3569,10 +3871,8 @@ def gate_drift_decision(state: dict[str, Any]) -> tuple[dict[str, Any], int] | N
         return None
     har = task.get("harness") or {}
     sup = task.get("suppression") or {}
-    hd = har.get("digest")
-    sd = sup.get("digest")
-    need_har = bool(hd) and f"harness:{hd}" not in task["approvals"]
-    need_sup = bool(sd) and f"suppress:{sd}" not in task["approvals"]
+    hd, har_drift, sd, sup_hits = unapproved_gate_items(task)
+    need_har, need_sup = bool(hd), bool(sd)
     if not (need_har or need_sup):
         return None
     approve_ts: list[str] = []
@@ -3580,12 +3880,12 @@ def gate_drift_decision(state: dict[str, Any]) -> tuple[dict[str, Any], int] | N
     extra: dict[str, Any] = {"candidate_tree": cand}
     if need_har:
         approve_ts.append(f"harness:{hd}")
-        what_h = [x["path"] for x in har.get("drift") or []]
+        what_h = [x["path"] for x in har_drift]
         reasons.append(f"Lint/test harness differs from base (config, gate scripts, red-test harness or pytest environment): {what_h}")
         extra["harness"] = har
     if need_sup:
         approve_ts.append(f"suppress:{sd}")
-        what_s = [f"{h['file']}: +{h['net']} {h['token']}" for h in sup.get("hits") or []]
+        what_s = [f"{h['file']}: +{h['net']} {h['token']}" for h in sup_hits]
         reasons.append(f"New suppression, silent-except, excuse or test-weakening markers not allow-listed by the base manifest: {what_s}")
         extra["suppression"] = sup
     gate = (
@@ -4070,15 +4370,18 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             plan_items = [{k: a.get(k) for k in ("id", "file", "summary", "fix", "reason")} for a in task.get("plan_advice") or []]
             plan_items += [{"id": f["id"], "file": f["file"], "summary": f["summary"], "verify_by": f.get("verify_by"), "obligation": True}
                            for f in task["findings"] if f["status"] == "deferred_to_p4"]
+        imp_extra: dict[str, str] = {}
         if state["implementer_mode"] == "delegate" and not peek:
             stop, code, _ = gate_or_sleep(repo, state, ["implementer", "orchestrator"], "Quota floor before delegated P3 implementation")
             if stop:
                 return stop, code or EXIT_HALT
+            if v4:
+                imp_extra = mint_implementer_prompt(repo, state, "IMPLEMENT", plan_items=plan_items)
             save_state(repo, state)
         return {"status": "OK", "action": "IMPLEMENT", "run_id": run_id, "task_dir": task["task_dir"],
                 "task_ref": task_ref(task), "finish_mode": finish_mode(task),
                 "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"],
-                "plan_findings_to_address": plan_items}, EXIT_OK
+                "plan_findings_to_address": plan_items, **imp_extra}, EXIT_OK
 
     # P4 Code review
     cand = task["candidate_tree"]
@@ -4087,16 +4390,21 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
     if rev2(state) and task.get("free_rework_from") == cand:
         if stop := work_deadline_halt(state):
             return stop
+        open_gate_f = [f for f in task["findings"] if f["status"] == "open"]
+        gate_rw_extra: dict[str, str] = {}
         if state["implementer_mode"] == "delegate" and not peek:
             stop, code, _ = gate_or_sleep(repo, state, ["implementer", "orchestrator"], "Quota floor before gate-rejected rework")
             if stop:
                 return stop, code or EXIT_HALT
+            if v4:
+                gate_rw_extra = mint_implementer_prompt(repo, state, "REWORK", open_findings=open_gate_f, reason="GATE_REJECTED_REWORK")
             save_state(repo, state)
         return {
             "status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"],
             "reason": "GATE_REJECTED_REWORK",
-            "open_findings": [f for f in task["findings"] if f["status"] == "open"],
+            "open_findings": open_gate_f,
             "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"],
+            **gate_rw_extra,
         }, EXIT_OK
     if rev2(state) and (gd := gate_drift_decision(state)) is not None:
         return gd
@@ -4190,13 +4498,16 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             return stop_with_evidence(repo, state, open_f, "max_rounds_with_non_blocker_residuals")
         if stop := work_deadline_halt(state):
             return stop
+        rw_extra: dict[str, str] = {}
         if state["implementer_mode"] == "delegate" and not peek:
             stop, code, _ = gate_or_sleep(repo, state, ["implementer", "orchestrator"], f"Quota floor before R{task['round'] + 1} rework")
             if stop:
                 return stop, code or EXIT_HALT
+            if v4:
+                rw_extra = mint_implementer_prompt(repo, state, "REWORK", open_findings=open_f)
             save_state(repo, state)
         return {"status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"], "open_findings": open_f,
-                "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"]}, EXIT_OK
+                "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"], **rw_extra}, EXIT_OK
 
     if rev2(state):
         if live := [f for f in task["findings"] if f["status"] in kernel.LIVE]:  # catch-all: e.g. an undispatched deferred_to_p4
@@ -5059,10 +5370,10 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         for cmd in checks if not rev2(state) else []:
             t0 = time.monotonic()
             try:
-                r = run_cmd(["sh", "-c", cmd], cwd=repo, timeout=600)
+                r = run_cmd(["sh", "-c", cmd], cwd=repo, timeout=CHECK_TIMEOUT_S)
                 rc, out, er = r.returncode, r.stdout, r.stderr
             except subprocess.TimeoutExpired:
-                rc, out, er = 124, "", "Timed out after 600s"
+                rc, out, er = 124, "", f"Timed out after {CHECK_TIMEOUT_S}s"
             dur = round(time.monotonic() - t0, 2)
             results.append({"cmd": cmd, "exit_code": rc, "duration_s": dur})
             chunks.append(f"$ {cmd} (rc={rc}, {dur}s)\n{out}\n{er}\n")

@@ -7,13 +7,11 @@ The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `
 A finding blocks only when ALL hold:
 1. `class` is `irreversible` (data loss, destructive migration, no rollback, broken security boundary), `contract_conflict` (contradicts existing interfaces, callers, or base `.trellis/spec/` invariants), or `untestable_acceptance` (an acceptance criterion with no concrete check command or verifiable E2E step) — or `severity` is `Blocker`.
 2. `file` or `evidence_ref` (`path:line`) points to this task's contract docs, a file that exists at `{{base_sha}}`, or a line of the Clarified Goal below as `user_request:<line>`. Never cite sibling or parent task dirs (`.trellis/tasks/*`, `.devloop/tasks/*`, `.devloop/.runtime/*`).
-   A plan that drops or contradicts a requirement in the Clarified Goal below is a `contract_conflict` with `evidence_ref: "user_request:<line>"`; it blocks in every round, also outside the R2 delta.
+   A plan that drops or contradicts a `Goal:` / `Req:` / `Constraint:` clause in the Clarified Goal below is a `contract_conflict` with `evidence_ref: "user_request:<line>"`; it blocks in every round, also outside the R2 delta. Lines prefixed `Non-goal:` in the Clarified Goal below are explicit scope exclusions—honor every `Non-goal:` exclusion and never raise blocking findings demanding excluded scope.
 3. `failure_scenario` states what concretely fails in implementation or production.
 4. In `delta`, a NEW non-`irreversible` finding additionally needs `class` `contract_conflict` (or `Blocker`) and an anchor on a line changed since R1 (±2 lines), unless it is a `contract_conflict` anchored on `user_request:<line>`. `irreversible` risks block wherever they are found.
 
 An `untestable_acceptance` finding MUST carry `verify_by` (the command or concrete P4 check that would prove it).
-
-After `delta`, open findings are resolved, never re-litigated in a loop: an `untestable_acceptance` (non-Blocker) with `verify_by` becomes a binding P4 obligation (`verify_by` is shown to code reviewers, never executed); a Blocker, `irreversible` or `contract_conflict` finding is never deferred: it goes to a cross-model council once, then to a human decision; anything else goes straight to a human decision.
 
 **Acceptance syntax** the engine executes (in `prd.md`): a fenced ```` ```acceptance ```` block with `red: <pytest nodeid>...` lines (each `path::test`, must FAIL by assertion or missing repo target symbol at base and pass on the candidate) and `pass: <shell command>` lines (must exit 0 on the candidate). High-risk tasks require one. Missing, vacuous, or unverifiable acceptance is `untestable_acceptance`.
 
@@ -22,7 +20,7 @@ Everything else (test-plan detail, prose, style, process, speculative risks) is 
 **Task size**: if independently verifiable subsystems are bundled and unlikely to converge within {{max_rounds}} code review rounds, do NOT file findings against parent docs. Return a `split` recommendation of 2-3 slices, each with its own acceptance criteria.
 {{taste_block}}
 ## Frozen Task & Base Contract
-- Task dir: `{{task_dir}}` (inspect `prd.md`, `design.md`, `implement.md`, `implement.jsonl`, `check.jsonl` against the real codebase at `{{base_sha}}`).
+- Task dir: `{{task_dir}}`{{task_docs_note}} (inspect `prd.md`, `design.md`, `implement.md`, `implement.jsonl`, `check.jsonl` against the real codebase at `{{base_sha}}`).
 - Read pre-existing specs from base via `git show {{base_sha}}:<path>`.
 {{user_request_block}}{{base_review_md_block}}{{decisions_block}}
 ## Job & Plan Snapshot Under Review
