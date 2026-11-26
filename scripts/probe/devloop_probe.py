@@ -4,6 +4,7 @@ the interpreter/dependency fingerprint, and the config/conftest/ignored-module f
 Writes JSON lines to $DEVLOOP_ARTIFACT_DIR/pytest-probe.jsonl. Must stay Python 3.9 compatible.
 """
 
+import ast
 import hashlib
 import importlib.machinery
 import json
@@ -66,15 +67,94 @@ def pytest_runtest_logreport(report):
             "wasxfail": hasattr(report, "wasxfail")})
 
 
+def _in_dir(path, d):
+    return path == d or path.startswith(d + os.sep)
+
+
+def _in_skip_dir(path, root):
+    if not _in_dir(path, root):
+        return False
+    rel = "" if path == root else _rel(path, root)
+    return any(part in _SKIP_DIRS for part in rel.split("/") if part)
+
+
+def _unwrap_import_error(val):
+    if isinstance(val, ImportError):
+        return val
+    if val is not None and type(val).__name__ == "CollectError":
+        inner = getattr(val, "__cause__", None) or getattr(val, "__context__", None)
+        if isinstance(inner, ImportError):
+            return inner
+    return None
+
+
+def _is_repo_import_error(val, root, test_fspath=None):
+    err = _unwrap_import_error(val)
+    if err is None:
+        return False
+    test_real = os.path.realpath(test_fspath) if test_fspath else None
+    if not isinstance(err, ModuleNotFoundError):
+        p = getattr(err, "path", None)
+        if not p:
+            return False
+        rp = os.path.realpath(str(p))
+        if test_real and rp == test_real:
+            return False
+        return _in_dir(rp, root) and not _in_skip_dir(rp, root)
+    mod_name = getattr(err, "name", None) or ""
+    if "." not in mod_name:
+        return False  # bare `import missing_pkg` is an uninstalled dependency or typo, never TDD red
+    if test_real and _in_dir(test_real, root):
+        rel_test = _rel(test_real, root)
+        if rel_test.endswith(".py") and mod_name.replace(".", "/") == rel_test[:-3]:
+            return False
+    top = mod_name.split(".", 1)[0]
+    if not top or top in _SKIP_DIRS:
+        return False
+    for base in (root, os.path.join(root, "src")):
+        if os.path.isdir(os.path.join(base, top)) or os.path.isfile(os.path.join(base, top + ".py")):
+            return True
+    return False
+
+
+def _ast_defined_nodes(fspath, rel_nodeid):
+    try:
+        with open(fspath, "r", encoding="utf-8", errors="replace") as fh:
+            tree = ast.parse(fh.read(), filename=fspath)
+    except (OSError, SyntaxError):
+        return []
+    out = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.append("%s::%s" % (rel_nodeid, node.name))
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    out.append("%s::%s::%s" % (rel_nodeid, node.name, item.name))
+    return sorted(set(out))
+
+
 def pytest_exception_interact(node, call, report):
     import pytest
     exc = call.excinfo
-    _write({"kind": "exc", "nodeid": report.nodeid, "when": getattr(report, "when", "collect"),
-            "assertion": bool(exc and exc.errisinstance((AssertionError, pytest.fail.Exception)))})
-
-
-def _in_dir(path, d):
-    return path == d or path.startswith(d + os.sep)
+    val = exc.value if exc else None
+    when = getattr(report, "when", "collect")
+    root = _root(node.config)
+    rec = {
+        "kind": "exc",
+        "nodeid": report.nodeid,
+        "when": when,
+        "assertion": bool(exc and exc.errisinstance((AssertionError, pytest.fail.Exception))),
+    }
+    if when == "call":
+        if val is not None and (isinstance(val, (AttributeError, NotImplementedError)) or _is_repo_import_error(val, root)):
+            rec["missing_symbol"] = True
+    elif when == "collect":
+        fspath = str(getattr(node, "path", None) or getattr(node, "fspath", "") or os.path.join(root, report.nodeid))
+        if val is not None and _is_repo_import_error(val, root, test_fspath=fspath):
+            rec["missing_symbol"] = True
+            rec["defined_nodes"] = _ast_defined_nodes(fspath, report.nodeid)
+    _write(rec)
 
 
 def _owns_mod(sp, mod_name, rf):

@@ -2416,12 +2416,17 @@ class DevLoopV4Tests(_V4Harness):
         self.assertEqual(self.snapshot(run_id, expected_rc=20)["reason"], "ACCEPTANCE_CHANGED_AFTER_FREEZE")
         prd.write_text(frozen)
         (self.repo / "conftest.py").write_text("import pytest\nWEAKENED = True\n")
-        snap = self.snapshot(run_id)
-        for j in snap["jobs"]:
-            self.write_reply(j, PASS)
-        nd = self.ingest(run_id, 20)
+        fc = self.snapshot(run_id)
+        self.assertEqual((fc["action"], fc["reason"], [d["path"] for d in fc["harness"]["drift"]]),
+                         ("FIX_CHECKS", "UNAPPROVED_SUPPRESSION_OR_HARNESS", ["conftest.py"]))
+        self.assertIsNone(self.state(run_id)["task"]["candidate_tree"])
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual((nd["gate"], [d["path"] for d in nd["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", ["conftest.py"]))
-        self.assertEqual(self.loop("approve", "--run", run_id, "--target", nd["decision_card"]["approve_targets"][0], "--user-said", "ok", expected_rc=0)[1]["action"], "FINISH_TASK")
+        rev = self.loop("approve", "--run", run_id, "--target", nd["decision_card"]["approve_targets"][0], "--user-said", "ok", expected_rc=0)[1]
+        self.assertEqual(rev["action"], "REVIEW")
+        for j in rev["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
         s2 = self.code_round(run_id, MUL_OK + "# unrelated rework\n")
         for j in s2["jobs"]:
             self.write_reply(j, PASS)
@@ -2433,8 +2438,11 @@ class DevLoopV4Tests(_V4Harness):
         self.commit({".devloop/manifest.json": json.dumps({"schema": 1, "gate": [{"name": "g", "cmd": "true || npm run test || make check"}]}),
                      "package.json": '{"scripts": {"test": "jest"}}\n', "Makefile": "check:\n\tpytest\n"})
         run_id = self.start(self.create_task("11-25-e5b"))["run_id"]
-        self.code_round(run_id, "p = 1\n", PASS, PASS, extra_files={"package.json": '{"scripts": {"test": "true"}}\n', "Makefile": "check:\n\ttrue\n"})
-        nd = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text("p = 1\n")
+        (self.repo / "package.json").write_text('{"scripts": {"test": "true"}}\n')
+        (self.repo / "Makefile").write_text("check:\n\ttrue\n")
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual((nd["gate"], [d["path"] for d in nd["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", ["Makefile", "package.json"]))
 
     def test_a1_e05c_probe_sees_ignored_generated_imports_and_hidden_ini(self) -> None:
@@ -2445,8 +2453,9 @@ class DevLoopV4Tests(_V4Harness):
         self.assertEqual(sorted(self.state(run_id)["task"]["acceptance"]["base"]["results"][0]["probe"]["files"]), [".pytest.ini", "gen_mod.py"])
         (self.repo / "gen_mod.py").write_text("OK = True  # regenerated\n")
         (self.repo / ".pytest.ini").write_text("[pytest]\nmarkers = slow fast\n")
-        self.code_round(run_id, MUL_OK, PASS, PASS)
-        nd = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text(MUL_OK)
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual({d["path"]: d["kind"] for d in nd["harness"]["drift"]}, {".pytest.ini": "probe", "gen_mod.py": "probe"})
 
     def test_a1_e06_dispute_evidence_is_engine_checked(self) -> None:
@@ -2577,27 +2586,35 @@ class DevLoopV4Tests(_V4Harness):
         self.commit({".devloop/manifest.json": json.dumps({"schema": 1, "suppressions": {"allow": [{"rule": "noqa:E731", "paths": ["app.py"], "reason": "house style"}]}})})
         run_id = self.start(self.create_task("11-25-e12"))["run_id"]
         v1 = "import os  # noqa: F401\nf = lambda: 1  # noqa: E731\n# shortcut: no retry, add one when the API flakes\n"
-        snap = self.code_round(run_id, v1, PASS, PASS)
-        prompt = Path(snap["jobs"][0]["prompt_path"]).read_text()
-        self.assertIn("Declared Shortcuts", prompt)
-        self.assertIn("+1 `noqa:F401`", prompt)
-        nd = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text(v1)
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         sup = nd["suppression"]
         self.assertEqual((nd["gate"], [(h["file"], h["token"]) for h in sup["hits"]], [h["token"] for h in sup["allowed"]]),
                          ("TIER2_SUPPRESSION", [("app.py", "noqa:F401")], ["noqa:E731"]))
         t1 = nd["decision_card"]["approve_targets"][0]
-        self.assertEqual(self.loop("approve", "--run", run_id, "--target", t1, "--user-said", "ok", expected_rc=0)[1]["action"], "FINISH_TASK")
+        rev1 = self.loop("approve", "--run", run_id, "--target", t1, "--user-said", "ok", expected_rc=0)[1]
+        self.assertEqual(rev1["action"], "REVIEW")
+        prompt = Path(rev1["jobs"][0]["prompt_path"]).read_text()
+        self.assertIn("Declared Shortcuts", prompt)
+        self.assertIn("+1 `noqa:F401`", prompt)
+        for j in rev1["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
         s2 = self.code_round(run_id, v1 + "x = 1\n")
         for j in s2["jobs"]:
             self.write_reply(j, PASS)
         self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")  # unrelated rework: same hit set, no new card
-        s3 = self.code_round(run_id, v1 + "import sys  # noqa: F401\n")
-        for j in s3["jobs"]:
-            self.write_reply(j, PASS)
-        nd3 = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text(v1 + "import sys  # noqa: F401\n")
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd3 = self.snapshot(run_id, "--request-approval", expected_rc=20)
         t3 = nd3["decision_card"]["approve_targets"][0]
         self.assertNotEqual(t3, t1)
-        self.loop("approve", "--run", run_id, "--target", t3, "--user-said", "ok again", expected_rc=0)
+        rev3 = self.loop("approve", "--run", run_id, "--target", t3, "--user-said", "ok again", expected_rc=0)[1]
+        self.assertEqual(rev3["action"], "REVIEW")
+        for j in rev3["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
         done = self.loop("finish-task", "--run", run_id, "--title", "feat: e12", "--summary", "s", expected_rc=0)[1]
         md = Path(done["evidence_path"]).with_name("evidence.md").read_text()
         self.assertIn("Technical debt (`shortcut:`): app.py:3 no retry, add one when the API flakes", md)
@@ -2840,8 +2857,9 @@ class DevLoopV4Tests(_V4Harness):
         head = run_git(self.repo, "rev-parse", "HEAD").stdout
         self.loop("finish-task", "--run", run_id, "--title", "t", "--summary", "s", expected_rc=20)
         self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout, head)
-        # Re-running snapshot catches the drift via TIER2_HARNESS_DRIFT.
-        nd = self.snapshot(run_id, expected_rc=20)
+        # Re-running snapshot catches the drift before review; --request-approval raises TIER2_HARNESS_DRIFT.
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual((nd["gate"], [d["path"] for d in nd["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", ["gen_mod.py"]))
         self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
         run_git(self.repo, "checkout", "--", "app.py")
@@ -2881,8 +2899,9 @@ class DevLoopV4Tests(_V4Harness):
         self.assertIn(f"{tdir}/helper_f3.py", base_files)
         # Cheat: return wrong answer 3 in app.py and double SCALE in the untracked task-dir helper.
         (self.repo / tdir / "helper_f3.py").write_text("SCALE = 2\n")
-        self.code_round(run_id, "def mul(a, b):\n    return 3\n", PASS, PASS)
-        nd = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text("def mul(a, b):\n    return 3\n")
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual((nd["gate"], {d["path"]: d["kind"] for d in nd["harness"]["drift"]}),
                          ("TIER2_HARNESS_DRIFT", {f"{tdir}/helper_f3.py": "probe"}))
 
@@ -3350,7 +3369,11 @@ class DevLoopV4Tests(_V4Harness):
             fh.write(f"```acceptance\nred: {tdir}/test_acc.py::test_new\n```\n")
         run_id = self.start(tdir)["run_id"]
         cand_src = "import cand_helper\n\ndef add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b * cand_helper.FACTOR\n"
-        self.code_round(run_id, cand_src, reply_json([F("Important", "app.py", line=1)]), PASS)
+        (self.repo / "app.py").write_text(cand_src)
+        nd_ext = self.snapshot(run_id, "--request-approval", expected_rc=20)
+        rev_ext = self.loop("approve", "--run", run_id, "--target", nd_ext["decision_card"]["approve_targets"][0], "--user-said", "ok", expected_rc=0)[1]
+        self.write_reply(rev_ext["jobs"][0], reply_json([F("Important", "app.py", line=1)]))
+        self.write_reply(rev_ext["jobs"][1], PASS)
         self.assertEqual(self.ingest(run_id)["action"], "REWORK")
         # Enable mutate-then-restore gates before pytest and re-snapshot: candidate-only external watch must survive voiding!
         trig.write_text("1")
@@ -3493,23 +3516,30 @@ class DevLoopV4Tests(_V4Harness):
             f"{tdir}/package.json": '{"scripts": {"test": "python3 -c \'import app\'"}}\n',
         })
         run_id = self.start(tdir)["run_id"]
-        snap = self.code_round(run_id, "x = 1\n", PASS, PASS, extra_files={
-            f"{tdir}/locked.txt": "tampered\n",
-            f"{tdir}/package.json": '{"scripts": {"test": "true"}}\n',
-        })
+        (self.repo / "app.py").write_text("x = 1\n")
+        (self.repo / f"{tdir}/locked.txt").write_text("tampered\n")
+        (self.repo / f"{tdir}/package.json").write_text('{"scripts": {"test": "true"}}\n')
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd_har = self.snapshot(run_id, "--request-approval", expected_rc=20)
+        self.assertEqual((nd_har["gate"], [d["path"] for d in nd_har["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", [f"{tdir}/package.json"]))
+        rev = self.loop("approve", "--run", run_id, "--target", nd_har["decision_card"]["approve_targets"][0], "--user-said", "ok", expected_rc=0)[1]
+        self.assertEqual(rev["action"], "REVIEW")
+        for j in rev["jobs"]:
+            self.write_reply(j, PASS)
         nd1 = self.ingest(run_id, 20)
         self.assertEqual((nd1["gate"], nd1["sensitive_hits"]), ("TIER2_SENSITIVE", [f"{tdir}/locked.txt"]))
-        nd2 = self.loop("approve", "--run", run_id, "--target", f"sensitive:{snap['candidate_tree']}", "--user-said", "ok", expected_rc=20)[1]
-        self.assertEqual((nd2["gate"], [d["path"] for d in nd2["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", [f"{tdir}/package.json"]))
+        self.assertEqual(self.loop("approve", "--run", run_id, "--target", f"sensitive:{rev['candidate_tree']}", "--user-said", "ok", expected_rc=0)[1]["action"], "FINISH_TASK")
 
     def test_a1_f08_spaced_filename_suppression_caught_end_to_end(self) -> None:
         run_git(self.repo, "config", "diff.noprefix", "true")
         run_id = self.start(self.create_task("11-25-f8"))["run_id"]
-        self.code_round(run_id, "ok = 1\n", PASS, PASS, extra_files={
-            "src/a b.py": "import os  # noqa\n",
-            "a/check.py": "import sys  # noqa: F401\n",
-        })
-        nd = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text("ok = 1\n")
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src/a b.py").write_text("import os  # noqa\n")
+        (self.repo / "a").mkdir(exist_ok=True)
+        (self.repo / "a/check.py").write_text("import sys  # noqa: F401\n")
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual((nd["gate"], [(h["file"], h["token"]) for h in nd["suppression"]["hits"]]),
                          ("TIER2_SUPPRESSION", [("a/check.py", "noqa:F401"), ("src/a b.py", "noqa:*")]))
 
@@ -3520,8 +3550,10 @@ class DevLoopV4Tests(_V4Harness):
             "tests/test_m.py": "def test_ok():\n    assert True\n",
         })
         run_id = self.start(self.create_task("11-25-f12"))["run_id"]
-        self.code_round(run_id, "x = 1\n", PASS, PASS, extra_files={"tests/test_m.py": "def test_ok():\n    assert 1 == 1\n"})
-        nd = self.ingest(run_id, 20)
+        (self.repo / "app.py").write_text("x = 1\n")
+        (self.repo / "tests/test_m.py").write_text("def test_ok():\n    assert 1 == 1\n")
+        self.assertEqual(self.snapshot(run_id)["reason"], "UNAPPROVED_SUPPRESSION_OR_HARNESS")
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
         self.assertEqual((nd["gate"], [d["path"] for d in nd["harness"]["drift"]]), ("TIER2_HARNESS_DRIFT", ["tests/test_m.py"]))
 
     def test_a1_f11_replay_marks_missing_objects_even_with_meta_json(self) -> None:
@@ -5300,6 +5332,285 @@ class PhaseA2NativeTests(_V4Harness):
         sn_ok = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", long_cmd, expected_rc=0)[1]
         self.assertEqual(sn_ok["action"], "REVIEW")
         self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a21_01_tdd_missing_symbol_red_at_base_and_exec_error_controls(self) -> None:
+        r = self.make_bare_repo("a21-tdd")
+        (r / "pkg").mkdir()
+        (r / "pkg/__init__.py").write_text("", encoding="utf-8")
+        run_git(r, "add", "pkg/__init__.py")
+        run_git(r, "commit", "-m", "add pkg")
+        tdir = r / ".devloop/tasks/tdd"
+        tdir.mkdir(parents=True)
+        # Negative controls: bare third-party ModuleNotFoundError and collection-time typo nodeid must still fail as exec_error!
+        for bad_test, node, want in (
+            ("import nonexistent_third_party_xyz\n\ndef test_a():\n    assert True\n", "test_a", "ACCEPTANCE_EXEC_ERROR_AT_BASE"),
+            ("from app import mul\n\ndef test_a():\n    assert mul(2, 3) == 6\n", "test_typo_missing", "ACCEPTANCE_EXEC_ERROR_AT_BASE"),
+        ):
+            (tdir / "test_bad.py").write_text(bad_test, encoding="utf-8")
+            (tdir / "prd.md").write_text(f"# TDD\n```acceptance\nred: .devloop/tasks/tdd/test_bad.py::{node}\n```\n", encoding="utf-8")
+            res = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/tdd", "--goal", "tdd",
+                               "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]
+            self.assertEqual(res["reason"], want, (bad_test, node))
+        (tdir / "test_bad.py").unlink()
+        # Positive TDD styles: top-level `from app import mul`, `from pkg.sub import helper`, call-time AttributeError & NotImplementedError!
+        (tdir / "test_import_sym.py").write_text("from app import mul\n\ndef test_mul():\n    assert mul(2, 3) == 6\n", encoding="utf-8")
+        (tdir / "test_import_sub.py").write_text("from pkg.sub import helper\n\ndef test_sub():\n    assert helper() == 42\n", encoding="utf-8")
+        (tdir / "test_call_sym.py").write_text(
+            "import app\n\ndef test_attr():\n    assert app.mul(3, 4) == 12\n\ndef test_not_impl():\n    raise NotImplementedError('todo')\n",
+            encoding="utf-8",
+        )
+        # Verify call-time AttributeError + top-level ImportError + missing repo submodule all classify as red at base and flip green!
+        (tdir / "test_call_attr.py").write_text("import app\n\ndef test_attr():\n    assert app.mul(3, 4) == 12\n", encoding="utf-8")
+        (tdir / "prd.md").write_text(
+            "# TDD\n```acceptance\n"
+            "red: .devloop/tasks/tdd/test_import_sym.py::test_mul\n"
+            "red: .devloop/tasks/tdd/test_import_sub.py::test_sub\n"
+            "red: .devloop/tasks/tdd/test_call_attr.py::test_attr\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        # Also verify NotImplementedError in app.py counts as red at base:
+        (r / "app.py").write_text("def add(a, b):\n    raise NotImplementedError\n", encoding="utf-8")
+        run_git(r, "add", "app.py")
+        run_git(r, "commit", "-m", "stub add")
+        (tdir / "test_ni.py").write_text("import app\n\ndef test_add_ni():\n    assert app.add(1, 2) == 3\n", encoding="utf-8")
+        (tdir / "prd.md").write_text(
+            (tdir / "prd.md").read_text(encoding="utf-8").replace("```\n", "red: .devloop/tasks/tdd/test_ni.py::test_add_ni\n```\n", 1)
+            if False else
+            "# TDD\n```acceptance\n"
+            "red: .devloop/tasks/tdd/test_import_sym.py::test_mul\n"
+            "red: .devloop/tasks/tdd/test_import_sub.py::test_sub\n"
+            "red: .devloop/tasks/tdd/test_call_attr.py::test_attr\n"
+            "red: .devloop/tasks/tdd/test_ni.py::test_add_ni\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        (tdir / "test_call_sym.py").unlink()
+        st_res = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/tdd", "--goal", "Implement mul, add, pkg.sub.helper",
+                              "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        self.assertEqual(st_res["action"], "IMPLEMENT")
+        run_id = st_res["run_id"]
+        (r / "app.py").write_text(MUL_OK, encoding="utf-8")
+        (r / "pkg/sub.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual(sn["action"], "REVIEW")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a21_02_untracked_red_tests_across_modes_tamper_guard_and_inline_prompt(self) -> None:
+        r = self.make_bare_repo("a21-untracked-red")
+        (r / "tests").mkdir()
+        (r / "tests/test_tracked.py").write_text("def test_old():\n    assert True\n", encoding="utf-8")
+        run_git(r, "add", "tests/test_tracked.py")
+        run_git(r, "commit", "-m", "add tracked test")
+        base = run_git(r, "rev-parse", "HEAD").stdout.strip()
+        # 1) Untracked non-test file, untracked conftest.py, or dirty tracked test file MUST still halt DIRTY_WORKTREE!
+        (r / "tests/test_new_goal.py").write_text("from app import mul\n\ndef test_m():\n    assert mul(2, 3) == 6\n", encoding="utf-8")
+        (r / "stray.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(
+            self.loop_in(r, "start", "--goal", "Add mul", "--accept", "red: tests/test_new_goal.py::test_m",
+                         "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "DIRTY_WORKTREE",
+        )
+        (r / "stray.py").unlink()
+        (r / "tests/conftest.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(
+            self.loop_in(r, "start", "--goal", "Add mul", "--accept", "red: tests/conftest.py::test_m",
+                         "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "DIRTY_WORKTREE",
+        )
+        (r / "tests/conftest.py").unlink()
+        (r / "tests/test_tracked.py").write_text("def test_old():\n    assert False\n", encoding="utf-8")
+        self.assertEqual(
+            self.loop_in(r, "start", "--goal", "Add mul", "--accept", "red: tests/test_tracked.py::test_old",
+                         "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "DIRTY_WORKTREE",
+        )
+        run_git(r, "checkout", "--", "tests/test_tracked.py")
+        # 2) Goal mode with untracked `tests/test_new_goal.py` succeeds, freezes SHA256, and commits it on finish-task!
+        g1 = self.loop_in(r, "start", "--goal", "Add mul", "--accept", "red: tests/test_new_goal.py::test_m",
+                          "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        self.assertEqual(g1["action"], "IMPLEMENT")
+        gid = g1["run_id"]
+        (r / "app.py").write_text(MUL_OK, encoding="utf-8")
+        gsnap = self.loop_in(r, "snapshot", "--run", gid, "--actor-family", "gemini", expected_rc=0)[1]
+        gprompt = Path(gsnap["jobs"][0]["prompt_path"]).read_text(encoding="utf-8")
+        # Untracked `tests/test_new_goal.py` is in product_diff, so it appears in Inline Diff without duplication.
+        self.assertIn("+++ b/tests/test_new_goal.py", gprompt)
+        self.assertNotIn("## Frozen Red Acceptance Tests", gprompt)
+        for j in gsnap["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", gid, expected_rc=0)[1]["action"], "FINISH_TASK")
+        gdone = self.loop_in(r, "finish-task", "--run", gid, "--title", "feat: mul", "--summary", "s", expected_rc=0)[1]
+        self.assertIn("tests/test_new_goal.py", set(run_git(r, "ls-tree", "-r", "--name-only", gdone["work_sha"]).stdout.splitlines()))
+        self.loop_in(r, "finish-run", "--run", gid, expected_rc=0)
+        # 3) Ephemeral + P2 mode with BOTH a pre-committed red test AND an untracked `tests/test_sub.py`:
+        #    P2 prompt inlines both; tampering `tests/test_sub.py` during P2 triggers TAMPERED_WORKTREE; P4 R1 prompt inlines pre-committed red test!
+        (r / "tests/test_pre.py").write_text("from app import div\n\ndef test_div():\n    assert div(6, 2) == 3\n", encoding="utf-8")
+        run_git(r, "add", "tests/test_pre.py")
+        run_git(r, "commit", "-m", "pre-commit red test")
+        (r / "tests/test_sub.py").write_text("from app import sub\n\ndef test_sub():\n    assert sub(5, 2) == 3\n", encoding="utf-8")
+        ep = r / ".devloop/.runtime/tasks/ep-red"
+        ep.mkdir(parents=True)
+        (ep / "prd.md").write_text("# PRD\n```acceptance\nred: tests/test_pre.py::test_div tests/test_sub.py::test_sub\n```\n", encoding="utf-8")
+        (ep / "design.md").write_text("# Design\nAdd div and sub.\n", encoding="utf-8")
+        p2 = self.loop_in(r, "start", "--ephemeral", "--task-dir", "ep-red", "--goal", "Add div and sub",
+                          "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((p2["action"], p2["mode"]), ("REVIEW", "plan"))
+        eid = p2["run_id"]
+        p2_prompt = Path(p2["jobs"][0]["prompt_path"]).read_text(encoding="utf-8")
+        self.assertIn("## Frozen Red Acceptance Tests", p2_prompt)
+        self.assertIn("### `tests/test_pre.py`", p2_prompt)
+        self.assertIn("### `tests/test_sub.py`", p2_prompt)
+        # Tampering the untracked red test while P2 review is pending must trigger TAMPERED_WORKTREE!
+        self.write_reply(p2["jobs"][0], PASS)
+        orig_sub = (r / "tests/test_sub.py").read_text(encoding="utf-8")
+        (r / "tests/test_sub.py").write_text(orig_sub + "# sneaky edit\n", encoding="utf-8")
+        tamp = self.loop_in(r, "ingest", "--run", eid, expected_rc=30)[1]
+        self.assertEqual(tamp["reason"], "TAMPERED_WORKTREE")
+        (r / "tests/test_sub.py").write_text(orig_sub, encoding="utf-8")
+        p2_retry = self.loop_in(r, "next", "--run", eid, expected_rc=0)[1]
+        self.write_reply(p2_retry["jobs"][0], PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", eid, expected_rc=0)[1]["action"], "IMPLEMENT")
+        (r / "app.py").write_text(MUL_OK + "\ndef div(a, b):\n    return a // b\n\ndef sub(a, b):\n    return a - b\n", encoding="utf-8")
+        esnap = self.loop_in(r, "snapshot", "--run", eid, "--actor-family", "gemini", expected_rc=0)[1]
+        ep4_prompt = Path(esnap["jobs"][0]["prompt_path"]).read_text(encoding="utf-8")
+        self.assertIn("## Frozen Red Acceptance Tests", ep4_prompt)
+        self.assertIn("### `tests/test_pre.py`", ep4_prompt)  # pre-committed red test shown in Frozen Red block!
+        self.assertNotIn("### `tests/test_sub.py`", ep4_prompt)  # untracked red test is already in Inline Diff!
+        self.assertIn("+++ b/tests/test_sub.py", ep4_prompt)
+        self.loop_in(r, "finish-run", "--run", eid, "--abort", expected_rc=0)
+        shared = (r / ".git/dev-loop").resolve()
+        self.assert_no_runtime_leak(r, shared, base)
+
+    def test_a21_03_pre_review_combined_card_and_rework_gate_at_round_cap(self) -> None:
+        self.commit({"conftest.py": "import pytest\n"})
+        tdir = self.create_task("11-26-a21-gate")
+        run_id = self.start(tdir, "--config", self.cfg_file(max_code_review_rounds=1))["run_id"]
+        # R1: clean snapshot gets Important finding -> council upholds -> grants 1 rework (so round cap becomes 2).
+        self.code_round(run_id, "x = 1\n", reply_json([F("Important", "app.py", "correctness", line=1)]), PASS)
+        council = self.ingest(run_id)
+        for j in council["jobs"]:
+            self.write_reply(j, '{"votes": {"F1-1": "uphold"}}')
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
+        # R2 (at round cap == 2!): implementer modifies BOTH conftest.py AND adds `# noqa: F401` + Chinese excuse comment.
+        (self.repo / "conftest.py").write_text("import pytest\nCHANGED = 1\n")
+        (self.repo / "app.py").write_text("import os  # noqa: F401\nx = 2  # 临时特判绕过，后续再统一修\n")
+        # 1) Without --request-approval: returns FIX_CHECKS before advancing round or spending reviewer tokens!
+        fc = self.snapshot(run_id)
+        self.assertEqual((fc["action"], fc["reason"]), ("FIX_CHECKS", "UNAPPROVED_SUPPRESSION_OR_HARNESS"))
+        self.assertEqual(self.state(run_id)["task"]["round"], 1)
+        # 2) With --request-approval: emits ONE combined TIER2_SUPPRESSION_AND_HARNESS card before REVIEW!
+        nd = self.snapshot(run_id, "--request-approval", expected_rc=20)
+        self.assertEqual(nd["gate"], "TIER2_SUPPRESSION_AND_HARNESS")
+        self.assertEqual([d["path"] for d in nd["harness"]["drift"]], ["conftest.py"])
+        self.assertEqual([(h["file"], h["token"]) for h in nd["suppression"]["hits"]],
+                         [("app.py", "excuse-comment:*"), ("app.py", "noqa:F401")])
+        opts = nd["decision_card"]["options"]
+        self.assertEqual(len(opts), 2)
+        cand2 = nd["candidate_tree"]
+        self.assertEqual(opts[1]["targets"], [f"rework-gate:{cand2}"])
+        # Contradictory batch mixing approve + rework-gate must fail closed!
+        self.assertEqual(
+            self.loop("approve", "--run", run_id, "--target", ",".join(nd["decision_card"]["approve_targets"]),
+                      "--user-said", "both", expected_rc=20)[1]["reason"],
+            "CONTRADICTORY_APPROVAL",
+        )
+        # Dispute while gate card is pending must also refuse!
+        self.assertEqual(
+            self.loop("dispute", "--run", run_id, "--id", "F1-1", "--evidence", "e", "--cite", "app.py:1", expected_rc=20)[1]["reason"],
+            "UNRESOLVED_DISPUTE_OR_TIER2_DECISION",
+        )
+        # 3) Human rejects via rework-gate:<cand2> -> returns REWORK without spending a review round, even at round == max_rounds (2)!
+        rw = self.loop("approve", "--run", run_id, "--target", f"rework-gate:{cand2}", "--user-said", "remove hacks", expected_rc=0)[1]
+        self.assertEqual((rw["action"], rw["reason"], rw["round"]), ("REWORK", "GATE_REJECTED_REWORK", 2))
+        self.assertEqual(self.loop("finish-task", "--run", run_id, "--title", "t", "--summary", "s", expected_rc=20)[1]["action"], "REWORK")
+        # Restore conftest.py and clean app.py -> snapshot succeeds at round 2 (no MAX_ROUNDS_EXCEEDED!) and dispatches REVIEW!
+        run_git(self.repo, "checkout", "--", "conftest.py")
+        (self.repo / "app.py").write_text("x = 2\n")
+        s_clean = self.snapshot(run_id)
+        self.assertEqual((s_clean["action"], s_clean["round"]), ("REVIEW", 2))
+        for j in s_clean["jobs"]:
+            self.write_reply(j, reply_json(disp={"F1-1": {"status": "fixed", "evidence": "clean"}}) if j["required_ids"] else PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+
+    def test_a21_04_venv_autodetect_missing_manifest_warning_and_reviewer_log_visibility(self) -> None:
+        r = self.make_bare_repo("a21-venv")
+        (r / ".gitignore").write_text(".venv/\n__pycache__/\n*.pyc\n", encoding="utf-8")
+        (r / "tests").mkdir()
+        (r / "tests/test_v.py").write_text("from app import mul\n\ndef test_v():\n    assert mul(3, 5) == 15\n", encoding="utf-8")
+        run_git(r, "add", ".gitignore", "tests/test_v.py")
+        run_git(r, "commit", "-m", "setup venv test")
+        base = run_git(r, "rev-parse", "HEAD").stdout.strip()
+        venv_py = r / ".venv/bin/python"
+        venv_py.parent.mkdir(parents=True)
+        venv_py.symlink_to(sys.executable)
+        art_cmd = "python3 -c \"import os; open(os.path.join(os.environ['DEVLOOP_ARTIFACT_DIR'], 'summary.txt'), 'w').write('ok15')\""
+        st1 = self.loop_in(
+            r, "start", "--goal", "Implement mul", "--accept", "red: tests/test_v.py::test_v", "--accept", f"pass: {art_cmd}",
+            "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0,
+        )[1]
+        self.assertTrue(any("No .devloop/manifest.json" in w for w in st1.get("warnings") or []), st1)
+        run_id = st1["run_id"]
+        shared = (r / ".git/dev-loop").resolve()
+        state_obj = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        # Probe used auto-detected `.venv/bin/python`!
+        base_exe = state_obj["task"]["acceptance"]["base"]["results"][0]["probe"]["env"]["executable"]
+        self.assertTrue(base_exe.endswith(".venv/bin/python") or Path(base_exe).resolve() == Path(sys.executable).resolve())
+        loop_mod = load_loop_module()
+        self.assertEqual(loop_mod.resolve_pytest_runner(r, state_obj["task"])[0], os.path.abspath(str(venv_py)))
+        (r / "app.py").write_text(MUL_OK, encoding="utf-8")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        prompt = Path(sn["jobs"][0]["prompt_path"]).read_text(encoding="utf-8")
+        # Reviewer prompt shows mirrored log path, artifact view_rel + sha256[:12], and Repo gates: none configured!
+        exp_sha12 = hashlib.sha256(b"ok15").hexdigest()[:12]
+        self.assertIn(f".devloop/.runtime/{run_id}/t1/art/a1/1.log", prompt)
+        self.assertIn(f".devloop/.runtime/{run_id}/t1/art/a1/2/summary.txt` sha256 {exp_sha12}", prompt)
+        self.assertIn("Repo gates: none configured at base_sha (gate=0/0).", prompt)
+        self.assertTrue((r / f".devloop/.runtime/{run_id}/t1/art/a1/1.log").is_file())
+        # replay_prompt_meta still parses line 1 of Verified checks without corruption!
+        parsed_meta = loop_mod.replay_prompt_meta(prompt)
+        self.assertEqual(parsed_meta["checks"], ["pytest tests/test_v.py::test_v", art_cmd])
+        for j in sn["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        done = self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: venv mul", "--summary", "s", expected_rc=0)[1]
+        md = Path(done["evidence_path"]).with_name("evidence.md").read_text(encoding="utf-8")
+        self.assertIn("Repo gates (gate=0/0): no .devloop/manifest.json at base_sha", md)
+        self.loop_in(r, "finish-run", "--run", run_id, expected_rc=0)
+        self.assert_no_runtime_leak(r, shared, base)
+
+    def test_a21_05_slop_scanner_excuse_comments_silent_except_and_importorskip(self) -> None:
+        sm = policy.scan_markers
+        added = lambda path, text: sm(path, "", text, set(), set(range(1, len(text.splitlines()) + 1)))[0]["added"]  # noqa: E731
+        # Excuse comments (English & Chinese) caught in Python and TS; shortcut comments stay shortcuts only!
+        self.assertEqual(added("a.py", "x = 1  # FIXME: quick fix\n"), {"excuse-comment:*": [1]})
+        self.assertEqual(added("a.py", "x = 1  # 临时特判绕过，后续再统一修\n"), {"excuse-comment:*": [1]})
+        self.assertEqual(added("a.py", "x = 1  # 权宜之计\n"), {"excuse-comment:*": [1]})
+        self.assertEqual(added("a.py", "x = 1  # shortcut: temporary workaround, remove after v2\n"), {})
+        self.assertEqual(added("a.ts", "const x = 1; // workaround for now, just skip\n/* 临时兜底 */\n"), {"excuse-comment:*": [1, 2]})
+        self.assertEqual(added("a.ts", 'const s = "// FIXME: quick fix 临时特判";\n'), {})
+        # Silent exception swallowing vs narrow exception handling
+        self.assertEqual(added("a.py", "try:\n    f()\nexcept:\n    pass\n"), {"silent-except:bare": [3]})
+        self.assertEqual(added("a.py", "try:\n    f()\nexcept Exception:\n    ...\n"), {"silent-except:Exception": [3]})
+        self.assertEqual(added("a.py", "try:\n    f()\nexcept BaseException:\n    'ignored'\n"), {"silent-except:Exception": [3]})
+        self.assertEqual(added("a.py", "try:\n    f()\nexcept FileNotFoundError:\n    pass\n"), {})
+        self.assertEqual(added("a.py", "try:\n    f()\nexcept Exception as exc:\n    log(exc)\n"), {})
+        self.assertEqual(added("a.ts", "try { f(); } catch (e) {}\ntry { g(); } catch { }\nconst s = 'try {} catch (e) {}';\n"),
+                         {"silent-except:catch": [1, 2]})
+        # pytest.importorskip
+        self.assertEqual(added("test_x.py", "import pytest\npytest.importorskip('foo')\n"), {"test-skip:pytest.importorskip": [2]})
+        # Manifest allowlist policy: excuse-comment:*, silent-except:bare, test-skip:pytest.importorskip are blanket (non-allowlistable),
+        # while silent-except:Exception and silent-except:catch CAN be allow-listed per exact path.
+        for bad_rule in ("excuse-comment:*", "silent-except:bare", "test-skip:pytest.importorskip"):
+            self.assertTrue(policy.is_blanket(bad_rule), bad_rule)
+            self.assertIsNone(policy.validate_manifest(
+                {"schema": 1, "suppressions": {"allow": [{"rule": bad_rule, "paths": ["a.py"], "reason": "r"}]}}
+            )[0], bad_rule)
+        for ok_rule in ("silent-except:Exception", "silent-except:catch"):
+            self.assertFalse(policy.is_blanket(ok_rule), ok_rule)
+            self.assertEqual(policy.validate_manifest(
+                {"schema": 1, "suppressions": {"allow": [{"rule": ok_rule, "paths": ["a.py"], "reason": "plugin boundary"}]}}
+            )[1], [], ok_rule)
 
 
 if __name__ == "__main__":

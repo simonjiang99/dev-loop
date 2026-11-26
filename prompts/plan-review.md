@@ -10,7 +10,7 @@
 ## Required Finding Dispositions
 {{required_findings_block}}
 For `delta`, verify every required ID against the revised plan docs. Only raise a NEW finding if it is introduced by the changes shown below (except `irreversible` risks, which block anywhere).
-{{inline_diff_block}}
+{{acceptance_tests_block}}{{inline_diff_block}}
 ## What This Gate Blocks On (and Nothing Else)
 The binding contract is `prd.md`, `design.md`, `check.jsonl`. `implement.md` / `implement.jsonl` are the implementer's notes: a finding whose `file` is one of them is advice and never blocks, even if its `evidence_ref` cites code.
 A finding blocks only when ALL hold:
@@ -24,7 +24,7 @@ An `untestable_acceptance` finding MUST carry `verify_by` (the command or concre
 
 After `delta`, open findings are resolved, never re-litigated in a loop: an `untestable_acceptance` (non-Blocker) with `verify_by` becomes a binding P4 obligation (`verify_by` is shown to code reviewers, never executed); a Blocker, `irreversible` or `contract_conflict` finding is never deferred: it goes to a cross-model council once, then to a human decision; anything else goes straight to a human decision.
 
-**Acceptance syntax** the engine executes (in `prd.md`): a fenced ```` ```acceptance ```` block with `red: <pytest nodeid>...` lines (each `path::test`, must FAIL by assertion at base and pass on the candidate) and `pass: <shell command>` lines (must exit 0 on the candidate). High-risk tasks require one. Missing or unverifiable acceptance is `untestable_acceptance`.
+**Acceptance syntax** the engine executes (in `prd.md`): a fenced ```` ```acceptance ```` block with `red: <pytest nodeid>...` lines (each `path::test`, must FAIL by assertion or missing repo target symbol at base and pass on the candidate) and `pass: <shell command>` lines (must exit 0 on the candidate). High-risk tasks require one. Missing, vacuous, or unverifiable acceptance is `untestable_acceptance`.
 
 Everything else (test-plan detail, prose, style, process, speculative risks) is still welcome as a non-blocking finding with the matching `class` (`test_gap`, `doc_sync`, `style_nit`, `process_meta`, ...). It is handed to the implementer and to P4 code reviewers as a checklist. Add `verify_by` (a command or concrete P4 check) when the risk is best verified against real code.
 

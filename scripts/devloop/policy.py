@@ -5,6 +5,7 @@ Every function here is deterministic and side-effect free; git/file lookups are 
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 import io
@@ -924,26 +925,39 @@ def parse_acceptance(text: str) -> tuple[list[dict[str, Any]], list[str]]:
 
 
 def classify_probe(records: list[dict[str, Any]], nodeids: list[str], rc: int) -> tuple[str, dict[str, str]]:
-    """(red|green|exec_error, per-node verdict). Only a call-phase assertion failure is red; any execution,
-    collection, setup/teardown, skip or xfail outcome is an exec_error, never red."""
+    """(red|green|exec_error, per-node verdict). Call-phase assertion failures and missing repo symbols
+    (AttributeError, NotImplementedError, or ImportError from an existing repo module/package) count as red;
+    broken environments, missing third-party packages, syntax/setup/teardown errors, skips, or xfails are exec_error."""
     per = {n: "exec_error" for n in nodeids}
-    if rc not in (0, 1) or not records or any(r.get("kind") == "collect_error" for r in records):
+    if rc not in (0, 1, 2, 4) or not records:
+        return "exec_error", per
+    collect_errs = {r.get("nodeid"): r for r in records if r.get("kind") == "collect_error"}
+    collect_excs = {r.get("nodeid"): r for r in records if r.get("kind") == "exc" and r.get("when") == "collect"}
+    if any(not (collect_excs.get(cid) or {}).get("missing_symbol") for cid in collect_errs):
         return "exec_error", per
     for n in nodeids:
         ph = {r.get("when"): r for r in records if r.get("kind") == "phase" and r.get("nodeid") == n}
         exc = {r.get("when"): r for r in records if r.get("kind") == "exc" and r.get("nodeid") == n}
         setup, call, td = ph.get("setup"), ph.get("call"), ph.get("teardown")
-        if not (setup and call and td) or any(p.get("wasxfail") for p in ph.values()):
+        if setup and call and td and not any(p.get("wasxfail") for p in ph.values()):
+            if setup.get("outcome") != "passed" or td.get("outcome") != "passed":
+                continue
+            if call.get("outcome") == "passed":
+                per[n] = "green"
+            elif call.get("outcome") == "failed":
+                ce = exc.get("call") or {}
+                if ce.get("assertion") is True or ce.get("missing_symbol") is True:
+                    per[n] = "red"
             continue
-        if setup.get("outcome") != "passed" or td.get("outcome") != "passed":
-            continue
-        if call.get("outcome") == "passed":
-            per[n] = "green"
-        elif call.get("outcome") == "failed" and (exc.get("call") or {}).get("assertion") is True:
+        f = n.split("::", 1)[0]
+        cexc = collect_excs.get(f) or {}
+        if f in collect_errs and cexc.get("missing_symbol") is True and n.split("[", 1)[0] in (cexc.get("defined_nodes") or []):
             per[n] = "red"
     vals = set(per.values())
     overall = vals.pop() if len(vals) == 1 else "exec_error"
-    if (overall == "red" and rc != 1) or (overall == "green" and rc != 0):
+    if overall == "green" and (rc != 0 or collect_errs):
+        overall = "exec_error"
+    elif overall == "red" and (rc not in (1, 2, 4) if collect_errs else rc != 1):
         overall = "exec_error"  # the exit code must agree with the per-phase record
     return overall, per
 
@@ -957,13 +971,13 @@ MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify"
 TOKEN_KINDS = {
     "noqa", "file-noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover", "ts-ignore", "ts-nocheck",
     "ts-expect-error", "eslint-disable-next-line", "eslint-disable-line", "eslint-disable-block", "biome-ignore",
-    "cov-ignore", "test-skip",
+    "cov-ignore", "test-skip", "excuse-comment", "silent-except",
 }
 
 
 def is_blanket(token: str) -> bool:
-    """Whole-scope or test-weakening tokens can never be allow-listed (`@ts-expect-error` errors when unused)."""
-    return (token.endswith(":*") or token.startswith("test-skip:")) and token != "ts-expect-error:*"
+    """Whole-scope, excuse, bare-except, or test-weakening tokens can never be allow-listed (`@ts-expect-error` errors when unused)."""
+    return (token.endswith(":*") or token.startswith("test-skip:") or token == "silent-except:bare") and token != "ts-expect-error:*"
 
 
 def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
@@ -1027,11 +1041,16 @@ PY_EXT = {".py", ".pyi"}
 JS_EXT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
 AUDIT_EXT = {".go", ".rs", ".swift", ".kt", ".java", ".rb", ".php", ".c", ".cc", ".cpp", ".h", ".m", ".mm", ".cs", ".scala", ".sh"}
 TEST_SKIP_NAMES = {
-    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "pytest.skip", "pytest.xfail", "unittest.skip",
-    "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "self.skipTest",
+    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "pytest.skip", "pytest.xfail", "pytest.importorskip",
+    "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "self.skipTest",
 }
 _AUDIT_RX = re.compile(r"nolint|NOLINT|#\[allow\(|#\[ignore\]|swiftlint:disable|@SuppressWarnings\(|t\.Skip\(|@Ignore\b|@Disabled\b|shellcheck disable")
 _SHORTCUT_RX = re.compile(r"^(?:#|//)\s*(shortcut|ponytail):\s*(.+)$")
+_EXCUSE_COMMENT_RX = re.compile(
+    r"\b(?:FIXME|HACK|XXX)\b"
+    r"|(?i:\b(?:workaround|quick[\s-]*fix|temp(?:orary)?\s+(?:fix|hack|workaround|bypass)|for\s+now\s*,?\s+(?:just|we|use|skip|bypass))\b)"
+    r"|(?:临时(?:特判|绕过|修复|方案|处理|兜底|hack)|权宜之计|先(?:特判|绕过|硬编码|糊弄)|后续再(?:统一)?(?:修|改|重构))"
+)
 _JS_SKIP_RX = re.compile(r"^(?:(?:it|test|describe|context)\.(?:skip|only|todo)|x(?:it|describe|test)|f(?:it|describe))\s*\(")
 
 
@@ -1118,8 +1137,22 @@ def _py_comment_tokens(comment: str) -> list[str]:
     return toks
 
 
+def _is_trivial_except_body(body: list[ast.stmt]) -> bool:
+    if not body:
+        return False
+    for stmt in body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and (
+            stmt.value.value in (Ellipsis, None) or isinstance(stmt.value.value, str)
+        ):
+            continue
+        return False
+    return True
+
+
 def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
-    """Extract all effective Python suppressions across the whole file plus shortcut comments on `shortcut_lines`."""
+    """Extract all effective Python suppressions/excuses/silent-excepts across the whole file plus shortcut comments on `shortcut_lines`."""
     toks: dict[str, list[int]] = {}
     comments: list[tuple[int, str]] = []
     stream = list(tokenize.generate_tokens(io.StringIO(text).readline))
@@ -1128,8 +1161,11 @@ def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
         if t.type == tokenize.COMMENT:
             if t.start[0] in shortcut_lines:
                 comments.append((t.start[0], t.string))
-            for tok in _py_comment_tokens(t.string):
+            ctoks = _py_comment_tokens(t.string)
+            for tok in ctoks:
                 toks.setdefault(tok, []).append(t.start[0])
+            if not ctoks and not _SHORTCUT_RX.match(t.string.strip()) and _EXCUSE_COMMENT_RX.search(t.string):
+                toks.setdefault("excuse-comment:*", []).append(t.start[0])
     for j, t in enumerate(code):
         if t.type != tokenize.NAME or (j and code[j - 1].string == "."):
             continue
@@ -1140,6 +1176,17 @@ def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
         dotted = ".".join(parts)  # dotted names compare exactly: `skipUnless` is never a prefix match
         if dotted in TEST_SKIP_NAMES:
             toks.setdefault(f"test-skip:{dotted}", []).append(t.start[0])
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and _is_trivial_except_body(node.body):
+                if node.type is None:
+                    toks.setdefault("silent-except:bare", []).append(node.lineno)
+                elif isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"):
+                    toks.setdefault("silent-except:Exception", []).append(node.lineno)
     return toks, comments
 
 
@@ -1186,6 +1233,8 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
     line_comments: list[tuple[int, str]] = []
     state = "code"
     brace_stack: list[str] = []   # "stmt" | "expr" | "tmpl"
+    catch_body_stack: list[int | None] = []
+    catch_stage: tuple[Any, ...] | None = None
     paren_stack: list[str] = []   # "ctrl" | "stmt_fn" | "expr_fn" | "expr"
     bracket_depth = 0
     ternary_stack: list[int] = [0]
@@ -1216,22 +1265,29 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 seen_nl = True
                 line_start_state[ln] = "code"
                 i += 1
+                continue
             elif ch in ("\r", "\u2028", "\u2029"):
                 seen_nl = True
                 if ch != "\r" or i + 1 >= n or text[i + 1] != "\n":
                     line_has_code = False
                 i += 1
+                continue
             elif ch in " \t":
                 i += 1
+                continue
             elif ch == "/" and i + 1 < n and text[i + 1] == "/":
                 m_end = _JS_LT_RX.search(text, i + 2)
                 end = m_end.start() if m_end else n
                 body = text[i + 2:end]
                 if ln in shortcut_lines and not line_has_code:
                     line_comments.append((ln, "//" + body))
-                for tok in _js_comment_tokens(body.strip(), is_block=False, line_start=not line_has_code):
+                jtoks = _js_comment_tokens(body.strip(), is_block=False, line_start=not line_has_code)
+                for tok in jtoks:
                     toks.setdefault(tok, []).append(ln)
+                if not jtoks and not _SHORTCUT_RX.match("//" + body.rstrip()) and _EXCUSE_COMMENT_RX.search(body):
+                    toks.setdefault("excuse-comment:*", []).append(ln)
                 i = end
+                continue
             elif ch == "/" and i + 1 < n and text[i + 1] == "*":
                 start_ln, start_has_code = ln, line_has_code
                 end = text.find("*/", i + 2)
@@ -1241,15 +1297,26 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     if off > 0:
                         line_start_state[cur_ln] = "block"
                     cleaned = seg.rstrip("\r").lstrip("* \t").strip()
-                    for tok in _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code)):
+                    btoks = _js_comment_tokens(cleaned, is_block=True, line_start=(off > 0 or not start_has_code))
+                    for tok in btoks:
                         toks.setdefault(tok, []).append(cur_ln)
+                    if not btoks and cleaned and _EXCUSE_COMMENT_RX.search(cleaned):
+                        toks.setdefault("excuse-comment:*", []).append(cur_ln)
                 nl_cnt = raw.count("\n")
                 ln = start_ln + nl_cnt
                 if nl_cnt > 0 or _JS_NON_LF_LT_RX.search(raw):
                     line_has_code = False
                     seen_nl = True
                 i = (end + 2) if end != -1 else n
-            elif ch in ("'", '"'):
+                continue
+            if catch_body_stack and catch_body_stack[-1] is not None and ch not in ("}", ";"):
+                catch_body_stack[-1] = None
+            if catch_stage is not None:
+                if catch_stage[0] == "kw" and ch not in ("(", "{"):
+                    catch_stage = None
+                elif catch_stage[0] == "ready" and ch != "{":
+                    catch_stage = None
+            if ch in ("'", '"'):
                 state = "sq" if ch == "'" else "dq"
                 line_has_code, seen_nl = True, False
                 pending_fn = None
@@ -1303,6 +1370,8 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 last_tok = ":"
                 i += 1
             elif ch == "(":
+                if catch_stage is not None and catch_stage[0] == "kw":
+                    catch_stage = ("param", catch_stage[1], len(paren_stack))
                 if pending_fn is not None:
                     paren_stack.append(pending_fn)
                     pending_fn = None
@@ -1317,6 +1386,8 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 1
             elif ch == ")":
                 pk = paren_stack.pop() if paren_stack else "expr"
+                if catch_stage is not None and catch_stage[0] == "param" and len(paren_stack) == catch_stage[2]:
+                    catch_stage = ("ready", catch_stage[1])
                 if len(ternary_stack) > 1:
                     ternary_stack.pop()
                 if len(class_stack) > 1:
@@ -1364,6 +1435,11 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 else:
                     bkind = "expr"
                 brace_stack.append(bkind)
+                if catch_stage is not None and catch_stage[0] in ("kw", "ready"):
+                    catch_body_stack.append(catch_stage[1])
+                    catch_stage = None
+                else:
+                    catch_body_stack.append(None)
                 ternary_stack.append(0)
                 class_stack.append([])
                 pending_fn = None
@@ -1372,6 +1448,9 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 1
             elif ch == "}":
                 bkind = brace_stack.pop() if brace_stack else "stmt"
+                c_ln = catch_body_stack.pop() if catch_body_stack else None
+                if c_ln is not None:
+                    toks.setdefault("silent-except:catch", []).append(c_ln)
                 if len(ternary_stack) > 1:
                     ternary_stack.pop()
                 if len(class_stack) > 1:
@@ -1401,6 +1480,8 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     last_tok = "prop"
                     pending_fn = None
                 else:
+                    if word == "catch":
+                        catch_stage = ("kw", ln)
                     if word == "async":
                         async_expr = _in_expr()
                         pending_fn = None
@@ -1456,6 +1537,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 1
             elif ch == "$" and i + 1 < n and text[i + 1] == "{":
                 brace_stack.append("tmpl")
+                catch_body_stack.append(None)
                 ternary_stack.append(0)
                 class_stack.append([])
                 state = "code"
@@ -1491,8 +1573,9 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
             else:
                 i += 1
     for n_ln, raw_ln in enumerate(text.split("\n"), 1):
-        if line_start_state.get(n_ln) == "code" and _JS_SKIP_RX.match(raw_ln.lstrip()):
-            toks.setdefault("test-skip:*", []).append(n_ln)
+        if line_start_state.get(n_ln) == "code":
+            if _JS_SKIP_RX.match(raw_ln.lstrip()):
+                toks.setdefault("test-skip:*", []).append(n_ln)
     return toks, line_comments
 
 

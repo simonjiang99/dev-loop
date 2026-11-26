@@ -36,6 +36,7 @@ DEFAULT_CONFIG = SKILL_DIR / "roles.json"
 PROMPTS_DIR = SKILL_DIR / "prompts"
 VIEW_REL = ".devloop/.runtime"
 INLINE_DIFF_LIMIT = 40 * 1024
+ACCEPTANCE_INLINE_LIMIT = 16 * 1024
 MAX_RUN_TASKS = 6
 POLICY_REV = 2
 PROBE_SCHEMA_REV = 2
@@ -415,9 +416,10 @@ def load_state(repo: Path, run_id: str, allow_old_rev: bool = False) -> dict[str
 V4_TASK_DEFAULTS: dict[str, Any] = {
     "p2_credential": None, "plan_advice": [], "advice": [], "budgets": {}, "metrics": {}, "terminal_state": None,
     "product_diff": None, "split": None, "split_parent": None, "sensitive_scope": {"globs": [], "cli": [], "errors": []},
-    "manifest": None, "acceptance": None, "acceptance_pre": None, "check_sources": {}, "attempt": 0, "suppression": None,
+    "manifest": None, "manifest_meta": {"present": False, "explicit_pytest": False},
+    "acceptance": None, "acceptance_pre": None, "check_sources": {}, "attempt": 0, "suppression": None,
     "harness": None, "shortcuts": [], "followups": [], "p2_split_rework_used": 0, "batch_rework_granted": {}, "plan_snap_seq": 0,
-    "task_ref": None, "contract_mode": "dir", "finish_mode": "trellis", "contract_fp": None,
+    "task_ref": None, "contract_mode": "dir", "finish_mode": "trellis", "contract_fp": None, "free_rework_from": None,
 }
 
 def is_v4(state: dict[str, Any]) -> bool:
@@ -1278,13 +1280,40 @@ def tree_entries(repo: Path, rev: str, paths: list[str]) -> dict[str, tuple[str,
             out[path] = (typ, oid)
     return out
 
-def load_manifest(repo: Path, base_sha: str) -> tuple[dict[str, Any] | None, list[str]]:
+def load_manifest_with_meta(repo: Path, base_sha: str) -> tuple[dict[str, Any] | None, list[str], dict[str, bool]]:
     if not git_has(repo, base_sha, MANIFEST_REL):
-        return policy.validate_manifest(None)
+        man, errs = policy.validate_manifest(None)
+        return man, errs, {"present": False, "explicit_pytest": False}
     try:
-        return policy.validate_manifest(json.loads(git_text(repo, base_sha, MANIFEST_REL)))
+        raw = json.loads(git_text(repo, base_sha, MANIFEST_REL))
     except json.JSONDecodeError as e:
-        return None, [f"{MANIFEST_REL}: invalid JSON ({e})"]
+        return None, [f"{MANIFEST_REL}: invalid JSON ({e})"], {"present": True, "explicit_pytest": False}
+    man, errs = policy.validate_manifest(raw)
+    return man, errs, {"present": True, "explicit_pytest": isinstance(raw, dict) and "pytest" in raw}
+
+def load_manifest(repo: Path, base_sha: str) -> tuple[dict[str, Any] | None, list[str]]:
+    man, errs, _ = load_manifest_with_meta(repo, base_sha)
+    return man, errs
+
+def declared_untracked_red_files(repo: Path, prd_text: str, base_sha: str) -> set[str]:
+    """Repo-relative untracked test files explicitly declared in `red:` acceptance lines (never harness/manifest/task dirs)."""
+    items, _ = policy.parse_acceptance(prd_text)
+    out: set[str] = set()
+    for it in items:
+        if it.get("kind") != "red":
+            continue
+        for n in it.get("nodeids") or []:
+            f = n.split("::", 1)[0]
+            fp, ferr = safe_repo_file(repo, f)
+            if (ferr or fp is None or git_has(repo, base_sha, f)
+                    or not match_globs([f], policy.TEST_GLOBS)
+                    or match_globs([f], policy.HARNESS_GLOBS)
+                    or f == MANIFEST_REL
+                    or any(f.startswith(r + "/") for r in policy.ALL_TASK_ROOTS)
+                    or f.startswith(VIEW_REL + "/")):
+                continue
+            out.add(f)
+    return out
 
 def red_cmd(item: dict[str, Any]) -> str:
     return "pytest " + " ".join(item["nodeids"])
@@ -1596,6 +1625,31 @@ def collect_watched_harness(repo: Path, task: dict[str, Any], pdirs: list[str] |
     return (ign_before, repo_hashes, {p: file_sha(Path(p)) for p in sorted(watched_ext)})
 
 
+def resolve_pytest_runner(repo: Path, task: dict[str, Any], origin_repo: Path | None = None) -> list[str]:
+    runner = list((task.get("manifest") or {}).get("pytest") or policy.DEFAULT_PYTEST)
+    meta = task.get("manifest_meta") or {}
+    if not meta.get("explicit_pytest") and runner == policy.DEFAULT_PYTEST:
+        vbase = origin_repo or repo
+        for cand in (".venv/bin/python", ".venv/bin/python3", "venv/bin/python", "venv/bin/python3"):
+            vp = vbase / cand
+            if os.path.lexists(vp) and os.access(vp, os.X_OK):
+                # Preserve symlink path (no `.resolve()`) so virtualenv interpreters locate pyvenv.cfg.
+                abs_py = os.path.abspath(str(vp))
+                try:
+                    chk = run_cmd([abs_py, "-m", "pytest", "--version"], cwd=vbase, timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if chk.returncode == 0:
+                    return [abs_py, "-m", "pytest"]
+        return runner
+    if (origin_repo is not None and runner and not os.path.isabs(runner[0])
+            and ("/" in runner[0] or "\\" in runner[0])
+            and not (repo / runner[0]).exists() and (origin_repo / runner[0]).exists()):
+        # Preserve symlink path (no `.resolve()`) so virtualenv interpreters still locate pyvenv.cfg.
+        runner[0] = os.path.abspath(str(origin_repo / runner[0]))
+    return runner
+
+
 def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], adir: Path, expect_tree: str,
                phase: str = "candidate", acc_files: dict[str, Any] | None = None,
                watched: tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]] | None = None,
@@ -1603,12 +1657,7 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
     """Run every item; after EACH one (whatever its rc) branch, snapshot tree, pending queue files, and dynamic/ignored/external harness files must be unchanged."""
     task = state["task"]
     pdirs = pending_dirs(state)
-    runner = list((task.get("manifest") or {}).get("pytest") or policy.DEFAULT_PYTEST)
-    if (origin_repo is not None and runner and not os.path.isabs(runner[0])
-            and ("/" in runner[0] or "\\" in runner[0])
-            and not (repo / runner[0]).exists() and (origin_repo / runner[0]).exists()):
-        # Preserve symlink path (no `.resolve()`) so virtualenv interpreters still locate pyvenv.cfg.
-        runner[0] = os.path.abspath(str(origin_repo / runner[0]))
+    runner = resolve_pytest_runner(repo, task, origin_repo=origin_repo)
     ign_before, repo_before, ext_before = (
         (dict(watched[0]), dict(watched[1]), dict(watched[2])) if watched is not None else collect_watched_harness(repo, task, pdirs)
     )
@@ -1646,8 +1695,12 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
         art_rows: list[dict[str, Any]] = []
         vrepo = origin_repo or repo
         art_paths = [p for p in sorted(art.rglob("*")) if p.is_file() and not p.is_symlink() and p != probe_p]
-        if art_paths and is_native_layout(state):
+        if is_native_layout(state) and (art_paths or phase == "candidate"):
             assert_view_ready(vrepo)
+        if phase == "candidate" and is_native_layout(state):
+            vlog = safe_view_path(vrepo, state["run_id"], task["task_uid"], "art", adir.name, f"{i}.log")
+            atomic_write_bytes(vlog, log.read_bytes())
+            res["view_log"] = f"{VIEW_REL}/{state['run_id']}/{task['task_uid']}/art/{adir.name}/{i}.log"
         for p in art_paths:
             rel = p.relative_to(art).as_posix()
             rec_a: dict[str, Any] = {"path": str(p), "rel": rel, "sha256": file_sha(p), "bytes": p.stat().st_size}
@@ -1655,6 +1708,7 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
                 vp = safe_view_path(vrepo, state["run_id"], task["task_uid"], "art", adir.name, str(i), rel)
                 atomic_write_bytes(vp, p.read_bytes())
                 rec_a["view_path"] = str(vp)
+                rec_a["view_rel"] = f"{VIEW_REL}/{state['run_id']}/{task['task_uid']}/art/{adir.name}/{i}/{rel}"
             art_rows.append(rec_a)
         res["artifacts"] = art_rows
         results.append(res)
@@ -1748,12 +1802,15 @@ def harness_state(repo: Path, state: dict[str, Any], cand: str, results: list[di
     digest = sha256_hex(json.dumps(sorted([d["path"], d["candidate"]] for d in items)).encode())[:12] if items else None
     return {"drift": items, "digest": digest}
 
-def scan_suppressions(repo: Path, state: dict[str, Any], cand: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def scan_suppressions(
+    repo: Path, state: dict[str, Any], cand: str, product_diff: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Net (file, token) suppression hits on product files + check scripts + red tests; never cancels across files."""
     task = state["task"]
     base_tree = git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}")
     check_files = {p for p in policy.registered_paths(check_cmds(task)) if p and not p.startswith("/") and ".." not in p.split("/")}
-    files = set(task.get("product_diff") or []) | check_files | set((task.get("acceptance") or {}).get("files") or {})
+    prod = product_diff if product_diff is not None else (task.get("product_diff") or [])
+    files = set(prod) | check_files | set((task.get("acceptance") or {}).get("files") or {})
     allow = ((task.get("manifest") or {}).get("suppressions") or {}).get("allow") or []
     hits: list[dict[str, Any]] = []
     allowed: list[dict[str, Any]] = []
@@ -1974,6 +2031,13 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
     md += [f"- Implementer claim: {x}" for x in v.get("attestations") or []]
     if acc.get("status") != "frozen":
         md.append("- acceptance=none: PRD acceptance is NOT engine-verified.")
+    if not ((task.get("manifest") or {}).get("gate")):
+        m_present = (task.get("manifest_meta") or {}).get("present")
+        md.append(
+            "- Repo gates (gate=0/0): .devloop/manifest.json defines no gate commands."
+            if m_present else
+            "- Repo gates (gate=0/0): no .devloop/manifest.json at base_sha — project test/lint suite was NOT auto-run by the engine."
+        )
     if v.get("no_checks_reason"):
         md.append(f"- No checks: {v['no_checks_reason']}")
     if pi := v.get("pending_inputs"):
@@ -2463,13 +2527,25 @@ def verification_summary(task: dict[str, Any], rev: bool) -> str:
     if rev:
         acc = task.get("acceptance") or {}
         red = {red_cmd(it) for it in acc.get("items") or [] if it["kind"] == "red"}
-        lines = [f"  - [{', '.join(c.get('sources') or [])}] `{c['cmd']}`: "
-                 + ("red(assert) at base -> green on this candidate"
-                    if c.get("kind") == "pytest" and c["cmd"] in red and c.get("outcome") == "green"
-                    else f"exit 0 on this candidate ({c['kind']}; no red->green claim)")
-                 for c in checks]
+        lines: list[str] = []
+        for c in checks:
+            lbl = (
+                "red(assert) at base -> green on this candidate"
+                if c.get("kind") == "pytest" and c["cmd"] in red and c.get("outcome") == "green"
+                else f"exit 0 on this candidate ({c['kind']}; no red->green claim)"
+            )
+            log_ref = c.get("view_log") or c.get("log")
+            arts = [
+                f"`{a.get('view_rel') or a.get('rel') or a['path']}` sha256 {a['sha256'][:12]}"
+                for a in (c.get("artifacts") or [])
+            ]
+            meta_parts = ([f"log `{log_ref}`"] if log_ref else []) + (["artifacts: " + ", ".join(arts)] if arts else [])
+            tail = f" ({'; '.join(meta_parts)})" if meta_parts else ""
+            lines.append(f"  - [{', '.join(c.get('sources') or [])}] `{c['cmd']}`: {lbl}{tail}")
         if acc.get("status") != "frozen":
             lines.append("  - PRD acceptance is NOT engine-verified (acceptance=none).")
+        if not ((task.get("manifest") or {}).get("gate")):
+            lines.append("  - Repo gates: none configured at base_sha (gate=0/0).")
         out += ("\n" + "\n".join(lines)) if lines else ""
     return out
 
@@ -2484,8 +2560,48 @@ def shortcut_block(task: dict[str, Any]) -> str:
     rows = [f"- `{s['file']}:{s['line']}` {s['text']}" + ("" if s["has_trigger"] else " (no upgrade trigger given)") for s in task.get("shortcuts") or []]
     return ("\n## Declared Shortcuts (technical debt the implementer flagged; judge whether each limit is acceptable)\n" + "\n".join(rows) + "\n") if rows else ""
 
+def acceptance_tests_block(repo: Path, state: dict[str, Any], job: dict[str, Any], diff_inlined: bool) -> str:
+    if not rev2(state):
+        return ""
+    task = state["task"]
+    if job["mode"] == "plan" and job["scope"] in ("plan", "delta"):
+        acc = task.get("acceptance_pre") or acceptance_spec(repo, task)[0]
+        files = sorted((acc.get("files") or {}).keys())
+        heading = "Frozen Red Acceptance Tests (engine-verified red at base; audit assertion strength)"
+    elif job["mode"] == "code" and job["scope"] == "full":
+        acc = task.get("acceptance") or {}
+        all_red = sorted((acc.get("files") or {}).keys())
+        inlined_prod = (
+            (set(task.get("product_diff") or []) - set(auth_dirs(state))) | set(task_check_scripts(state))
+            if diff_inlined else set()
+        )
+        files = [f for f in all_red if f not in inlined_prod]
+        heading = "Frozen Red Acceptance Tests (unchanged since kickoff, red at base -> green on candidate; audit for vacuous/weak assertions)"
+    else:
+        return ""
+    if not files:
+        return ""
+    chunks: list[str] = []
+    used = 0
+    for f in files:
+        fp, ferr = safe_repo_file(repo, f)
+        if ferr or fp is None:
+            continue
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+        sha12 = (file_sha(fp) or "")[:12]
+        numbered = "\n".join(f"{i}| {ln}" for i, ln in enumerate(raw.splitlines(), 1))
+        entry = f"### `{f}` (sha256 `{sha12}`)\n```text\n{numbered}\n```\n"
+        eb = len(entry.encode("utf-8"))
+        if used + eb <= ACCEPTANCE_INLINE_LIMIT:
+            chunks.append(entry)
+            used += eb
+        else:
+            chunks.append(f"- `{f}` (sha256 `{sha12}`): exceeds inline cap; read directly from `{f}`.\n")
+    return f"\n## {heading}\n" + "".join(chunks) if chunks else ""
+
 def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> dict[str, str]:
-    task, out = state["task"], {"{{decisions_block}}": "", "{{checklist_block}}": "", "{{inline_diff_block}}": ""}
+    task = state["task"]
+    out = {"{{decisions_block}}": "", "{{checklist_block}}": "", "{{inline_diff_block}}": "", "{{acceptance_tests_block}}": ""}
     if not is_v4(state):
         return out
     paths = list(task.get("product_diff") or []) + [f"{task['task_dir']}/{n}" for n in policy.P2_CONTRACT_DOCS]
@@ -2506,6 +2622,7 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
         items = [f"- **{a['id']}** (advice, `{a.get('file', '')}`): {a['summary']}" for a in task.get("plan_advice") or []]
         if items:
             out["{{checklist_block}}"] = "\n## P2 Plan Advice Checklist (non-blocking unless the code actually violates the plan contract)\n" + "\n".join(items) + "\n"
+    diff_inlined = False
     if job["mode"] == "code" and job["scope"] != "recheck":
         excl = [f":(exclude){d}" for d in auth_dirs(state)]
         base_args = ["git", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", job["from_tree"] or f"{task['base_sha']}^{{tree}}", job["fingerprint"], "--"]
@@ -2515,6 +2632,7 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
             r = subprocess.CompletedProcess(r.args, r2.returncode, r.stdout + r2.stdout, r2.stderr)
         if r.returncode == 0 and len(r.stdout.encode()) <= INLINE_DIFF_LIMIT:
             out["{{inline_diff_block}}"] = f"\n## Inline Diff\n```diff\n{r.stdout}```\n"
+            diff_inlined = True
         elif r.returncode == 0:
             spill = (safe_view_path(repo, state["run_id"], task["task_uid"], "jobs", f"{job['job_id']}.diff")
                      if is_native_layout(state) else Path(job["prompt_path"]).with_name(f"{job['job_id']}.diff"))
@@ -2527,6 +2645,7 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
         prev_r = int(job.get("base_plan_round") or max(1, int(job["round"]) - 1))
         _, udiff = plan_changes(repo, state, job)
         out["{{inline_diff_block}}"] = f"\n## Plan Changes Since R{prev_r} (`diff -u`)\n```diff\n{udiff or '(no contract-doc changes)'}\n```\n"
+    out["{{acceptance_tests_block}}"] = acceptance_tests_block(repo, state, job, diff_inlined)
     return out
 
 def render_job_prompt(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> str:
@@ -3124,7 +3243,9 @@ def preflight(repo: Path, state: dict[str, Any], mode: str) -> list[str]:
     problems += sc["errors"]
     if mode == "plan":
         auth = auth_dirs(state)
-        if dirty := [p for p in list_dirty_paths(repo, True) if not is_under_any(p, auth)]:
+        prd_text = prd.read_text(encoding="utf-8", errors="replace") if (prd is not None and not prd_err) else ""
+        decl_red = declared_untracked_red_files(repo, prd_text, task["base_sha"]) if rev2(state) else set()
+        if dirty := [p for p in list_dirty_paths(repo, True) if not is_under_any(p, auth) and p not in decl_red]:
             problems.append(f"dirty files outside authorized task dirs: {dirty[:10]}")
         if has_staged_changes(repo, task["base_sha"]):
             problems.append("staged changes present")
@@ -3186,6 +3307,53 @@ def preauth_globs(repo: Path, state: dict[str, Any]) -> list[str]:
     task = state["task"]
     sc = task.get("sensitive_scope") or {}
     return list(sc.get("globs") or []) if f"sensitive-scope:{state_plan_fp(repo, state)}" in task["approvals"] else []
+
+GATE_DRIFT_GATES = ("TIER2_HARNESS_DRIFT", "TIER2_SUPPRESSION", "TIER2_SUPPRESSION_AND_HARNESS")
+
+def gate_drift_decision(state: dict[str, Any]) -> tuple[dict[str, Any], int] | None:
+    if not rev2(state):
+        return None
+    task = state["task"]
+    cand = task.get("candidate_tree")
+    if not cand or task.get("free_rework_from") == cand:
+        return None
+    har = task.get("harness") or {}
+    sup = task.get("suppression") or {}
+    hd = har.get("digest")
+    sd = sup.get("digest")
+    need_har = bool(hd) and f"harness:{hd}" not in task["approvals"]
+    need_sup = bool(sd) and f"suppress:{sd}" not in task["approvals"]
+    if not (need_har or need_sup):
+        return None
+    approve_ts: list[str] = []
+    reasons: list[str] = []
+    extra: dict[str, Any] = {"candidate_tree": cand}
+    if need_har:
+        approve_ts.append(f"harness:{hd}")
+        what_h = [x["path"] for x in har.get("drift") or []]
+        reasons.append(f"Lint/test harness differs from base (config, gate scripts, red-test harness or pytest environment): {what_h}")
+        extra["harness"] = har
+    if need_sup:
+        approve_ts.append(f"suppress:{sd}")
+        what_s = [f"{h['file']}: +{h['net']} {h['token']}" for h in sup.get("hits") or []]
+        reasons.append(f"New suppression, silent-except, excuse or test-weakening markers not allow-listed by the base manifest: {what_s}")
+        extra["suppression"] = sup
+    gate = (
+        "TIER2_SUPPRESSION_AND_HARNESS" if (need_har and need_sup)
+        else "TIER2_HARNESS_DRIFT" if need_har
+        else "TIER2_SUPPRESSION"
+    )
+    rework_t = f"rework-gate:{cand}"
+    lbl = (
+        "approve exact harness and suppression content" if (need_har and need_sup)
+        else "approve exact harness content" if need_har
+        else "approve exact suppression content"
+    )
+    return needs_decision(
+        state, gate, [], [*approve_ts, rework_t], reasons,
+        [(lbl, approve_ts), ("reject and rework (no review round spent)", [rework_t])],
+        **extra,
+    )
 
 def needs_decision(state: dict[str, Any], gate: str, findings: list[dict[str, Any]], targets: list[str], reasons: list[str],
                    options: list[tuple[str, list[str]]] | None = None, /, **legacy: Any) -> tuple[dict[str, Any], int]:
@@ -3665,6 +3833,22 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
     cand = task["candidate_tree"]
     if pend_code := [j for j in task["jobs"].values() if j["mode"] in ("code", "council") and j["status"] == "pending"]:
         return {"status": "OK", "action": "AWAIT_REPLIES", "run_id": run_id, "mode": "code", "candidate_tree": cand, "round": task["round"], "pending_jobs": [pending_job_summary(state, j) for j in pend_code]}, EXIT_OK
+    if rev2(state) and task.get("free_rework_from") == cand:
+        if stop := work_deadline_halt(state):
+            return stop
+        if state["implementer_mode"] == "delegate" and not peek:
+            stop, code, _ = gate_or_sleep(repo, state, ["implementer", "orchestrator"], "Quota floor before gate-rejected rework")
+            if stop:
+                return stop, code or EXIT_HALT
+            save_state(repo, state)
+        return {
+            "status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"],
+            "reason": "GATE_REJECTED_REWORK",
+            "open_findings": [f for f in task["findings"] if f["status"] == "open"],
+            "implementer": state["roles"]["implementer"],
+        }, EXIT_OK
+    if rev2(state) and (gd := gate_drift_decision(state)) is not None:
+        return gd
 
     base_tree, code_specs, skipped = git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}"), [], False
     req_states = ("open", "disputed", "recheck_failed", "deferred_to_p4") if v4 else ("open", "disputed", "recheck_failed")
@@ -3784,13 +3968,8 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                 opts.append((f"approve the declared plan scope (covers {coverable})", [f"sensitive-scope:{state_plan_fp(repo, state)}"]))
             return needs_decision(state, "TIER2_SENSITIVE", [], [t for _, ts in opts for t in ts], [f"Sensitive paths outside the pre-authorized scope: {hits}"], opts, **legacy)
         return {"status": "HALT", "action": "TIER2_SENSITIVE", "run_id": run_id, **legacy}, EXIT_HALT
-    if rev2(state):
-        for key, kind, gate, why in (("harness", "harness", "TIER2_HARNESS_DRIFT", "Lint/test harness differs from base (config, gate scripts, red-test harness or pytest environment)"),
-                                     ("suppression", "suppress", "TIER2_SUPPRESSION", "New suppression or test-weakening markers not allow-listed by the base manifest")):
-            info = task.get(key) or {}
-            if (d := info.get("digest")) and f"{kind}:{d}" not in task["approvals"]:
-                what = [x["path"] for x in info.get("drift") or []] or [f"{h['file']}: +{h['net']} {h['token']}" for h in info.get("hits") or []]
-                return needs_decision(state, gate, [], [f"{kind}:{d}"], [f"{why}: {what}"], [(f"approve exactly this {key} content", [f"{kind}:{d}"])], **{key: info})
+    if rev2(state) and (gd := gate_drift_decision(state)) is not None:
+        return gd
     return {"status": "OK", "action": "FINISH_TASK", "run_id": run_id, "candidate_tree": cand, "round": task["round"],
             "task_dir": task["task_dir"], "task_ref": task_ref(task), "finish_mode": finish_mode(task)}, EXIT_OK
 
@@ -3855,7 +4034,7 @@ def init_task_state(
         extra["finish_mode"] = fmode
         extra["sensitive_scope"] = {"globs": list(sensitive_cli or []), "cli": list(sensitive_cli or []), "errors": []}
         # Frozen per task from its own base: a task never edits the gate that judges it.
-        extra["manifest"], errs = load_manifest(repo, git_out(repo, "rev-parse", "HEAD"))
+        extra["manifest"], errs, extra["manifest_meta"] = load_manifest_with_meta(repo, git_out(repo, "rev-parse", "HEAD"))
         if errs:
             halt("MANIFEST_INVALID_AT_BASE", errors=errs)
         if cmode != "dir":
@@ -3963,10 +4142,11 @@ def verify_snapshot_rev2(repo: Path, state: dict[str, Any], args: argparse.Names
             "ignored_files": ignored_python_files(repo),
             **({"pending_inputs": pend_inputs} if pend_inputs else {})}, warnings
 
-def check_clean_except(repo: Path, allowed_dirs: list[str], v4: bool = False) -> None:
+def check_clean_except(repo: Path, allowed_dirs: list[str], v4: bool = False, extra_files: set[str] | None = None) -> None:
     if has_staged_changes(repo):
         halt("STAGED_CHANGES_PRESENT")
-    if dirty := [p for p in list_dirty_paths(repo, v4) if not is_under_any(p, allowed_dirs)]:
+    allow_f = extra_files or set()
+    if dirty := [p for p in list_dirty_paths(repo, v4) if not is_under_any(p, allowed_dirs) and p not in allow_f]:
         halt("DIRTY_WORKTREE", files=dirty)
 
 def build_goal_prd(user_request: dict[str, Any], accepts: list[str]) -> str:
@@ -4015,7 +4195,10 @@ def cmd_start(args: argparse.Namespace) -> None:
             if next_dir not in state.get("queue", []):
                 halt("UNAUTHORIZED_TASK_DIR", task_dir=next_dir, queue=state.get("queue", []))
             allowed_q = [q for q in state["queue"] if not is_under_any(q, [policy.EPHEMERAL_ROOT])]
-            check_clean_except(repo, allowed_q, is_v4(state))
+            nxt_prd_p, nxt_prd_err = safe_task_file(repo, next_dir, "prd.md")
+            nxt_prd_txt = nxt_prd_p.read_text(encoding="utf-8", errors="replace") if (nxt_prd_p is not None and not nxt_prd_err) else ""
+            extra_red = declared_untracked_red_files(repo, nxt_prd_txt, git_out(repo, "rev-parse", "HEAD")) if rev2(state) else set()
+            check_clean_except(repo, allowed_q, is_v4(state), extra_files=extra_red)
             # Split siblings inherit the parent's risk (never downgraded), scope, and split depth.
             meta = (state.get("queue_meta") or {}).get(next_dir) or {}
             risk = "high" if "high" in (args.risk, meta.get("risk")) else (args.risk or meta.get("risk") or "normal")
@@ -4044,7 +4227,11 @@ def cmd_start(args: argparse.Namespace) -> None:
             state["task"] = new_task
             log_event(repo, state, "task_start", task_ref=task_ref(new_task))
             save_state(repo, state)
-            emit(*route(repo, state))
+            payload, code = route(repo, state)
+            if rev2(state) and not (new_task.get("manifest_meta") or {}).get("present"):
+                payload = {**payload, "warnings": [*(payload.get("warnings") or []),
+                                                   "No .devloop/manifest.json at base_sha (gate=0/0): repo test/lint suite will not run automatically unless configured or passed via --check / acceptance."]}
+            emit(payload, code)
 
         if not args.owner_thread or not args.orchestrator_family:
             halt("MISSING_REQUIRED_ARGS", need=["--owner-thread", "--orchestrator-family"])
@@ -4096,7 +4283,8 @@ def cmd_start(args: argparse.Namespace) -> None:
             task_dir = ""
             queue: list[str] = []
             authorized_dirs: list[str] = []
-            check_clean_except(repo, [], True)
+            extra_red = declared_untracked_red_files(repo, goal_prd_text, git_out(repo, "rev-parse", "HEAD"))
+            check_clean_except(repo, [], True, extra_files=extra_red)
         else:
             if accepts:
                 halt("ACCEPT_ONLY_FOR_GOAL_TASKS")
@@ -4120,7 +4308,12 @@ def cmd_start(args: argparse.Namespace) -> None:
                         if is_under_any(a, [b]) or is_under_any(b, [a]):
                             halt("QUEUE_DIRS_OVERLAP", dirs=[a, b])
             authorized_dirs = [] if is_ephem else ([task_dir] + queue)
-            check_clean_except(repo, authorized_dirs, v4cfg)
+            extra_red = set()
+            if v4cfg:
+                td_prd_p, td_prd_err = safe_task_file(repo, task_dir, "prd.md")
+                td_prd_txt = td_prd_p.read_text(encoding="utf-8", errors="replace") if (td_prd_p is not None and not td_prd_err) else ""
+                extra_red = declared_untracked_red_files(repo, td_prd_txt, git_out(repo, "rev-parse", "HEAD"))
+            check_clean_except(repo, authorized_dirs, v4cfg, extra_files=extra_red)
 
         orch_fam = args.orchestrator_family
         imp_spec = args.implementer or cfg.get("default_implementer_mode", "self")
@@ -4213,7 +4406,11 @@ def cmd_start(args: argparse.Namespace) -> None:
             if v4cfg:
                 safe_remove_view_run(repo, run_id)
             raise
-        emit(*route(repo, state))
+        payload, code = route(repo, state)
+        if v4cfg and not (state["task"].get("manifest_meta") or {}).get("present"):
+            payload = {**payload, "warnings": [*(payload.get("warnings") or []),
+                                               "No .devloop/manifest.json at base_sha (gate=0/0): repo test/lint suite will not run automatically unless configured or passed via --check / acceptance."]}
+        emit(payload, code)
 
 def cmd_next(args: argparse.Namespace) -> None:
     repo = git_root()
@@ -4480,12 +4677,36 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             halt("UNAUTHORIZED_TASK_DIR_MODIFIED", files=unauth_tasks, authorized=auth)
 
         prev_cand = task["candidate_tree"]
-        advances = prev_cand is not None and tree_before != prev_cand and prev_cand in task["code_reviewed_trees"]
+        free_rework = rev2(state) and prev_cand is not None and prev_cand == task.get("free_rework_from")
+        advances = prev_cand is not None and tree_before != prev_cand and prev_cand in task["code_reviewed_trees"] and not free_rework
         max_r = max_rounds_for(state)
         if advances and task["round"] >= max_r and not hook_recovery:
             halt("MAX_ROUNDS_EXCEEDED", round=task["round"], max_rounds=max_r)
 
         new_cred, warnings = verify_snapshot_rev2(repo, state, args, tree_before) if rev2(state) else (None, [])
+        changed = [p for p in all_changed if not is_under_any(p, auth)]
+        new_har: dict[str, Any] | None = None
+        new_sup: dict[str, Any] | None = None
+        new_sc: list[dict[str, Any]] = []
+        if rev2(state) and new_cred is not None:
+            new_har = harness_state(repo, state, tree_before, new_cred["checks"])
+            new_sup, new_sc = scan_suppressions(repo, state, tree_before, product_diff=sorted(changed))
+            unapproved_har = bool(new_har.get("digest")) and f"harness:{new_har['digest']}" not in task["approvals"]
+            unapproved_sup = bool(new_sup.get("digest")) and f"suppress:{new_sup['digest']}" not in task["approvals"]
+            if (unapproved_har or unapproved_sup) and not args.request_approval and not hook_recovery:
+                task["verification"] = {**new_cred, "status": "failed", "reason": "UNAPPROVED_SUPPRESSION_OR_HARNESS"}
+                save_state(repo, state)
+                emit({
+                    "status": "OK", "action": "FIX_CHECKS", "reason": "UNAPPROVED_SUPPRESSION_OR_HARNESS",
+                    "attempt": new_cred["attempt"], "dir": new_cred["dir"],
+                    **({"harness": new_har} if unapproved_har else {}),
+                    **({"suppression": new_sup} if unapproved_sup else {}),
+                    "warnings": warnings,
+                    "message": (
+                        "Unapproved lint/test harness drift or suppression/excuse/silent-except markers detected. "
+                        "Remove them and re-run `loop.py snapshot`, or pass `--request-approval` if a human exception is genuinely needed."
+                    ),
+                })
         checks = list(dict.fromkeys(task["registered_checks"] + (args.check or [])))
         attests = list(args.attest or [])
         if not rev2(state) and not checks and not attests and not args.no_checks_reason:
@@ -4538,8 +4759,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
                 st["active_job_id"] = None
 
         task["candidate_tree"] = tree_before
+        if rev2(state):
+            task["free_rework_from"] = None
         pin_tree_ref(repo, state["run_id"], task["task_uid"], tree_before)
-        changed = [p for p in all_changed if not is_under_any(p, auth)]
         if rev2(state):  # protected paths (base manifest + `protect`) match the full candidate diff with no pre-authorization
             task["sensitive_hits"] = sorted(set(match_globs(changed, state["sensitive_globs"])) | set(match_globs(all_changed, protected_globs(task))))
             task["rule_or_test_hits"] = policy.rule_test_hits(changed)
@@ -4551,8 +4773,11 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             log_event(repo, state, "snapshot", candidate_tree=tree_before, round=task["round"], files=len(changed))
         if new_cred is not None:
             task["verification"] = new_cred
-            task["harness"] = harness_state(repo, state, tree_before, new_cred["checks"])
-            task["suppression"], task["shortcuts"] = scan_suppressions(repo, state, tree_before)
+            task["harness"] = new_har if new_har is not None else harness_state(repo, state, tree_before, new_cred["checks"])
+            if new_sup is not None:
+                task["suppression"], task["shortcuts"] = new_sup, new_sc
+            else:
+                task["suppression"], task["shortcuts"] = scan_suppressions(repo, state, tree_before)
         else:
             task["verification"] = {
                 "tree": tree_before, "checks": results, "attestations": attests,
@@ -4574,7 +4799,15 @@ def verify_tamper(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> str
         cur_fp = state_plan_fp(repo, state)
         if not matches_plan_fp(repo, task["task_dir"], job["fingerprint"], cur_fp):
             return "Plan files changed during P2 review"
-        dirty = [p for p in list_dirty_paths(repo, is_v4(state)) if not is_under_any(p, auth_dirs(state))]
+        pre_files = ((task.get("acceptance_pre") or task.get("acceptance") or {}).get("files")) or {}
+        prd_p, prd_err = safe_task_file(repo, task["task_dir"], "prd.md")
+        prd_txt = prd_p.read_text(encoding="utf-8", errors="replace") if (prd_p is not None and not prd_err) else ""
+        decl_red = declared_untracked_red_files(repo, prd_txt, task["base_sha"]) if rev2(state) else set()
+        dirty = [
+            p for p in list_dirty_paths(repo, is_v4(state))
+            if not is_under_any(p, auth_dirs(state))
+            and not (p in decl_red and p in pre_files and file_sha(repo / p) == pre_files[p])
+        ]
         return f"Unexpected changes during P2: {dirty}" if (dirty or has_staged_changes(repo, task["base_sha"])) else None
     if rev2(state) and contract_mode(task) != "dir" and (exp_fp := frozen_contract_fp(task)) and state_plan_fp(repo, state) != exp_fp:
         return "Off-tree contract docs changed during review"
@@ -4702,6 +4935,8 @@ def cmd_dispute(args: argparse.Namespace) -> None:
             halt("EMPTY_DISPUTE_EVIDENCE")
         task = state["task"]
         assert_not_terminal(task)
+        if rev2(state) and (gd := gate_drift_decision(state)) is not None:
+            halt("UNRESOLVED_DISPUTE_OR_TIER2_DECISION", gate=gd[0]["gate"])
         f = next((x for x in task["findings"] if x["id"] == args.id), None)
         if not f or f["status"] != "open":
             halt("FINDING_NOT_OPEN", id=args.id)
@@ -4911,6 +5146,14 @@ def apply_approval(repo: Path, state: dict[str, Any], t: str, rec: dict[str, Any
             for x in task["findings"]:
                 if x["status"] == "open" and x.get("needs_decision") == "council_split":
                     x["needs_decision"] = None
+    elif t.startswith("rework-gate:"):
+        cand = task.get("candidate_tree")
+        if not rev2(state) or not cand or t != f"rework-gate:{cand}":
+            halt("APPROVAL_TREE_MISMATCH", target=t, candidate_tree=cand)
+        outcome = pre_outcome or route(repo, state, peek=True)[0]
+        if outcome.get("gate") not in GATE_DRIFT_GATES:
+            halt("REWORK_GATE_NOT_ELIGIBLE", gate=outcome.get("gate"), action=outcome.get("action"), candidate_tree=cand)
+        task["free_rework_from"] = cand
     else:
         halt("UNKNOWN_APPROVAL_TARGET", target=t)
     task["approvals"][t] = rec
@@ -4931,8 +5174,12 @@ def cmd_approve(args: argparse.Namespace) -> None:
         ids = lambda kind: {t.split(":", 1)[1] for t in targets if t.startswith(kind + ":")}  # noqa: E731
         if both := sorted(ids("dispute") & ids("rework")):
             halt("CONTRADICTORY_APPROVAL", detail=f"cannot both waive and rework {both}", targets=targets)
-        pre = route(repo, state, peek=True)[0] if any(t.startswith("extend:") for t in targets) else None
-        if pre is not None:
+        if any(t.startswith("rework-gate:") for t in targets) and any(
+            t.startswith(("harness:", "suppress:", "sensitive:")) for t in targets
+        ):
+            halt("CONTRADICTORY_APPROVAL", detail="cannot both approve gate content and reject via rework-gate", targets=targets)
+        pre = route(repo, state, peek=True)[0] if any(t.startswith(("extend:", "rework-gate:")) for t in targets) else None
+        if any(t.startswith("extend:") for t in targets) and pre is not None:
             open_ids = {f["id"] for f in task["findings"] if f["status"] == "open"}
             if open_ids and open_ids <= {t.split(":", 1)[1] for t in targets if t.startswith("dispute:")}:
                 halt("CONTRADICTORY_APPROVAL", detail="extend:<tree> with every open finding waived leaves nothing to rework", targets=targets)
@@ -5797,7 +6044,12 @@ def cmd_split(args: argparse.Namespace) -> None:
         if total > MAX_RUN_TASKS:
             halt("SPLIT_TASK_CAP_EXCEEDED", total=total, cap=MAX_RUN_TASKS)
         auth = list(dict.fromkeys(auth_dirs(state) + (children if contract_mode(task) == "dir" else [])))
-        check_clean_except(repo, auth, True)
+        extra_red_sp: set[str] = set()
+        if rev2(state) and children:
+            c0_prd, c0_err = safe_task_file(repo, children[0], "prd.md")
+            c0_txt = c0_prd.read_text(encoding="utf-8", errors="replace") if (c0_prd is not None and not c0_err) else ""
+            extra_red_sp = declared_untracked_red_files(repo, c0_txt, git_out(repo, "rev-parse", "HEAD"))
+        check_clean_except(repo, auth, True, extra_files=extra_red_sp)
         scope = list((task.get("sensitive_scope") or {}).get("cli") or [])
         new_queue = children[1:] + [q for q in state.get("queue") or [] if q not in children]
         child_uid = f"t{int(state.get('task_seq', 1)) + 1}"
@@ -6138,7 +6390,7 @@ def main() -> None:
         ("snapshot", [
             ("--run", {"required": True}), ("--actor-family", {"required": True}),
             ("--check", {"action": "append", "default": []}), ("--attest", {"action": "append", "default": []}),
-            ("--no-checks-reason", {}),
+            ("--no-checks-reason", {}), ("--request-approval", {"action": "store_true"}),
         ]),
         ("ingest", [("--run", {"required": True}), ("--job", {}), ("--file", {})]),
         ("dispute", [("--run", {"required": True}), ("--id", {"required": True}), ("--evidence", {"required": True}),
