@@ -701,7 +701,7 @@ def p2_decide(
         return "advice", "implement_doc_advice" if "advice_doc" in kinds.values() else "unresolved_evidence"
     if not str(f.get("failure_scenario") or "").strip():
         return "advice", "missing_failure_scenario"
-    # irreversible risk blocks wherever it is found; a late conflict with the user's own words is never "outside the delta"
+    # irreversible risk blocks wherever it is found; a late conflict with the frozen kickoff goal is never "outside the delta"
     request_conflict = f.get("class") == "contract_conflict" and any(kinds[a] == "request" for a, _ in resolved)
     if rnd >= 2 and f.get("class") != "irreversible" and not request_conflict:
         ch = changed or {}

@@ -2008,7 +2008,7 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
         ("work commit / pinned ref", fin.get("work_sha") or task.get("evidence_ref")), ("plan_fp", cred.get("plan_fp")),
         ("P2 credential", "issued" if cred else "none"), ("policy_rev", state.get("policy_rev")), ("reason", reason))]
     md += ["", "## 2. User request", "",
-           f"Given verbatim at kickoff: sha256 `{ur['sha256'][:12]}`, {len(ur['text'].splitlines())} line(s)." if ur.get("status") == "given" else "missing"]
+           f"Clarified goal frozen at kickoff: sha256 `{ur['sha256'][:12]}`, {len(ur['text'].splitlines())} line(s)." if ur.get("status") == "given" else "missing"]
     md += ["", f"## 3. Engine-verified checks (attempt {v.get('attempt')})", "",
            "| source | command | kind | base | candidate | duration | artifacts |", "|---|---|---|---|---|---|---|"]
     def _art_md_path(a: dict[str, Any]) -> str:
@@ -2510,9 +2510,9 @@ def finding_line(f: dict[str, Any]) -> str:
 def user_request_block(state: dict[str, Any]) -> str:
     ur = state.get("user_request") or {}
     if ur.get("status") != "given":
-        return "\n## User Request\nUser request: NOT PROVIDED.\n"
+        return "\n## Clarified Goal\nUser request: NOT PROVIDED.\n"
     numbered = "\n".join(f"{i}| {ln}" for i, ln in enumerate(ur["text"].splitlines(), 1))
-    return (f"\n## User Request (verbatim, frozen at kickoff; sha256 {ur['sha256'][:12]}; cite as `user_request:<line>`)\n"
+    return (f"\n## Clarified Goal (normalized from user intent, frozen at kickoff; sha256 {ur['sha256'][:12]}; cite as `user_request:<line>`)\n"
             f"```text\n{numbered}\n```\n")
 
 def verification_summary(task: dict[str, Any], rev: bool) -> str:
@@ -3257,7 +3257,7 @@ def preverify_acceptance(repo: Path, state: dict[str, Any]) -> list[str]:
     """Every plan dispatch: the acceptance must parse and its red items must be red at base (re-run only on change)."""
     task = state["task"]
     if (state.get("user_request") or {}).get("status") != "given":
-        return ["GOAL_REQUIRED: a P2 plan review needs the user's request (`start --goal`)"]
+        return ["GOAL_REQUIRED: a P2 plan review needs a clarified goal specification (`start --goal \"<clarified goal>\"`)"]
     spec, errors = acceptance_spec(repo, task)
     if errors:
         return [f"ACCEPTANCE_INVALID: {e}" for e in errors]
@@ -3770,7 +3770,7 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                 return {"status": "HALT", "action": "TIER2_HALT", "reason": "DESIGN_ADDED_REQUIRES_P2", "run_id": run_id, "missing": ["implement.md"]}, EXIT_HALT
             if rev2(state) and (state.get("user_request") or {}).get("status") != "given":
                 return {"status": "HALT", "action": "TIER2_HALT", "reason": "GOAL_REQUIRED_FOR_P2", "run_id": run_id,
-                        "recovery": "P2 needs the user's verbatim request: `finish-run --abort`, then restart with `start --goal`."}, EXIT_HALT
+                        "recovery": "P2 needs a clarified goal specification (never raw user words): `finish-run --abort`, then restart with `start --goal \"<clarified goal>\"`."}, EXIT_HALT
             if peek:
                 return {"status": "OK", "action": "P2_ACTIVATION_REQUIRED", "run_id": run_id, "task_dir": task["task_dir"]}, EXIT_OK
             need = int(state["review_policy"]["p2_high_risk_reviewers" if task["risk"] == "high" else "p2_default_reviewers"])
@@ -3845,7 +3845,7 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             "status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"],
             "reason": "GATE_REJECTED_REWORK",
             "open_findings": [f for f in task["findings"] if f["status"] == "open"],
-            "implementer": state["roles"]["implementer"],
+            "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"],
         }, EXIT_OK
     if rev2(state) and (gd := gate_drift_decision(state)) is not None:
         return gd
@@ -3944,7 +3944,8 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             if stop:
                 return stop, code or EXIT_HALT
             save_state(repo, state)
-        return {"status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"], "open_findings": open_f, "implementer": state["roles"]["implementer"]}, EXIT_OK
+        return {"status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"], "open_findings": open_f,
+                "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"]}, EXIT_OK
 
     if rev2(state):
         if live := [f for f in task["findings"] if f["status"] in kernel.LIVE]:  # catch-all: e.g. an undispatched deferred_to_p4
@@ -4160,7 +4161,7 @@ def build_goal_prd(user_request: dict[str, Any], accepts: list[str]) -> str:
         "```user_request\n"
         f"sha256: {user_request['sha256']}\n"
         f"lines: {lines_n}\n"
-        "source: state.user_request (rendered verbatim in reviewer prompts)\n"
+        "source: state.user_request (clarified goal rendered in reviewer prompts)\n"
         "```\n",
     ]
     if accepts:
@@ -4329,7 +4330,7 @@ def cmd_start(args: argparse.Namespace) -> None:
             halt("NEED_TWO_HETEROGENEOUS_REVIEWERS", reviewers=rev_fams)
 
         if not is_goal_mode and v4cfg and user_request["status"] != "given" and (risk == "high" or (repo / task_dir / "design.md").is_file()):
-            halt("GOAL_REQUIRED", detail="high risk or a P2 plan review needs the user's verbatim request: `start --goal \"<text>\"` (or `--goal -` for stdin)")
+            halt("GOAL_REQUIRED", detail="high risk or a P2 plan review needs a clarified, unambiguous goal specification (translated from user intent, never raw chat words): `start --goal \"<clarified goal>\"` (or `--goal -` for stdin)")
         roles = {
             "orchestrator": make_slot(orch_fam, cfg, "orchestrator"),
             "implementer": make_slot(imp_fam, cfg, "implementer", use_high=(risk == "high")),
@@ -6383,7 +6384,8 @@ def main() -> None:
             ("--orchestrator-family", {}), ("--planner-family", {}), ("--implementer", {}), ("--reviewers", {}),
             ("--override-target", {"action": "append", "default": []}), ("--override-source", {"action": "append", "default": []}),
             ("--risk", {"choices": ["normal", "high"]}), ("--max-tasks", {"type": int}), ("--config", {"default": str(DEFAULT_CONFIG)}),
-            ("--sensitive-scope", {"action": "append", "default": []}), ("--goal", {}),
+            ("--sensitive-scope", {"action": "append", "default": []}),
+            ("--goal", {"help": "Clarified, unambiguous goal specification translated from user intent (never raw chat words); '-' reads stdin"}),
             ("--ephemeral", {"action": "store_true"}), ("--accept", {"action": "append", "default": []}),
         ]),
         ("next", [("--run", {"required": True}), ("--peek", {"action": "store_true"})]),
