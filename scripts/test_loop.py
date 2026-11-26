@@ -2265,15 +2265,14 @@ class DevLoopV4Tests(_V4Harness):
         # Array-wrapped reply must hard-reject (exit 40), never pass!
         err = self.ingest(run_id, 40)
         self.assertEqual(err["rejected"][0]["slot"], "reviewer_1")
-        # Blocker against registered check#prod.py stays blocking (not demoted to task_artifact).
-        self.write_reply(err["next"]["jobs"][0], reply_json([F("Blocker", script, "correctness")]))
-        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
-        # Replay must match live masking of explicit empty failure_scenario over scenario alias, and `./` empty file.
-        shared_reply = self.rt() / run_id / "t1" / "jobs" / f"{err['next']['jobs'][0]['job_id']}.reply.md"
-        shared_reply.write_text(reply_json([
+        # Blocker against registered check#prod.py stays blocking (not demoted to task_artifact),
+        # while explicit empty failure_scenario and `./` empty file drop as unverified in BOTH live ingest and replay.
+        self.write_reply(err["next"]["jobs"][0], reply_json([
+            F("Blocker", script, "correctness"),
             {"severity": "Important", "file": "app.py", "summary": "s", "failure_scenario": "", "scenario": "fallback"},
             {"severity": "Important", "file": "./", "summary": "s2", "failure_scenario": "boom"},
-        ]), encoding="utf-8")
+        ]))
+        self.assertEqual(self.ingest(run_id)["action"], "REWORK")
         rep = self.loop("replay", "--runtime-dir", str(self.rt()), expected_rc=0)[1]
         reasons = {(f["v4"], f["reason"]) for f in rep["findings"]}
         self.assertTrue({("unverified_dropped", "missing_failure_scenario"), ("unverified_dropped", "missing_file")} <= reasons)
@@ -4365,14 +4364,14 @@ class PhaseA2NativeTests(_V4Harness):
                 self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", bad_chk, expected_rc=20)[1]["reason"],
                 "PENDING_QUEUE_CHECK_CONFLICT", bad_chk,
             )
-        # A4: check creating a new file in d2 OR mutating existing d2/prd.md -> CHECK_MUTATED_WORKTREE.
-        cmd_new = "python3 -c \"open('.devloop/tasks/d2/new.txt', 'w').write('x')\""
+        # A4: opaque check creating a new file in d2 OR mutating existing d2/prd.md -> CHECK_MUTATED_WORKTREE.
+        cmd_new = "python3 -c \"import os; open(os.path.join('.devloop', 'tasks', 'd' + '2', 'new.txt'), 'w').write('x')\""
         mut1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", cmd_new, expected_rc=0)[1]
         self.assertEqual((mut1["action"], mut1["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
         (r / ".devloop/tasks/d2/new.txt").unlink()
         self.loop_in(r, "approve", "--run", run_id, "--target", f"drop-check:{hashlib.sha256(cmd_new.encode()).hexdigest()[:12]}/implementer",
                      "--user-said", "drop bad check", expected_rc=0)
-        cmd_edit = "python3 -c \"open('.devloop/tasks/d2/prd.md', 'a').write('mut\\n')\""
+        cmd_edit = "python3 -c \"import os; open(os.path.join('.devloop', 'tasks', 'd' + '2', 'prd.md'), 'a').write('mut\\n')\""
         mut2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", cmd_edit, expected_rc=0)[1]
         self.assertEqual((mut2["action"], mut2["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
         (r / ".devloop/tasks/d2/prd.md").write_text("# D2\n")
@@ -4687,6 +4686,298 @@ class PhaseA2NativeTests(_V4Harness):
                          "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
             "RUNTIME_VIEW_NOT_IGNORED",
         )
+
+    def test_a2_r2_b1_a1_a4_deep_hardening(self) -> None:
+        r = self.make_bare_repo("r2b1")
+        (r / ".devloop/tasks/d1").mkdir(parents=True)
+        (r / ".devloop/tasks/d1/test_acc.py").write_text(RED_TEST)
+        (r / ".devloop/tasks/d1/prd.md").write_text("# D1\n```acceptance\nred: .devloop/tasks/d1/test_acc.py::test_new\n```\n")
+        (r / ".devloop/tasks/d1/design.md").write_text("# Design\n")
+        (r / ".devloop/tasks/d2").mkdir(parents=True)
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2 v1\n")
+        (r / ".devloop/tasks/d2/gate.sh").write_text("#!/bin/sh\nexit 1\n")
+        (r / ".devloop/tasks/d2/del.sh").write_text("#!/bin/sh\nexit 1\n")
+        # A3: manifest pytest launcher pointing into pending d2 halts PENDING_QUEUE_CHECK_CONFLICT at start!
+        (r / ".devloop/manifest.json").write_text(json.dumps({"schema": 1, "pytest": ["python3", ".devloop/tasks/d2/gate.sh"]}))
+        run_git(r, "add", ".devloop/tasks/d2/gate.sh", ".devloop/tasks/d2/del.sh", ".devloop/manifest.json")
+        run_git(r, "commit", "-m", "manifest pytest points at d2")
+        self.assertEqual(
+            self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                         "--goal", "r2b1", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "PENDING_QUEUE_CHECK_CONFLICT",
+        )
+        # Clean manifest and start P2 task so we also test A4 red_at_base pending_inputs reuse check.
+        (r / ".devloop/manifest.json").unlink()
+        run_git(r, "add", "-A", ".devloop/manifest.json")
+        run_git(r, "commit", "-m", "remove poisoned manifest")
+        r1 = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                          "--goal", "r2b1", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        run_id = r1["run_id"]
+        shared = (r / ".git/dev-loop").resolve()
+        st1 = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        base_pi1 = st1["task"]["acceptance_pre"]["base"]["pending_inputs"]
+        self.assertGreaterEqual(base_pi1["count"], 3)
+        # A4: edit pending d2/prd.md before P2 pass -> base_probe_fresh must be False and re-run red_at_base with new digest!
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2 v2\n")
+        for j in r1["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "IMPLEMENT")
+        st2 = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        base_pi2 = st2["task"]["acceptance"]["base"]["pending_inputs"]
+        self.assertNotEqual(base_pi2["digest"], base_pi1["digest"])
+        (r / "app.py").write_text(MUL_OK)
+        # A1: assume-unchanged edit AND skip-worktree deletion in pending d2 BOTH halt PENDING_QUEUE_TRACKED_MODIFIED!
+        run_git(r, "update-index", "--assume-unchanged", ".devloop/tasks/d2/gate.sh")
+        (r / ".devloop/tasks/d2/gate.sh").write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=20)[1]["reason"],
+                         "PENDING_QUEUE_TRACKED_MODIFIED")
+        run_git(r, "update-index", "--no-assume-unchanged", ".devloop/tasks/d2/gate.sh")
+        run_git(r, "checkout", "--", ".devloop/tasks/d2/gate.sh")
+        run_git(r, "update-index", "--skip-worktree", ".devloop/tasks/d2/del.sh")
+        (r / ".devloop/tasks/d2/del.sh").unlink()
+        self.assertEqual(self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=20)[1]["reason"],
+                         "PENDING_QUEUE_TRACKED_MODIFIED")
+        run_git(r, "update-index", "--no-skip-worktree", ".devloop/tasks/d2/del.sh")
+        run_git(r, "checkout", "--", ".devloop/tasks/d2/del.sh")
+        # A2: uppercase PACKAGE.JSON and PYRIGHTCONFIG.JSON in pending d2 halt PENDING_QUEUE_UNSAFE_FILE!
+        for upper_name in ("PACKAGE.JSON", "PYRIGHTCONFIG.JSON"):
+            up = r / ".devloop/tasks/d2" / upper_name
+            up.write_text("{}\n")
+            self.assertEqual(self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=20)[1]["reason"],
+                             "PENDING_QUEUE_UNSAFE_FILE", upper_name)
+            up.unlink()
+        # A3: absolute path, intermediate `./`, and `..` traversal into pending d2 all halt PENDING_QUEUE_CHECK_CONFLICT!
+        for bad_cmd in (
+            f"sh {r.resolve()}/.devloop/tasks/d2/gate.sh",
+            "sh .devloop/./tasks/d2/gate.sh",
+            "sh .devloop/tasks/d1/../d2/gate.sh",
+            "sh -c 'cat .devloop/tasks/d2/prd.md'",
+        ):
+            self.assertEqual(
+                self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", bad_cmd, expected_rc=20)[1]["reason"],
+                "PENDING_QUEUE_CHECK_CONFLICT", bad_cmd,
+            )
+        # A4: dispute --check after pending d2/prd.md changed must NOT extend stale verification credential in place!
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.write_reply(sn["jobs"][0], reply_json([F("Important", "app.py", "correctness")]))
+        self.write_reply(sn["jobs"][1], PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REWORK")
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2 v3\n")
+        cdisp = self.loop_in(r, "dispute", "--run", run_id, "--id", "F1-1", "--evidence", "ok", "--check", "python3 -c 'import app'", expected_rc=0)[1]
+        for j in cdisp["jobs"]:
+            self.write_reply(j, '{"votes": {"F1-1": "dismiss"}}')
+        # Because pending d2 changed before dispute --check, verification credential was NOT extended in place -> FIX_CHECKS!
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FIX_CHECKS")
+        sn2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual(sn2["action"], "FINISH_TASK")
+        st3 = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        cand_pi = st3["task"]["verification"]["pending_inputs"]
+        self.assertNotEqual(cand_pi["digest"], base_pi2["digest"])
+        # A1 on finish-task reuse_index path: pre-stage candidate_tree AND tamper pending file with assume-unchanged -> caught!
+        run_git(r, "add", "-A", "--", "app.py", ".devloop/tasks/d1")
+        run_git(r, "update-index", "--assume-unchanged", ".devloop/tasks/d2/gate.sh")
+        (r / ".devloop/tasks/d2/gate.sh").write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(
+            self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: d1", "--summary", "s", expected_rc=20)[1]["reason"],
+            "PENDING_QUEUE_TRACKED_MODIFIED",
+        )
+        run_git(r, "update-index", "--no-assume-unchanged", ".devloop/tasks/d2/gate.sh")
+        run_git(r, "checkout", "--", ".devloop/tasks/d2/gate.sh")
+        done = self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: d1", "--summary", "s", expected_rc=0)[1]
+        md = Path(done["evidence_path"]).with_name("evidence.md").read_text()
+        self.assertIn(cand_pi["digest"], md)
+        self.assertIn(base_pi2["digest"], md)
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r2_b2_journal_prestaged_and_archive_hook_scope_guards(self) -> None:
+        t1 = self.create_task("11-26-r2b2-1")
+        t2 = self.create_task("11-26-r2b2-2")
+        run_id = self.start(t1, "--queue", t2, "--max-tasks", "2")["run_id"]
+        self.code_round(run_id, "x = 1\n", PASS, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        # Install a pre-commit hook that sneaks queued t2/prd.md into the archive commit!
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text(f"#!/bin/sh\nif git diff --cached --name-only | grep -q archive; then git add {t2}/prd.md; fi\n")
+        hook.chmod(0o755)
+        res = self.loop("finish-task", "--run", run_id, "--title", "feat: t1", "--summary", "s", expected_rc=30)[1]
+        self.assertEqual(res["reason"], "ARCHIVE_SCOPE_VIOLATION")
+        hook.unlink()
+        # Reset archive commit and re-run finish-task up to journal stage cleanly, then pre-stage queued t2 before journal!
+        st = self.state(run_id)
+        work_sha = st["task"]["finish"]["work_sha"]
+        run_git(self.repo, "reset", "--hard", work_sha)
+        # Re-create untracked t2 since reset --hard doesn't remove untracked files unless tracked; ensure t2/prd.md exists.
+        (self.repo / t2).mkdir(parents=True, exist_ok=True)
+        (self.repo / t2 / "prd.md").write_text("# T2\n")
+        # Fail journal commit on first pass so finish-task stops right after archive at stage="journal".
+        (self.repo / ".trellis/.fail-journal-commit").write_text("1")
+        self.loop("finish-task", "--run", run_id, expected_rc=20)
+        (self.repo / ".trellis/.fail-journal-commit").unlink()
+        self.assertEqual(self.state(run_id)["task"]["finish"]["stage"], "journal")
+        # Pre-stage queued t2/prd.md in real index before resuming journal -> JOURNAL_SCOPE_VIOLATION before add_session.py!
+        run_git(self.repo, "add", f"{t2}/prd.md")
+        res_j = self.loop("finish-task", "--run", run_id, expected_rc=20)[1]
+        self.assertEqual(res_j["reason"], "JOURNAL_SCOPE_VIOLATION")
+        run_git(self.repo, "reset", "-q", "HEAD", "--", f"{t2}/prd.md")
+        done = self.loop("finish-task", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual(done["action"], "START_NEXT")
+        self.assertNotIn(f"{t2}/prd.md", set(run_git(self.repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()))
+        self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r2_b3_crash_before_save_state_abort_clears_pass_and_post_save_backfills(self) -> None:
+        r = self.make_bare_repo("r2b3")
+        run_id = self.loop_in(r, "start", "--goal", "Crash abort", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "b3", expected_rc=0)[1]
+        for j in sn["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        shared = (r / ".git/dev-loop").resolve()
+        sp = shared / "runs" / f"{run_id}.json"
+        st = json.loads(sp.read_text())
+        # Simulate crash AFTER write_evidence("PASS") and BEFORE save_state (so stage is still `commit`, no PASS stats row yet).
+        st["task"]["finish"].update(stage="commit", title="feat: b3", summary="s", branch=st["branch"])
+        sp.write_text(json.dumps(st))
+        ev_dir = shared / run_id / "t1"
+        (ev_dir / "evidence.json").write_text(json.dumps({"verdict": "PASS"}))
+        (ev_dir / "evidence.md").write_text("# Dev-Loop Evidence: PASS\n")
+        # User aborts instead of retrying finish-task -> stale PASS evidence deleted, stats.jsonl records ABORTED!
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        self.assertFalse((ev_dir / "evidence.json").exists())
+        self.assertFalse((ev_dir / "evidence.md").exists())
+        stats = [json.loads(x) for x in (shared / "stats.jsonl").read_text().splitlines() if x.strip()]
+        t_rows = [x for x in stats if x.get("run_id") == run_id and x.get("row") == "task"]
+        self.assertEqual([x["terminal_state"] for x in t_rows], ["ABORTED"])
+        # Now simulate crash AFTER save_state(PASS) and BEFORE append_stats -> finish-run backfills PASS row cleanly!
+        r2 = self.make_bare_repo("r2b3-2")
+        rid2 = self.loop_in(r2, "start", "--goal", "Post-save crash", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r2 / "app.py").write_text("v = 2\n")
+        sn2 = self.loop_in(r2, "snapshot", "--run", rid2, "--actor-family", "gemini", "--no-checks-reason", "b3", expected_rc=0)[1]
+        for j in sn2["jobs"]:
+            self.write_reply(j, PASS)
+        self.loop_in(r2, "ingest", "--run", rid2, expected_rc=0)
+        self.loop_in(r2, "finish-task", "--run", rid2, "--title", "feat: ok", "--summary", "s", expected_rc=0)
+        sh2 = (r2 / ".git/dev-loop").resolve()
+        (sh2 / "stats.jsonl").unlink()  # simulate crash right between save_state and append_stats
+        self.loop_in(r2, "finish-run", "--run", rid2, expected_rc=0)
+        s2 = [json.loads(x) for x in (sh2 / "stats.jsonl").read_text().splitlines() if x.strip()]
+        t_rows2 = [x for x in s2 if x.get("run_id") == rid2 and x.get("row") == "task"]
+        self.assertEqual([x["terminal_state"] for x in t_rows2], ["PASS"])
+
+    def test_a2_r2_b4_multitask_meta_reconcile_and_digest_mismatch_fail_closed(self) -> None:
+        r = self.make_bare_repo("r2b4")
+        for d in (".devloop/tasks/q1", ".devloop/tasks/q2"):
+            (r / d).mkdir(parents=True)
+            (r / d / "prd.md").write_text(f"# {d}\n")
+        run_id = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/q1", "--queue", ".devloop/tasks/q2", "--max-tasks", "2",
+                              "--goal", "Multi-task replay", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        sn1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "t1", expected_rc=0)[1]
+        for j in sn1["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        shared = (r / ".git/dev-loop").resolve()
+        # Simulate crash between ingest save_state and meta.json update on t1 (leaving t1's meta at "pending").
+        mp0 = shared / run_id / "t1" / "jobs" / f"{sn1['jobs'][0]['job_id']}.meta.json"
+        m0 = json.loads(mp0.read_text())
+        m0["status"] = "pending"
+        mp0.write_text(json.dumps(m0))
+        # Complete t1 and advance to t2 (replacing state["task"]!): t1 meta MUST have been reconciled before task switch.
+        self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: q1", "--summary", "s1", expected_rc=0)
+        self.loop_in(r, "start", "--run", run_id, "--task-dir", ".devloop/tasks/q2", expected_rc=0)
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        self.assertEqual(json.loads(mp0.read_text())["status"], "ingested")
+        rep = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
+        self.assertEqual(rep["jobs_replayed"], 2)
+        # Digest mismatch on archived reply -> degraded=["reply_digest_mismatch"] AND fail-closed (0 findings scored)!
+        rp0 = shared / run_id / "t1" / "jobs" / f"{sn1['jobs'][0]['job_id']}.reply.md"
+        rp0.write_text(reply_json([F("Blocker", "app.py", "correctness")]))
+        rep2 = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
+        self.assertIn("reply_digest_mismatch", rep2["per_task"][0]["degraded"])
+        self.assertEqual(rep2["findings"], [])
+        self.assertEqual(rep2["jobs_replayed"], 1)
+
+    def test_a2_r2_i2_ancestor_dir_symlink_no_follow(self) -> None:
+        loop_mod = load_loop_module()
+        r = self.make_bare_repo("r2i2")
+        outside = Path(self._tmp.name) / "outside-dir"
+        outside.mkdir()
+        (outside / "prd.md").write_text("# Same PRD\n")
+        td = r / ".devloop/tasks/d1"
+        td.mkdir(parents=True)
+        (td / "prd.md").write_text("# Same PRD\n")
+        fp_real = loop_mod.compute_plan_fp(r, ".devloop/tasks/d1", True)
+        # Replace task_dir itself with symlink to outside dir containing identical prd.md -> different fp, never follows!
+        shutil.rmtree(td)
+        os.symlink(outside, td)
+        fp_dir_sym = loop_mod.compute_plan_fp(r, ".devloop/tasks/d1", True)
+        self.assertNotEqual(fp_real, fp_dir_sym)
+        # Replace ancestor `.devloop/tasks` with symlink -> also different fp, never follows!
+        td.unlink()
+        (r / ".devloop/tasks").rmdir()
+        parent_out = Path(self._tmp.name) / "outside-parent"
+        (parent_out / "d1").mkdir(parents=True)
+        (parent_out / "d1/prd.md").write_text("# Same PRD\n")
+        os.symlink(parent_out, r / ".devloop/tasks")
+        fp_anc_sym = loop_mod.compute_plan_fp(r, ".devloop/tasks/d1", True)
+        self.assertNotEqual(fp_real, fp_anc_sym)
+
+    def test_a2_r2_i4_wt_flock_liveness_blocks_premature_orphan_reclaim(self) -> None:
+        import fcntl as _fcntl
+        r = self.make_bare_repo("r2i4")
+        wt = Path(self._tmp.name) / "r2i4-wt"
+        run_git(r, "worktree", "add", "-b", "feat/r2i4", str(wt))
+        run_id = self.loop_in(wt, "start", "--goal", "Flock guard", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        wt_gdir = (wt / run_git(wt, "rev-parse", "--git-dir").stdout.strip()).resolve()
+        # Even if lease is temporarily absent while wt holds its wt.flock, --orphan MUST treat the worktree as live!
+        (wt_gdir / "dev-loop/active-run.json").unlink()
+        flock_p = wt_gdir / "dev-loop/wt.flock"
+        with open(flock_p, "a+", encoding="utf-8") as fh:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            try:
+                self.assertEqual(self.loop_in(r, "finish-run", "--run", run_id, "--orphan", expected_rc=20)[1]["reason"], "RUN_NOT_ORPHANED")
+            finally:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+        # Once wt.flock is released (and lease is absent), --orphan reclaims cleanly.
+        self.assertEqual(self.loop_in(r, "finish-run", "--run", run_id, "--orphan", expected_rc=0)[1]["run_status"], "orphaned")
+
+    def test_a2_r2_i5_view_subpath_symlink_writes_and_sync_blocked(self) -> None:
+        r = self.make_bare_repo("r2i5")
+        outside = Path(self._tmp.name) / "r2i5-outside"
+        outside.mkdir()
+        (outside / "stolen.reply.md").write_text(PASS)
+        run_id = self.loop_in(r, "start", "--goal", "VIEW subpath safety", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        # Symlink VIEW/<run_id>/t1/jobs -> outside before snapshot mint_jobs -> RUNTIME_VIEW_UNSAFE_PATH, zero writes to outside!
+        v_t1 = r / ".devloop/.runtime" / run_id / "t1"
+        v_t1.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, v_t1 / "jobs")
+        self.assertEqual(
+            self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "i5", expected_rc=20)[1]["reason"],
+            "RUNTIME_VIEW_UNSAFE_PATH",
+        )
+        self.assertEqual(list(outside.glob("*.prompt.md")), [])
+        (v_t1 / "jobs").unlink()
+        # Mint cleanly, then test finish-run sync ignores BOTH unknown reply filenames AND symlinked jobs dirs!
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "i5", expected_rc=0)[1]
+        (v_t1 / "jobs" / "rogue-unknown.reply.md").write_text(PASS)
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        shared = (r / ".git/dev-loop").resolve()
+        sjdir = shared / run_id / "t1" / "jobs"
+        self.assertFalse((sjdir / "rogue-unknown.reply.md").exists())
+        self.assertFalse((sjdir / "stolen.reply.md").exists())
+        # Also test symlinked VIEW/<run_id>/t1/jobs on finish-run sync: never copies outside/stolen.reply.md into SHARED!
+        run_git(r, "checkout", "--", "app.py")
+        rid2 = self.loop_in(r, "start", "--goal", "VIEW sync sym", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 2\n")
+        sn2 = self.loop_in(r, "snapshot", "--run", rid2, "--actor-family", "gemini", "--no-checks-reason", "i5", expected_rc=0)[1]
+        jid2 = sn2["jobs"][0]["job_id"]
+        (outside / f"{jid2}.reply.md").write_text(PASS)
+        v2_jobs = r / ".devloop/.runtime" / rid2 / "t1" / "jobs"
+        shutil.rmtree(v2_jobs)
+        os.symlink(outside, v2_jobs)
+        self.loop_in(r, "finish-run", "--run", rid2, "--abort", expected_rc=0)
+        self.assertFalse((shared / rid2 / "t1" / "jobs" / f"{jid2}.reply.md").exists())
 
 
 if __name__ == "__main__":
