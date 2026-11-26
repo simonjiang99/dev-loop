@@ -5249,7 +5249,9 @@ class PhaseA2NativeTests(_V4Harness):
         parent_parts = list(r_real.parts)
         abs_glob_parent = "/".join(parent_parts[:-2] + ["*", wt_name, ".devloop", "tasks", "d2", "prd.md"]).replace("//", "/")
         sym_sib = r_real.parent / f"zsym-{wt_name}"
+        sym_parent = r_real.parent.parent / f"zpar-{r_real.parent.name}"
         os.symlink(r_real, sym_sib)
+        os.symlink(r_real.parent, sym_parent)
         try:
             bad_cmds = [
                 f"cat ../{wt_name[:4]}*/.devloop/tasks/d2/prd.md",
@@ -5258,6 +5260,11 @@ class PhaseA2NativeTests(_V4Harness):
                 "cat ../**/.devloop/tasks/d2/prd.md",
                 f"cat {abs_glob_parent}",
                 "cat ../zsym-*/.devloop/tasks/d2/prd.md",
+                # R5 I-1: absolute symlink-alias glob AND grandfather-level symlink-alias glob (incl. non-existent tail)!
+                f"cat {sym_sib.parent}/zsym-*/.devloop/tasks/d2/prd.md",
+                f"cat {sym_sib.parent}/zsym-*/.devloop/tasks/d2/missing.md",
+                f"cat ../../zpar-*/{wt_name}/.devloop/tasks/d2/prd.md",
+                "cat $PWD/.devloop/tasks/d2/prd.md",
             ]
             # On case-insensitive filesystems (e.g. macOS APFS), case-variant re-entry & absolute paths must also conflict.
             if loop_mod._is_case_insensitive_dir(str(r_real)):
@@ -5274,6 +5281,20 @@ class PhaseA2NativeTests(_V4Harness):
                 )
         finally:
             sym_sib.unlink()
+            sym_parent.unlink()
+        # Verify safe_remove_rt_run refuses to traverse symlinked legacy `.trellis/.runtime`.
+        outside_rt = Path(self._tmp.name) / "r4-outside-legacy-rt"
+        (outside_rt / "dev-loop" / "dl-20261126T000000Z-keep01").mkdir(parents=True)
+        precious_rt = outside_rt / "dev-loop" / "dl-20261126T000000Z-keep01" / "keep.txt"
+        precious_rt.write_text("KEEP\n")
+        (r / ".trellis").mkdir(exist_ok=True)
+        os.symlink(outside_rt, r / ".trellis/.runtime")
+        try:
+            loop_mod.safe_remove_rt_run(r, "dl-20261126T000000Z-keep01", is_legacy=True)
+            self.assertTrue(precious_rt.is_file())
+        finally:
+            (r / ".trellis/.runtime").unlink()
+            (r / ".trellis").rmdir()
         # I-1 end-to-end: >255-byte shell word in `sh -c` succeeds cleanly without ENAMETOOLONG crash!
         long_cmd = "sh -c 'python3 -c \"import app\" && echo " + ("x" * 280) + "'"
         sn_ok = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", long_cmd, expected_rc=0)[1]

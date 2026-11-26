@@ -821,11 +821,49 @@ def _glob_prefix_suffixes(pat_parts: tuple[str, ...], repo_parts: tuple[str, ...
                 out.append(rel)
     return out
 
+def _bounded_glob_cands(target_p: Path, s: str, out_cands: list[Path]) -> None:
+    """Bounded glob expansion (<=64 matches, <=4 wildcards, no `**`, len<256) so symlink-alias globs like `/tmp/w*/...` or `../../x*/...` resolve cleanly."""
+    if "**" in s or len(s) >= 256 or (s.count("*") + s.count("?") + s.count("[")) > 4:
+        return
+    try:
+        matched = False
+        for match_s in itertools.islice(glob.iglob(str(target_p)), 64):
+            matched = True
+            mp = Path(match_s)
+            out_cands.append(mp)
+            if (rmp := _resolve_with_ancestor(mp)) is not None:
+                out_cands.append(rmp)
+        if matched:
+            return
+        cur = target_p
+        tail: list[str] = []
+        while cur != cur.parent:
+            tail.append(cur.name)
+            cur = cur.parent
+            if not any(ch in str(cur) for ch in "*?["):
+                break
+            found = list(itertools.islice(glob.iglob(str(cur)), 64))
+            if found:
+                for match_s in found:
+                    mp = Path(match_s).joinpath(*reversed(tail))
+                    out_cands.append(mp)
+                    if (rmp := _resolve_with_ancestor(mp)) is not None:
+                        out_cands.append(rmp)
+                return
+    except OSError:
+        pass
+
 def _to_repo_rels(repo: Path, raw: str) -> list[str]:
-    """Return distinct repo-relative representations for `raw` (handles `.`/`..`, `../<wt>/...` re-entry, case variants, parent globs, symlinks, and absolute paths)."""
+    """Return distinct repo-relative representations for `raw` (handles `.`/`..`, `../<wt>/...` re-entry, case variants, parent/alias globs, symlinks, `~`/`$PWD`, and absolute paths)."""
     s = str(raw or "").strip().strip("`\"'").replace("\\", "/")
     if not s:
         return []
+    if s.startswith("~/"):
+        s = os.path.expanduser(s).replace("\\", "/")
+    elif s.startswith(("$PWD/", "${PWD}/")):
+        s = s.split("/", 1)[1]
+    elif s.startswith(("$HOME/", "${HOME}/")):
+        s = f"{os.path.expanduser('~').replace(chr(92), '/')}/{s.split('/', 1)[1]}"
     s = s.split("::", 1)[0]
     s = re.sub(r":\d+(?:[-:]\d+)?$", "", s)
     if not s:
@@ -846,6 +884,8 @@ def _to_repo_rels(repo: Path, raw: str) -> list[str]:
         cands.append(p_norm)
         if (rp := _resolve_with_ancestor(p_norm)) is not None:
             cands.append(rp)
+        if has_glob:
+            _bounded_glob_cands(p_norm, s, cands)
     else:
         norm = posixpath.normpath(s)
         if norm not in ("", ".") and not norm.startswith("/") and norm != ".." and not norm.startswith("../"):
@@ -855,18 +895,8 @@ def _to_repo_rels(repo: Path, raw: str) -> list[str]:
             cands.append(joined)
             if (rp := _resolve_with_ancestor(joined)) is not None:
                 cands.append(rp)
-            # Bounded sibling glob expansion catches symlinked sibling re-entry like `../sym*/.devloop/tasks/d2/prd.md`.
-            if (has_glob and "**" not in s and len(s) < 256
-                    and (s.count("*") + s.count("?") + s.count("[")) <= 4
-                    and str(joined).startswith(str(base_p.parent) + "/")):
-                try:
-                    for match_s in itertools.islice(glob.iglob(str(joined)), 64):
-                        mp = Path(match_s)
-                        cands.append(mp)
-                        if (rmp := _resolve_with_ancestor(mp)) is not None:
-                            cands.append(rmp)
-                except OSError:
-                    pass
+            if has_glob:
+                _bounded_glob_cands(joined, s, cands)
     for cand_p in cands:
         matched_exact = False
         for base_p in bases:
