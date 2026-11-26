@@ -385,6 +385,7 @@ def load_state(repo: Path, run_id: str, allow_old_rev: bool = False) -> dict[str
     state.setdefault("task_seq", max(1, len(state.get("completed_tasks") or []) + 1))
     state.setdefault("stats_written", state.get("status") != "active")
     state.setdefault("pending_stats", [])
+    state.setdefault("allow_same_family_model", False)
     if isinstance(state.get("task"), dict):
         task = state["task"]
         task.setdefault("task_uid", f"t{state['task_seq']}")
@@ -419,7 +420,7 @@ V4_TASK_DEFAULTS: dict[str, Any] = {
     "manifest": None, "manifest_meta": {"present": False, "explicit_pytest": False},
     "acceptance": None, "acceptance_pre": None, "check_sources": {}, "attempt": 0, "suppression": None,
     "harness": None, "shortcuts": [], "followups": [], "p2_split_rework_used": 0, "batch_rework_granted": {}, "plan_snap_seq": 0,
-    "task_ref": None, "contract_mode": "dir", "finish_mode": "trellis", "contract_fp": None, "free_rework_from": None,
+    "task_ref": None, "contract_mode": "dir", "finish_mode": "trellis", "contract_fp": None, "free_rework_from": None, "roster_selection": None,
 }
 
 def is_v4(state: dict[str, Any]) -> bool:
@@ -1974,12 +1975,17 @@ def approved_gates(task: dict[str, Any]) -> list[str]:
     return [f"{kind}:{d}" for key, kind in (("suppression", "suppress"), ("harness", "harness"))
             if (d := (task.get(key) or {}).get("digest")) and f"{kind}:{d}" in task["approvals"]]
 
+def format_reviewer_stamp(role: dict[str, Any]) -> str:
+    if role.get("same_family_distinct_model"):
+        return f"{role['family']}(same-family:{role['target']['model']})"
+    return str(role["family"])
+
 def rev2_trailer(state: dict[str, Any]) -> str:
     task = state["task"]
     v, ok, req = task.get("verification") or {}, passed_checks(task), required_checks(task)
     gates = [r for r in req if any(s.startswith("gate:") for s in r["sources"])]
     other = [r for r in req if not any(s.startswith(("gate:", "acceptance:")) for s in r["sources"])]
-    revs = ",".join(state["roles"][s]["family"] for s in state["reviewer_names"])
+    revs = ",".join(format_reviewer_stamp(state["roles"][s]) for s in state["reviewer_names"])
     out = [f"Dev-Loop-Run: {state['run_id']}", f"Dev-Loop-Task: {task_ref(task)}",
            f"Dev-Loop-Verified: attempt={v.get('attempt')} gate={sum((r['kind'], r['cmd']) in ok for r in gates)}/{len(gates)} acceptance={acceptance_tally(task)} "
            f"checks={sum((r['kind'], r['cmd']) in ok for r in other)}/{len(other)} attest={len(v.get('attestations') or [])} reviews={revs} rounds={task['round']}"]
@@ -2002,11 +2008,18 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
     red = {red_cmd(it) for it in acc.get("items") or [] if it["kind"] == "red"}
     base_res = {r["cmd"]: r for r in (acc.get("base") or {}).get("results") or [] if r.get("kind") == "pytest"}
     cell = lambda s: str(s if s not in (None, "") else "-").replace("|", "\\|").replace("\n", " ")  # noqa: E731
-    md = [f"# Dev-Loop Evidence: {verdict}", "", "## 1. Header", "", "| field | value |", "|---|---|"]
-    md += [f"| {k} | {cell(x)} |" for k, x in (
+    rs = task.get("roster_selection")
+    rs_label = (f"{rs.get('mode')}:{rs.get('tier')} ({','.join(rs.get('selected') or [])})" if isinstance(rs, dict) and rs.get("mode") == "degraded"
+                else (str(rs.get("mode")) if isinstance(rs, dict) else None))
+    hdr_rows: list[tuple[str, Any]] = [
         ("run", run_id), ("task", task_ref(task)), ("risk", task["risk"]), ("base", task["base_sha"]), ("candidate", task.get("candidate_tree")),
         ("work commit / pinned ref", fin.get("work_sha") or task.get("evidence_ref")), ("plan_fp", cred.get("plan_fp")),
-        ("P2 credential", "issued" if cred else "none"), ("policy_rev", state.get("policy_rev")), ("reason", reason))]
+        ("P2 credential", "issued" if cred else "none"), ("policy_rev", state.get("policy_rev")), ("reason", reason),
+    ]
+    if rs_label:
+        hdr_rows.append(("roster", rs_label))
+    md = [f"# Dev-Loop Evidence: {verdict}", "", "## 1. Header", "", "| field | value |", "|---|---|"]
+    md += [f"| {k} | {cell(x)} |" for k, x in hdr_rows]
     md += ["", "## 2. User request", "",
            f"Clarified goal frozen at kickoff: sha256 `{ur['sha256'][:12]}`, {len(ur['text'].splitlines())} line(s)." if ur.get("status") == "given" else "missing"]
     md += ["", f"## 3. Engine-verified checks (attempt {v.get('attempt')})", "",
@@ -2048,6 +2061,8 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
            f"regression_only skipped: {(task.get('metrics') or {}).get('regression_only_skipped', 0)}.", "",
            "| slot | family/model | jobs by scope | raised | fixed_without_evidence | withdrawn_without_evidence | late_blockers |", "|---|---|---|---|---|---|---|"]
     for s, st in sorted((state["stats"].get("slots") or {}).items()):
+        if s not in task["slots"]:
+            continue
         md.append(f"| {s} | {st['family']}/{st['model']} | {cell(json.dumps(st.get('scopes') or {}))} | {st.get('raised_important', 0)} | "
                   f"{st.get('fixed_without_evidence', 0)} | {st.get('withdrawn_without_evidence', 0)} | {st.get('late_blockers', 0)} |")
     md += ["", "## 6. Finding closure", "", "| id | severity/class | file:line | status | close_source | votes | human words |", "|---|---|---|---|---|---|---|"]
@@ -2077,6 +2092,7 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
         "round": task["round"], "base_sha": task["base_sha"], "residual_obligations": residual or [], "advice": task.get("advice") or [],
         "verification": v, "acceptance": acc, "suppression": sup, "harness": har, "shortcuts": task.get("shortcuts") or [],
         "followups": task.get("followups") or [], "user_request": {k: ur.get(k) for k in ("status", "sha256")},
+        "roster_selection": rs,
         "council": {f["id"]: f.get("council_votes") for f in task["findings"] if f.get("council_votes")},
         "findings": [{k: f.get(k) for k in ("id", "severity", "class", "file", "line", "status", "close_source", "waived_by")} for f in task["findings"]],
         "trailer": rev2_trailer(state) if verdict == "PASS" else None, "evidence_md": str(base / "evidence.md"),
@@ -2088,9 +2104,29 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
 # Roles, overrides, heterogeneity
 # ---------------------------------------------------------------------------
 
+def is_routing_group(raw: Any) -> bool:
+    return str(raw or "").strip().lower().startswith(("group/", "auto/"))
+
+def norm_model_id(raw: Any) -> str:
+    low = str(raw or "").strip().lower()
+    if not low or is_routing_group(low):
+        return ""
+    base = low.split("/")[-1]
+    return re.sub(r"\[\d+[mk]\]$", "", base)
+
+def role_models(role: dict[str, Any] | None) -> set[str]:
+    if not isinstance(role, dict):
+        return set()
+    out: set[str] = set()
+    for t in [role.get("target"), *((role.get("targets") or {}).values())]:
+        if isinstance(t, dict) and t.get("model"):
+            if m := norm_model_id(t["model"]):
+                out.add(m)
+    return out
+
 def infer_family(provider_id: str, model: str, cfg: dict[str, Any]) -> str | None:
     low = (model or "").strip().lower()
-    if not low or low.startswith(("group/", "auto/")):
+    if not low or is_routing_group(low):
         return None
     base = low.split("/")[-1]
     if base.startswith(("gpt-", "o1", "o3", "o4", "codex")):
@@ -2100,7 +2136,7 @@ def infer_family(provider_id: str, model: str, cfg: dict[str, Any]) -> str | Non
     if base.startswith("gemini-"):
         return "gemini"
     for fam in cfg.get("families", {}).values():
-        for k in ("t3_target", "t3_high_target", "t3_orchestrator_target"):
+        for k in ("t3_target", "t3_high_target", "t3_orchestrator_target", "t3_reviewer_target", "t3_reviewer_high_target"):
             t = fam.get(k)
             if t and t.get("providerInstanceId") == provider_id and t.get("model") == model:
                 return fam.get("family")
@@ -2110,21 +2146,43 @@ def make_slot(family: str, cfg: dict[str, Any], role_kind: str, use_high: bool =
     fcfg = cfg.get("families", {}).get(family)
     if not fcfg:
         halt("UNKNOWN_FAMILY", family=family)
-    tkey = "t3_orchestrator_target" if role_kind == "orchestrator" and "t3_orchestrator_target" in fcfg else (
-        "t3_high_target" if use_high and "t3_high_target" in fcfg else "t3_target"
-    )
-    target = json.loads(json.dumps(fcfg[tkey]))
-    inferred = infer_family(target.get("providerInstanceId", ""), target.get("model", ""), cfg)
-    if not inferred or inferred != fcfg.get("family"):
-        halt("INVALID_OR_MISMATCHED_CONFIG_TARGET", slot=role_kind, declared=fcfg.get("family"), inferred=inferred, model=target.get("model"))
-    return {
-        "family": inferred,
-        "role_type": "reviewer" if role_kind.startswith("reviewer") else role_kind,
+    is_rev = role_kind.startswith("reviewer")
+    if role_kind == "orchestrator" and "t3_orchestrator_target" in fcfg:
+        med_src = fcfg["t3_target"]
+        high_src = fcfg.get("t3_high_target") or med_src
+        target = json.loads(json.dumps(fcfg["t3_orchestrator_target"]))
+    elif is_rev:
+        med_src = fcfg.get("t3_reviewer_target") or fcfg["t3_target"]
+        if "t3_reviewer_high_target" in fcfg:
+            high_src = fcfg["t3_reviewer_high_target"]
+        elif "t3_reviewer_target" in fcfg:
+            high_src = fcfg["t3_reviewer_target"]
+        else:
+            high_src = fcfg.get("t3_high_target") or med_src
+        target = json.loads(json.dumps(high_src if use_high else med_src))
+    else:
+        med_src = fcfg["t3_target"]
+        high_src = fcfg.get("t3_high_target") or med_src
+        target = json.loads(json.dumps(high_src if use_high else med_src))
+    for cand_t in (target, med_src, high_src):
+        inferred = infer_family(cand_t.get("providerInstanceId", ""), cand_t.get("model", ""), cfg)
+        if not inferred or inferred != fcfg.get("family"):
+            halt("INVALID_OR_MISMATCHED_CONFIG_TARGET", slot=role_kind, declared=fcfg.get("family"), inferred=inferred, model=cand_t.get("model"))
+    out: dict[str, Any] = {
+        "family": fcfg["family"],
+        "role_type": "reviewer" if is_rev else role_kind,
         "target": target,
         # v4 effort tiering picks per job: medium by default, high for high-risk R1 and council.
-        "targets": {"medium": json.loads(json.dumps(fcfg["t3_target"])), "high": json.loads(json.dumps(fcfg.get("t3_high_target") or fcfg["t3_target"]))},
+        "targets": {"medium": json.loads(json.dumps(med_src)), "high": json.loads(json.dumps(high_src))},
         "quota_sources": json.loads(json.dumps(fcfg.get("quota_sources", []))),
+        "same_family_distinct_model": False,
     }
+    if isinstance(fcfg.get("instances"), list) and fcfg["instances"]:
+        insts = json.loads(json.dumps(fcfg["instances"]))
+        if any(not isinstance(it, dict) or not str(it.get("providerInstanceId") or "").strip() or not isinstance(it.get("quota_sources"), list) or not it["quota_sources"] for it in insts):
+            halt("INVALID_CONFIG_INSTANCES", family=family)
+        out["instances"] = insts
+    return out
 
 def apply_overrides(roles: dict[str, Any], targets: list[str], sources: list[str], cfg: dict[str, Any]) -> None:
     for spec in targets:
@@ -2146,6 +2204,8 @@ def apply_overrides(roles: dict[str, Any], targets: list[str], sources: list[str
         roles[slot]["family"] = fam
         roles[slot]["target"] = {"providerInstanceId": prov, "model": model, "options": opts}
         roles[slot]["targets"] = {"medium": dict(roles[slot]["target"]), "high": dict(roles[slot]["target"])}
+        roles[slot].pop("instances", None)
+        roles[slot].pop("active_instance_id", None)
         if fam in cfg.get("families", {}):
             roles[slot]["quota_sources"] = json.loads(json.dumps(cfg["families"][fam].get("quota_sources", [])))
 
@@ -2169,24 +2229,95 @@ def apply_overrides(roles: dict[str, Any], targets: list[str], sources: list[str
             else:
                 src["pool"] = ex
         roles[slot]["quota_sources"] = [src]
+        roles[slot].pop("instances", None)
+        roles[slot].pop("active_instance_id", None)
 
-def check_heterogeneity(code_authors: list[str], rev_roles: dict[str, dict[str, Any]]) -> list[str]:
-    errs, authors, seen = [], set(code_authors), {}
+def build_code_author_models(roles: dict[str, Any], imp_mode: str, code_authors: list[str]) -> dict[str, set[str]]:
+    imp = roles.get("implementer") or {}
+    orch = roles.get("orchestrator") or {}
+    out: dict[str, set[str]] = {}
+    for fam in code_authors:
+        mods: set[str] = set()
+        if imp.get("family") == fam:
+            mods |= role_models(imp)
+            if imp_mode == "self" and orch.get("family") == fam:
+                mods |= role_models(orch)
+        out[fam] = mods
+    return out
+
+def build_plan_author_models(roles: dict[str, Any], imp_mode: str, plan_authors: list[str]) -> dict[str, set[str]]:
+    orch = roles.get("orchestrator") or {}
+    imp = roles.get("implementer") or {}
+    out: dict[str, set[str]] = {}
+    for fam in plan_authors:
+        mods: set[str] = set()
+        if orch.get("family") == fam:
+            mods |= role_models(orch)
+            if imp_mode == "self" and imp.get("family") == fam:
+                mods |= role_models(imp)
+        out[fam] = mods
+    return out
+
+def check_heterogeneity(
+    code_authors: list[str], rev_roles: dict[str, dict[str, Any]], *,
+    author_models: dict[str, set[str]] | None = None, risk: str = "normal", allow_same_family: bool = False,
+) -> list[str]:
+    errs: list[str] = []
+    authors = set(code_authors)
+    seen: dict[str, str] = {}
+    same_fam_slots: list[str] = []
+    cross_fam_slots: list[str] = []
+    if not rev_roles:
+        return ["no reviewer slots configured"]
+    if risk == "high" and len(rev_roles) < 2:
+        errs.append(f"high risk requires at least 2 reviewers, got {sorted(rev_roles)}")
     for sname, s in rev_roles.items():
         fam = s.get("family")
+        raw_models = [str((t or {}).get("model") or "") for t in [s.get("target"), *((s.get("targets") or {}).values())] if isinstance(t, dict)]
         model = str((s.get("target") or {}).get("model") or "")
-        if not fam or model.lower().startswith(("group/", "auto/")):
+        if not fam or not model or any(is_routing_group(m) for m in raw_models if m):
             errs.append(f"{sname}: invalid family or group target {model!r}")
-        elif fam in authors:
-            errs.append(f"{sname} family '{fam}' intersects code_author_families {sorted(authors)}")
-        elif fam in seen:
+            continue
+        if fam in seen:
             errs.append(f"{sname} shares family '{fam}' with {seen[fam]}")
+            continue
+        seen[fam] = sname
+        if fam in authors:
+            slot_allowed = bool(allow_same_family or s.get("same_family_distinct_model"))
+            amods = (author_models or {}).get(fam) or set()
+            smods = role_models(s)
+            if not slot_allowed:
+                errs.append(f"{sname} family '{fam}' intersects code_author_families {sorted(authors)}")
+            elif not amods:
+                errs.append(f"{sname}: cannot verify distinct model against author family '{fam}' with unknown model")
+            elif not smods or (smods & amods):
+                errs.append(f"{sname} model {sorted(smods)} overlaps author model {sorted(amods)} in family '{fam}'")
+            elif same_fam_slots:
+                errs.append(f"{sname}: at most 1 same-family distinct-model reviewer allowed (already {same_fam_slots[0]})")
+            elif len(rev_roles) == 1 and not allow_same_family:
+                errs.append(f"{sname}: single-reviewer same-family requires explicit --allow-same-family-model")
+            else:
+                same_fam_slots.append(sname)
         else:
-            seen[fam] = sname
+            cross_fam_slots.append(sname)
+    if risk == "high" and len(cross_fam_slots) < 1:
+        errs.append("high risk requires at least 1 strictly cross-family reviewer")
     return errs
 
-def select_p2_slots(plan_authors: list[str], rev_names: list[str], roles: dict[str, Any], needed: int, risk: str) -> list[str]:
-    eligible = [s for s in rev_names if roles[s]["family"] not in plan_authors]
+def select_p2_slots(
+    plan_authors: list[str], rev_names: list[str], roles: dict[str, Any], needed: int, risk: str,
+    plan_author_models: dict[str, set[str]] | None = None,
+) -> list[str]:
+    cross = [s for s in rev_names if roles[s]["family"] not in plan_authors]
+    same_dist = [
+        s for s in rev_names
+        if s not in cross and roles[s].get("same_family_distinct_model")
+        and bool((plan_author_models or {}).get(roles[s]["family"]))
+        and not (role_models(roles[s]) & ((plan_author_models or {}).get(roles[s]["family"]) or set()))
+    ]
+    if risk == "high" and len(cross) < 1:
+        halt("HETEROGENEITY_VIOLATION", detail=f"High-risk plan review needs >=1 strictly cross-family reviewer disjoint from {plan_authors}")
+    eligible = cross + same_dist
     if risk != "high":
         needed = max(1, min(needed, len(eligible)))
     if len(eligible) < needed:
@@ -2195,7 +2326,7 @@ def select_p2_slots(plan_authors: list[str], rev_names: list[str], roles: dict[s
 
 
 # ---------------------------------------------------------------------------
-# Quota evaluation (D1 per-account & per-source isolation)
+# Quota evaluation (D1 per-account & per-source isolation + instance pools)
 # ---------------------------------------------------------------------------
 
 def parse_magpie_quota(raw: str) -> tuple[list[Any] | None, str | None]:
@@ -2245,9 +2376,9 @@ def parse_balance(raw: Any) -> tuple[float | None, str | None]:
 def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: str, policy: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     prov = src["provider"]
     merged = {**src, **policy.get("provider_overrides", {}).get(prov, {})}
-    exp_kind, pool_filter = merged.get("kind"), merged.get("pool")
+    exp_kind, pool_filter, user_filter = merged.get("kind"), merged.get("pool"), merged.get("user")
     entries = [e for e in raw_entries if isinstance(e, dict)]
-    matching = [e for e in entries if e.get("provider") == prov]
+    matching = [e for e in entries if e.get("provider") == prov and (not user_filter or e.get("user") == user_filter)]
     if exp_kind:
         allowed_kinds = {"subscription", "plan"} if exp_kind == "subscription" else {exp_kind}
         matching = [e for e in matching if e.get("kind") in allowed_kinds]
@@ -2345,6 +2476,128 @@ def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: st
         return {"state": "WAIT", "provider": prov, "unlock_at": min(waits), "warnings": errs}
     return {"state": "HALT", "provider": prov, "reason": "QUOTA_UNAVAILABLE_OR_ERROR", "details": errs}
 
+def apply_slot_instance(slot: dict[str, Any], inst_id: str) -> None:
+    slot["active_instance_id"] = inst_id
+    if isinstance(slot.get("target"), dict):
+        slot["target"]["providerInstanceId"] = inst_id
+    for tk in ("medium", "high"):
+        if isinstance((slot.get("targets") or {}).get(tk), dict):
+            slot["targets"][tk]["providerInstanceId"] = inst_id
+
+def eval_slot_quota(
+    slot: dict[str, Any] | None, entries: list[Any], policy: dict[str, Any], now: dt.datetime, *, mutate_instance: bool = False,
+) -> dict[str, Any]:
+    if not slot:
+        return {"state": "HALT", "reason": "UNKNOWN_OR_UNCONFIGURED_SLOT", "warnings": []}
+    insts = slot.get("instances")
+    if isinstance(insts, list) and insts:
+        warnings: list[str] = []
+        waits: list[dt.datetime] = []
+        inst_halts: list[dict[str, Any]] = []
+        chosen_id: str | None = None
+        for inst in insts:
+            iid = str(inst.get("providerInstanceId") or "").strip()
+            srcs = inst.get("quota_sources") or []
+            res = [eval_quota_source(src, entries, slot["role_type"], policy, now) for src in srcs]
+            for r in res:
+                warnings.extend(r.get("warnings") or [])
+            if any(r["state"] == "OK" for r in res):
+                if chosen_id is None:
+                    chosen_id = iid
+            else:
+                iw = [r["unlock_at"] for r in res if r["state"] == "WAIT" and r["unlock_at"] > now]
+                if iw:
+                    waits.append(min(iw))
+                else:
+                    inst_halts.append({"instance": iid, "sources": res})
+        if chosen_id is not None:
+            if mutate_instance:
+                apply_slot_instance(slot, chosen_id)
+            return {"state": "OK", "instance": chosen_id, "warnings": warnings}
+        if waits:
+            return {"state": "WAIT", "unlock_at": min(waits), "warnings": warnings}
+        return {"state": "HALT", "reason": "INSTANCE_POOL_EXHAUSTED", "instances": inst_halts, "warnings": warnings}
+    sources = slot.get("quota_sources") or []
+    if not sources:
+        return {"state": "HALT", "reason": "UNKNOWN_OR_UNCONFIGURED_SLOT", "warnings": []}
+    res = [eval_quota_source(src, entries, slot["role_type"], policy, now) for src in sources]
+    warnings = [w for r in res for w in (r.get("warnings") or [])]
+    if any(r["state"] == "OK" for r in res):
+        return {"state": "OK", "warnings": warnings}
+    wlist = [r["unlock_at"] for r in res if r["state"] == "WAIT" and r["unlock_at"] > now]
+    if wlist:
+        return {"state": "WAIT", "unlock_at": min(wlist), "warnings": warnings}
+    return {"state": "HALT", "sources": res, "warnings": warnings}
+
+def select_task_roster(
+    cfg: dict[str, Any], imp_fam: str, risk: str, base_roles: dict[str, Any], imp_mode: str,
+    plan_authors: list[str], *, allow_same_family_cli: bool = False,
+) -> tuple[list[tuple[str, bool]], dict[str, Any]]:
+    """Static task-boundary reviewer selection (round=0 only). Never runs mid-task."""
+    default_fams = list(cfg["review_order_by_author_family"].get(imp_fam, []))
+    primary = [(f, False) for f in default_fams]
+    qpol = cfg.get("quota_policy") or {}
+    rpol = cfg.get("review_policy") or {}
+    allow_sf_fb = bool(rpol.get("allow_same_family_distinct_model_fallback", False) or allow_same_family_cli)
+    allow_single_fb = bool(rpol.get("allow_normal_single_reviewer_fallback", False))
+    if not (allow_sf_fb or allow_single_fb) or len(default_fams) < 2:
+        return primary, {"mode": "primary", "reason": "fallback_disabled"}
+    entries, err = fetch_quota()
+    if err or entries is None:
+        return primary, {"mode": "primary", "reason": "quota_fetch_error_deferred"}
+    now = now_utc()
+    threshold_s = int(qpol.get("fallback_wait_threshold_seconds", 7200))
+
+    def probe_usable(fam: str) -> tuple[bool, str]:
+        probe = make_slot(fam, cfg, "reviewer_probe", use_high=(risk == "high"))
+        sq = eval_slot_quota(probe, entries, qpol, now, mutate_instance=False)
+        if sq["state"] == "OK":
+            return True, "ok"
+        if sq["state"] == "WAIT":
+            wait_s = max(0, int((sq["unlock_at"] - now).total_seconds()))
+            return wait_s <= threshold_s, f"wait:{wait_s}s"
+        return False, f"halt:{sq.get('reason') or 'quota_exhausted'}"
+
+    cross_eval = {f: probe_usable(f) for f in default_fams}
+    if all(ok for ok, _ in cross_eval.values()):
+        short_waits = {f: why for f, (ok, why) in cross_eval.items() if ok and why != "ok"}
+        return primary, {"mode": "primary", "reason": "primary_short_wait_sleep" if short_waits else "all_primary_ok",
+                         **({"short_waits": short_waits} if short_waits else {})}
+
+    usable_cross = [f for f in default_fams if cross_eval[f][0]]
+    blocked_cross = {f: cross_eval[f][1] for f in default_fams if not cross_eval[f][0]}
+    code_amods = build_code_author_models(base_roles, imp_mode, [imp_fam])
+    plan_amods = build_plan_author_models(base_roles, imp_mode, plan_authors)
+    same_probe = make_slot(imp_fam, cfg, "reviewer_probe", use_high=(risk == "high")) if imp_fam in cfg.get("families", {}) else None
+    same_mods = role_models(same_probe) if same_probe else set()
+    author_union = (code_amods.get(imp_fam) or set()) | ((plan_amods.get(imp_fam) or set()) if imp_fam in plan_authors else set())
+    same_distinct_ok = bool(
+        same_probe and same_mods and bool(code_amods.get(imp_fam))
+        and (imp_fam not in plan_authors or bool(plan_amods.get(imp_fam)))
+        and not (same_mods & author_union)
+    )
+    same_usable, same_why = probe_usable(imp_fam) if same_distinct_ok else (False, "same_model_or_unavailable")
+
+    if len(usable_cross) >= 1 and allow_sf_fb and same_usable and same_probe is not None:
+        return [(usable_cross[0], False), (imp_fam, True)], {
+            "mode": "degraded", "tier": "cross_plus_same_family_distinct_model",
+            "blocked": blocked_cross, "threshold_seconds": threshold_s,
+            "selected": [usable_cross[0], f"{imp_fam}:{same_probe['target']['model']}"],
+        }
+    if risk != "high" and allow_single_fb and len(usable_cross) >= 1:
+        return [(usable_cross[0], False)], {
+            "mode": "degraded", "tier": "normal_single_cross_family",
+            "blocked": blocked_cross, "threshold_seconds": threshold_s,
+            "selected": [usable_cross[0]],
+        }
+    if risk != "high" and allow_same_family_cli and same_usable and same_probe is not None:
+        return [(imp_fam, True)], {
+            "mode": "degraded", "tier": "normal_single_same_family_distinct_model",
+            "blocked": blocked_cross, "threshold_seconds": threshold_s,
+            "selected": [f"{imp_fam}:{same_probe['target']['model']}"],
+        }
+    return primary, {"mode": "primary_unmet", "blocked": blocked_cross, "same_family_probe": same_why, "threshold_seconds": threshold_s}
+
 def eval_quota_gate(state: dict[str, Any], needed_slots: list[str]) -> dict[str, Any]:
     entries, err = fetch_quota()
     if err or entries is None:
@@ -2354,20 +2607,17 @@ def eval_quota_gate(state: dict[str, Any], needed_slots: list[str]) -> dict[str,
     warnings = ["Ignored non-object entry in magpie quota output"] if any(not isinstance(e, dict) for e in entries) else []
     for sname in dict.fromkeys(needed_slots):
         slot = roles.get(sname)
-        sources = (slot or {}).get("quota_sources") or []
-        if not slot or not sources:
-            halts.append({"slot": sname, "reason": "UNKNOWN_OR_UNCONFIGURED_SLOT"})
+        sq = eval_slot_quota(slot, entries, policy, now, mutate_instance=True)
+        warnings.extend(sq.get("warnings") or [])
+        if sq["state"] == "OK":
             continue
-        res = [eval_quota_source(src, entries, slot["role_type"], policy, now) for src in sources]
-        for r in res:
-            warnings.extend(r.get("warnings") or [])
-        if any(r["state"] == "OK" for r in res):
-            continue
-        wlist = [r["unlock_at"] for r in res if r["state"] == "WAIT" and r["unlock_at"] > now]
-        if wlist:
-            waits[sname] = min(wlist)
+        if sq["state"] == "WAIT":
+            waits[sname] = sq["unlock_at"]
+        elif "sources" in sq:
+            halts.append({"slot": sname, "sources": sq["sources"]})
         else:
-            halts.append({"slot": sname, "sources": res})
+            halts.append({"slot": sname, "reason": sq.get("reason", "UNKNOWN_OR_UNCONFIGURED_SLOT"),
+                          **({"instances": sq["instances"]} if "instances" in sq else {})})
     if halts:
         return {"decision": "HALT", "reason": "QUOTA_SLOT_HALT", "halts": halts, "warnings": warnings}
     if not waits:
@@ -3774,7 +4024,8 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             if peek:
                 return {"status": "OK", "action": "P2_ACTIVATION_REQUIRED", "run_id": run_id, "task_dir": task["task_dir"]}, EXIT_OK
             need = int(state["review_policy"]["p2_high_risk_reviewers" if task["risk"] == "high" else "p2_default_reviewers"])
-            task["p2_slots"] = select_p2_slots(state["plan_author_families"], state["reviewer_names"], state["roles"], need, task["risk"])
+            plan_amods = build_plan_author_models(state["roles"], state.get("implementer_mode", "self"), state["plan_author_families"])
+            task["p2_slots"] = select_p2_slots(state["plan_author_families"], state["reviewer_names"], state["roles"], need, task["risk"], plan_amods)
             task["needs_p2"] = True
             log_event(repo, state, "p2_activated", reason="design.md added after start", p2_slots=task["p2_slots"])
             save_state(repo, state)
@@ -4024,7 +4275,9 @@ def init_task_state(
         halt("PLAN_INCOMPLETE", task_dir=task_dir, missing=["implement.md"])
     rpol = state_or_cfg["review_policy"]
     p2_need = int(rpol["p2_high_risk_reviewers"] if risk == "high" else rpol["p2_default_reviewers"])
-    p2_slots = select_p2_slots(plan_authors, rev_names, roles, p2_need, risk) if needs_p2 else []
+    imp_mode_cur = str(state_or_cfg.get("implementer_mode") or "self")
+    plan_amods = build_plan_author_models(roles, imp_mode_cur, plan_authors) if v4 else None
+    p2_slots = select_p2_slots(plan_authors, rev_names, roles, p2_need, risk, plan_amods) if needs_p2 else []
     extra: dict[str, Any] = {}
     if v4:
         if errs := [e for g in sensitive_cli or [] if (e := policy.validate_scope_glob(g))]:
@@ -4206,14 +4459,54 @@ def cmd_start(args: argparse.Namespace) -> None:
             scope = list(dict.fromkeys((meta.get("sensitive_cli") or []) + list(args.sensitive_scope or [])))
             new_queue = [q for q in state["queue"] if q != next_dir]
             next_uid = f"t{int(state.get('task_seq', 1)) + 1}"
+            allow_sf = bool(args.allow_same_family_model or state.get("allow_same_family_model"))
+            next_roles = json.loads(json.dumps(state["roles"]))
+            next_rev_names = list(state["reviewer_names"])
+            roster_meta: dict[str, Any] | None = None
+            if is_v4(state) and isinstance(state.get("config_snapshot"), dict) and not state.get("cli_pinned_reviewers"):
+                cfg_snap = state["config_snapshot"]
+                imp_fam_q = next_roles["implementer"]["family"]
+                sel_pairs, roster_meta = select_task_roster(
+                    cfg_snap, imp_fam_q, risk, next_roles, state.get("implementer_mode", "self"),
+                    state["plan_author_families"], allow_same_family_cli=allow_sf,
+                )
+                existing_rev_nums = [int(k.split("_", 1)[1]) for k in next_roles if k.startswith("reviewer_") and k.split("_", 1)[1].isdigit()]
+                next_num = max(existing_rev_nums, default=0) + 1
+                chosen_names: list[str] = []
+                for rfam, is_sf in sel_pairs:
+                    cand_slot = make_slot(rfam, cfg_snap, "reviewer_probe", use_high=(risk == "high"))
+                    cand_slot["same_family_distinct_model"] = bool(is_sf)
+                    cand_mod = norm_model_id(cand_slot["target"]["model"])
+                    matched = next(
+                        (sn for sn, sr in sorted(next_roles.items())
+                         if sn.startswith("reviewer_") and sn not in chosen_names
+                         and sr.get("family") == rfam
+                         and norm_model_id((sr.get("target") or {}).get("model")) == cand_mod
+                         and bool(sr.get("same_family_distinct_model")) == bool(is_sf)),
+                        None,
+                    )
+                    if matched is None:
+                        matched = f"reviewer_{next_num}"
+                        next_num += 1
+                    cand_slot["role_type"] = "reviewer"
+                    next_roles[matched] = cand_slot
+                    chosen_names.append(matched)
+                next_rev_names = chosen_names
+            code_authors_q = [next_roles["implementer"]["family"]]
+            code_amods_q = build_code_author_models(next_roles, state.get("implementer_mode", "self"), code_authors_q)
+            if errs := check_heterogeneity(code_authors_q, {s: next_roles[s] for s in next_rev_names},
+                                           author_models=code_amods_q, risk=risk, allow_same_family=allow_sf):
+                halt("HETEROGENEITY_VIOLATION", errors=errs)
             new_task = init_task_state(
-                repo, next_uid, next_dir, risk, state, state["plan_author_families"], state["reviewer_names"],
-                state["roles"], is_v4(state), scope, run_id=state["run_id"], user_request=state.get("user_request"),
+                repo, next_uid, next_dir, risk, state, state["plan_author_families"], next_rev_names,
+                next_roles, is_v4(state), scope, run_id=state["run_id"], user_request=state.get("user_request"),
             )
+            if roster_meta is not None:
+                new_task["roster_selection"] = roster_meta
             if meta.get("split_parent"):
                 new_task["split_parent"] = meta["split_parent"]
             if rev2(state):
-                freeze_or_halt(repo, {**state, "queue": new_queue, "task": new_task})
+                freeze_or_halt(repo, {**state, "roles": next_roles, "reviewer_names": next_rev_names, "queue": new_queue, "task": new_task})
             # B4 + B3: finalize previous task's SHARED meta & PASS/pending stats rows before replacing `state['task']`.
             reconcile_shared_meta(repo, state)
             pend_stats = list(state.get("pending_stats") or [])
@@ -4222,10 +4515,15 @@ def cmd_start(args: argparse.Namespace) -> None:
             if pend_stats:
                 append_stats(repo, pend_stats)
                 state["pending_stats"] = []
+            state["roles"] = next_roles
+            state["reviewer_names"] = next_rev_names
+            state["allow_same_family_model"] = allow_sf
             state["queue"] = new_queue
             state["task_seq"] = int(state.get("task_seq", 1)) + 1
-            state["code_author_families"] = [state["roles"]["implementer"]["family"]]
+            state["code_author_families"] = code_authors_q
             state["task"] = new_task
+            if isinstance(roster_meta, dict) and roster_meta.get("mode") == "degraded":
+                log_event(repo, state, "roster_degraded", **roster_meta)
             log_event(repo, state, "task_start", task_ref=task_ref(new_task))
             save_state(repo, state)
             payload, code = route(repo, state)
@@ -4257,6 +4555,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         if not v4cfg:
             native_flags = [f for cond, f in (
                 (bool(args.ephemeral), "--ephemeral"), (bool(accepts), "--accept"),
+                (bool(args.allow_same_family_model), "--allow-same-family-model"),
                 (is_goal_mode and user_request["status"] == "given", "--goal (without --task-dir)"),
             ) if cond]
             if native_flags:
@@ -4325,8 +4624,12 @@ def cmd_start(args: argparse.Namespace) -> None:
         else:
             halt("INVALID_IMPLEMENTER_SPEC", spec=imp_spec)
 
+        allow_sf_cli = bool(args.allow_same_family_model)
+        rev_overrides = any(str(sp).split("=", 1)[0].strip().startswith("reviewer_") for sp in [*(args.override_target or []), *(args.override_source or [])])
+        cli_pinned_rev = bool(args.reviewers or rev_overrides)
+        min_rev = 2 if (not v4cfg or risk == "high") else 1
         rev_fams = [x.strip() for x in args.reviewers.split(",") if x.strip()] if args.reviewers else list(cfg["review_order_by_author_family"].get(imp_fam, []))
-        if len(rev_fams) < 2:
+        if len(rev_fams) < min_rev:
             halt("NEED_TWO_HETEROGENEOUS_REVIEWERS", reviewers=rev_fams)
 
         if not is_goal_mode and v4cfg and user_request["status"] != "given" and (risk == "high" or (repo / task_dir / "design.md").is_file()):
@@ -4335,14 +4638,41 @@ def cmd_start(args: argparse.Namespace) -> None:
             "orchestrator": make_slot(orch_fam, cfg, "orchestrator"),
             "implementer": make_slot(imp_fam, cfg, "implementer", use_high=(risk == "high")),
         }
-        rev_names = [f"reviewer_{i}" for i in range(1, len(rev_fams) + 1)]
-        for sname, rfam in zip(rev_names, rev_fams):
-            roles[sname] = make_slot(rfam, cfg, sname, use_high=(risk == "high"))
-        apply_overrides(roles, args.override_target or [], args.override_source or [], cfg)
+        # Apply non-reviewer overrides first so author models reflect any --override-target on orchestrator/implementer before roster probing.
+        non_rev_t = [sp for sp in (args.override_target or []) if not sp.split("=", 1)[0].strip().startswith("reviewer_")]
+        non_rev_s = [sp for sp in (args.override_source or []) if not sp.split("=", 1)[0].strip().startswith("reviewer_")]
+        if non_rev_t or non_rev_s:
+            apply_overrides(roles, non_rev_t, non_rev_s, cfg)
+        plan_authors = [args.planner_family] if args.planner_family else list(dict.fromkeys([orch_fam, roles["orchestrator"]["family"]]))
+        roster_meta_init: dict[str, Any] | None = None
+        if v4cfg and not cli_pinned_rev:
+            sel_pairs, roster_meta_init = select_task_roster(
+                cfg, roles["implementer"]["family"], risk, roles, imp_mode, plan_authors, allow_same_family_cli=allow_sf_cli,
+            )
+            rev_names = [f"reviewer_{i}" for i in range(1, len(sel_pairs) + 1)]
+            for sname, (rfam, is_sf) in zip(rev_names, sel_pairs):
+                roles[sname] = make_slot(rfam, cfg, sname, use_high=(risk == "high"))
+                roles[sname]["same_family_distinct_model"] = bool(is_sf)
+        else:
+            rev_names = [f"reviewer_{i}" for i in range(1, len(rev_fams) + 1)]
+            for sname, rfam in zip(rev_names, rev_fams):
+                roles[sname] = make_slot(rfam, cfg, sname, use_high=(risk == "high"))
+            rev_t = [sp for sp in (args.override_target or []) if sp.split("=", 1)[0].strip().startswith("reviewer_")]
+            rev_s = [sp for sp in (args.override_source or []) if sp.split("=", 1)[0].strip().startswith("reviewer_")]
+            if rev_t or rev_s:
+                apply_overrides(roles, rev_t, rev_s, cfg)
+            if v4cfg:
+                roster_meta_init = {"mode": "cli_explicit", "selected": [f"{roles[s]['family']}:{roles[s]['target']['model']}" for s in rev_names]}
 
         code_authors = [roles["implementer"]["family"]]
         plan_authors = [args.planner_family] if args.planner_family else list(dict.fromkeys([orch_fam, roles["orchestrator"]["family"]]))
-        if errs := check_heterogeneity(code_authors, {s: roles[s] for s in rev_names}):
+        code_amods = build_code_author_models(roles, imp_mode, code_authors) if v4cfg else None
+        if allow_sf_cli and v4cfg:
+            for s in rev_names:
+                if roles[s]["family"] in set(code_authors) | set(plan_authors):
+                    roles[s]["same_family_distinct_model"] = True
+        if errs := check_heterogeneity(code_authors, {s: roles[s] for s in rev_names},
+                                       author_models=code_amods, risk=risk, allow_same_family=(allow_sf_cli and v4cfg)):
             halt("HETEROGENEITY_VIOLATION", errors=errs)
         if args.sensitive_scope and schema < 4:
             halt("SENSITIVE_SCOPE_REQUIRES_V4_CONFIG")
@@ -4362,9 +4692,11 @@ def cmd_start(args: argparse.Namespace) -> None:
         lease_written = False
         try:
             task_obj = init_task_state(
-                repo, "t1", task_dir, risk, {"review_policy": rpol}, plan_authors, rev_names, roles,
+                repo, "t1", task_dir, risk, {"review_policy": rpol, "implementer_mode": imp_mode}, plan_authors, rev_names, roles,
                 schema >= 4, args.sensitive_scope, run_id=run_id, user_request=user_request,
             )
+            if v4cfg and roster_meta_init is not None:
+                task_obj["roster_selection"] = roster_meta_init
             state: dict[str, Any] = {
                 "schema_version": schema, "layout": "native" if v4cfg else "legacy",
                 "run_id": run_id, "status": "active", "owner_thread_id": args.owner_thread,
@@ -4373,6 +4705,8 @@ def cmd_start(args: argparse.Namespace) -> None:
                 "implementer_mode": imp_mode, "plan_author_families": plan_authors, "code_author_families": code_authors,
                 "reviewer_names": rev_names, "roles": roles, "quota_policy": cfg["quota_policy"],
                 "review_policy": rpol, "sensitive_globs": cfg["sensitive_globs"],
+                "allow_same_family_model": bool(allow_sf_cli and v4cfg),
+                "cli_pinned_reviewers": cli_pinned_rev,
                 "budget": {"max_tasks_per_run": args.max_tasks if args.max_tasks is not None else int(cfg["budget"].get("max_tasks_per_run", 1)), "max_wall_time_seconds": wall_s},
                 "authorized_task_dirs": authorized_dirs, "queue": queue, "task_seq": 1, "tasks_completed": 0, "completed_tasks": [],
                 "pause": {"active": False, "generation": 0, "last_slot_resets": {}},
@@ -4383,6 +4717,7 @@ def cmd_start(args: argparse.Namespace) -> None:
             }
             if v4cfg:
                 state["policy_rev"] = POLICY_REV
+                state["config_snapshot"] = cfg
                 state["repo"] = {"common_dir": str(cdir), "git_dir": str(gdir), "toplevel": str(top)}
                 freeze_or_halt(repo, state)  # before any state or lease exists
             # I4: publish LOCAL lease BEFORE SHARED active state inside SharedLock so `--orphan` never observes an unleased live run.
@@ -4392,6 +4727,8 @@ def cmd_start(args: argparse.Namespace) -> None:
             try:
                 atomic_json(active_lease_path(repo), {"run_id": run_id, "owner_thread_id": args.owner_thread, "acquired_at": iso_now()})
                 lease_written = True
+                if v4cfg and isinstance(roster_meta_init, dict) and roster_meta_init.get("mode") == "degraded":
+                    log_event(repo, state, "roster_degraded", **roster_meta_init)
                 log_event(repo, state, "task_start", task_ref=task_ref(task_obj), schema_version=schema)
                 save_state(repo, state)
             finally:
@@ -4441,7 +4778,9 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
     if git_out(repo, "rev-parse", "--abbrev-ref", "HEAD") != state["branch"]:
         halt("BRANCH_CHANGED")
     new_authors = list(dict.fromkeys(state["code_author_families"] + [args.actor_family]))
-    if errs := check_heterogeneity(new_authors, {s: state["roles"][s] for s in state["reviewer_names"]}):
+    amods_rv = build_code_author_models(state["roles"], state.get("implementer_mode", "self"), new_authors) if is_v4(state) else None
+    if errs := check_heterogeneity(new_authors, {s: state["roles"][s] for s in state["reviewer_names"]},
+                                   author_models=amods_rv, risk=task["risk"], allow_same_family=bool(state.get("allow_same_family_model"))):
         halt("HETEROGENEITY_VIOLATION", errors=errs)
     cand = task["candidate_tree"]
     acc = task.get("acceptance") or {}
@@ -4656,7 +4995,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             halt("BRANCH_CHANGED")
 
         new_authors = list(dict.fromkeys(state["code_author_families"] + [args.actor_family]))
-        if errs := check_heterogeneity(new_authors, {s: state["roles"][s] for s in state["reviewer_names"]}):
+        amods_sn = build_code_author_models(state["roles"], state.get("implementer_mode", "self"), new_authors) if is_v4(state) else None
+        if errs := check_heterogeneity(new_authors, {s: state["roles"][s] for s in state["reviewer_names"]},
+                                       author_models=amods_sn, risk=task["risk"], allow_same_family=bool(state.get("allow_same_family_model"))):
             halt("HETEROGENEITY_VIOLATION", errors=errs)
 
         p_reason, p_detail, p_extra = inspect_pending_queue(repo, task["base_sha"], pending_dirs(state))
@@ -5337,7 +5678,7 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                 else:
                     v = task.get("verification") or {}
                     c_str = f"{len(v['checks'])}/{len(v['checks'])}" if v.get("checks") else f"none({v.get('no_checks_reason') or 'attest-only'})"
-                    revs = ",".join(state["roles"][s]["family"] for s in state["reviewer_names"])
+                    revs = ",".join(format_reviewer_stamp(state["roles"][s]) for s in state["reviewer_names"])
                     stamp = f"checks={c_str} attest={len(v.get('attestations') or [])} reviews={revs} rounds={task['round']}"
                     if waived := [f["id"] for f in task["findings"] if f["status"] == "accepted_dispute"]:
                         stamp += " waived=" + ",".join(waived)
@@ -6060,6 +6401,8 @@ def cmd_split(args: argparse.Namespace) -> None:
             state["reviewer_names"], state["roles"], True, scope, run_id=state["run_id"], user_request=state.get("user_request"),
         )
         child["split_parent"] = task_ref(task)
+        if task.get("roster_selection") is not None:
+            child["roster_selection"] = json.loads(json.dumps(task["roster_selection"]))
         if rev2(state):
             freeze_or_halt(repo, {**state, "authorized_task_dirs": auth, "queue": new_queue, "task": child})
         for j in task["jobs"].values():
@@ -6387,6 +6730,7 @@ def main() -> None:
             ("--sensitive-scope", {"action": "append", "default": []}),
             ("--goal", {"help": "Clarified, unambiguous goal specification translated from user intent (never raw chat words); '-' reads stdin"}),
             ("--ephemeral", {"action": "store_true"}), ("--accept", {"action": "append", "default": []}),
+            ("--allow-same-family-model", {"action": "store_true"}),
         ]),
         ("next", [("--run", {"required": True}), ("--peek", {"action": "store_true"})]),
         ("snapshot", [

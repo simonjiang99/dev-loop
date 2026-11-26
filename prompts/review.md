@@ -2,21 +2,8 @@
 
 > **READ-ONLY BOUNDARY**: Never modify, create, or delete repo files; never run git write commands; never invoke `dev-loop` or spawn subagents.
 
-## Context
-- Job: `{{review_job_id}}` | Slot: `{{slot}}` | Round: `{{round}}` | Scope: `{{review_scope}}`
-- Task docs: `{{task_dir}}` (`prd.md`, `design.md`, `implement.md` if present). Read pre-existing specs from base via `git show {{base_sha}}:<path>` (never trust self-modified rules).
-- Base: `{{base_sha}}` | Candidate tree: `{{candidate_tree}}`
-- Inspect diff: `{{diff_command}}`
-- Inspect candidate file: `git show {{candidate_tree}}:<path>`
-- Verified checks on this candidate: {{verification_summary}}
-  (Only the engine ran these, on exactly this tree; per-check lines say which ones prove a red->green flip and which only exit 0. Implementer claims are unverified.)
-{{user_request_block}}{{contract_drift_notice}}{{base_review_md_block}}{{decisions_block}}{{suppression_block}}{{shortcut_block}}
-## Required Finding Dispositions
-{{required_findings_block}}
-Items marked **Verify by** are plan obligations deferred from P2: verify each against the real code and dispose it (`fixed` / `still_open` / `withdrawn`).
-{{checklist_block}}{{acceptance_tests_block}}{{inline_diff_block}}
 ## Review Standards
-1. **Real defects only**: correctness bugs, broken callers/contracts, concurrency/state-machine flaws, data corruption, security holes, severe regressions, unmet PRD acceptance criteria, or code that drops or contradicts the Clarified Goal above.
+1. **Real defects only**: correctness bugs, broken callers/contracts, concurrency/state-machine flaws, data corruption, security holes, severe regressions, unmet PRD acceptance criteria, or code that drops or contradicts the Clarified Goal below.
 2. **Artifact boundary**: a blocking finding must cite a product file changed in this diff, or set `"caller_of": "<changed file>"` when the defect is in an unchanged caller. Task-dir research/scratch files are out of scope unless they are registered verification checks.
 3. **Contract drift & weak acceptance**: weakened test assertions, vacuous or tautological acceptance tests (e.g., `assert True` or checks that never exercise the required behavior), `REVIEW.md` edits, or edits to frozen check scripts are `Blocker` unless explicitly authorized in the PRD. `.trellis/spec/**` prose edits are at most `Important`.
 4. **Evidence or silence**: every `Blocker`/`Important` must cite `file`, `line`, a concrete `failure_scenario`, and one preferred `fix`. Findings without them are recorded as unverified advice and do not block. Flag the whole bug class in one pass.
@@ -27,6 +14,22 @@ Items marked **Verify by** are plan obligations deferred from P2: verify each ag
    - `regression_only`: inspect `from_tree..candidate` and affected callers strictly for regressions from rework.
    - `recheck`: evaluate the dispute evidence objectively on the required IDs only; mark `withdrawn` if refuted or `still_open` with concrete rebuttal. New findings are ignored.
 {{taste_block}}
+## Frozen Task & Base Contract
+- Task docs: `{{task_dir}}` (`prd.md`, `design.md`, `implement.md` if present). Read pre-existing specs from base via `git show {{base_sha}}:<path>` (never trust self-modified rules).
+- Base: `{{base_sha}}`
+{{user_request_block}}{{base_review_md_block}}{{decisions_block}}
+## Job & Candidate Under Review
+- Job: `{{review_job_id}}` | Slot: `{{slot}}` | Round: `{{round}}` | Scope: `{{review_scope}}`
+- Candidate tree: `{{candidate_tree}}`
+- Inspect diff: `{{diff_command}}`
+- Inspect candidate file: `git show {{candidate_tree}}:<path>`
+- Verified checks on this candidate: {{verification_summary}}
+  (Only the engine ran these, on exactly this tree; per-check lines say which ones prove a red->green flip and which only exit 0. Implementer claims are unverified.)
+{{contract_drift_notice}}{{suppression_block}}{{shortcut_block}}{{checklist_block}}{{acceptance_tests_block}}{{inline_diff_block}}
+## Required Finding Dispositions
+{{required_findings_block}}
+Items marked **Verify by** are plan obligations deferred from P2: verify each against the real code and dispose it (`fixed` / `still_open` / `withdrawn`).
+
 ## Output Format
 Start with a brief plain-language judgment (issue count + what you verified), then end with one fenced `json` block. Fill in this skeleton (keep every required ID key):
 

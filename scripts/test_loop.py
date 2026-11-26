@@ -3881,8 +3881,8 @@ class KernelPropertyTests(unittest.TestCase):
                     kernel.step(t, {"type": et, "id": "X", "verify_by": "v", "council_outcome": "deferred"})
 
 
-class PhaseA2NativeTests(_V4Harness):
-    """Phase A2 end-to-end suite (N1-N10): four-root layout, zero-init native repos, --ephemeral, --goal, dual ledger, orphan reclaim."""
+class _NativeHarness(_V4Harness):
+    """Shared zero-init native repo helpers."""
 
     def loop_in(self, cwd: Path, *args: str, stdin_text: str | None = None, expected_rc: int | None = None) -> tuple[int, dict]:
         env = os.environ.copy()
@@ -3918,6 +3918,10 @@ class PhaseA2NativeTests(_V4Harness):
         for label, text in blobs:
             for needle in forbidden:
                 self.assertNotIn(needle, text, f"leaked {needle!r} in {label}")
+
+
+class PhaseA2NativeTests(_NativeHarness):
+    """Phase A2 end-to-end suite (N1-N10): four-root layout, zero-init native repos, --ephemeral, --goal, dual ledger, orphan reclaim."""
 
     def test_a2_n01_zero_init_native_repo_no_trellis_no_gitignore_edits(self) -> None:
         r = self.make_bare_repo("n01")
@@ -5620,6 +5624,326 @@ class PhaseA2NativeTests(_V4Harness):
             self.assertEqual(policy.validate_manifest(
                 {"schema": 1, "suppressions": {"allow": [{"rule": ok_rule, "paths": ["a.py"], "reason": "plugin boundary"}]}}
             )[1], [], ok_rule)
+
+
+class RosterFallbackAndCacheTests(_NativeHarness):
+    """Task-boundary static roster degradation, guarded same-family distinct-model, normal single-review, instance pools & prefix cache."""
+
+    def set_windowed_quota(
+        self, *,
+        claude_5h: float = 80.0, claude_7d: float = 80.0, claude_wait_s: int = 1800,
+        codex_5h: float = 80.0, codex_7d: float = 80.0, codex_wait_s: int = 1800,
+        agy_5h: float = 80.0, agy_7d: float = 80.0, agy_wait_s: int = 1800,
+        extra: list | None = None,
+    ) -> None:
+        now = dt.datetime.now(dt.timezone.utc)
+        iso = lambda s: (now + dt.timedelta(seconds=s)).isoformat(timespec="seconds")  # noqa: E731
+        entries = [
+            {"provider": "claude", "kind": "subscription", "user": "c1", "windows": [
+                {"name": "5 hours", "remaining": claude_5h, "resetsAt": iso(claude_wait_s)},
+                {"name": "7 days", "remaining": claude_7d, "resetsAt": iso(claude_wait_s)},
+            ]},
+            {"provider": "codex", "kind": "subscription", "user": "x1", "windows": [
+                {"name": "5 hours", "remaining": codex_5h, "resetsAt": iso(codex_wait_s)},
+                {"name": "7 days", "remaining": codex_7d, "resetsAt": iso(codex_wait_s)},
+            ]},
+            {"provider": "agy-cli", "kind": "subscription", "user": "a1", "windows": [
+                {"name": "5 hours", "pool": "Gemini", "remaining": agy_5h, "resetsAt": iso(agy_wait_s)},
+                {"name": "7 days", "pool": "Gemini", "remaining": agy_7d, "resetsAt": iso(agy_wait_s)},
+            ]},
+        ]
+        if extra:
+            entries.extend(extra)
+        self.set_quota(json.dumps(entries))
+
+    def test_rf01_short_5h_wait_sleeps_without_degrading_primary_roster(self) -> None:
+        r = self.make_bare_repo("rf01")
+        td = r / ".devloop/tasks/t1"
+        td.mkdir(parents=True)
+        (td / "prd.md").write_text("# PRD\n" + ACCEPT_BLOCK)
+        (td / "design.md").write_text("# Design\n")
+        # Claude 5h window low, resets in 1h (<= 7200s threshold) -> MUST keep primary gpt+claude and SLEEP, NOT degrade!
+        self.set_windowed_quota(claude_5h=2.0, claude_7d=80.0, claude_wait_s=3600)
+        slp = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/t1", "--risk", "high", "--goal", "Short wait sleeps",
+                           "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=10)[1]
+        self.assertEqual(slp["action"], "SLEEP")
+        run_id = slp["run_id"]
+        st = json.loads(((r / ".git/dev-loop").resolve() / "runs" / f"{run_id}.json").read_text())
+        self.assertEqual(st["task"]["roster_selection"]["mode"], "primary")
+        self.assertEqual(st["task"]["roster_selection"]["reason"], "primary_short_wait_sleep")
+        self.assertEqual([st["roles"][s]["family"] for s in st["reviewer_names"]], ["gpt", "claude"])
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_rf02_long_7d_wait_degrades_at_start_locks_mid_task_and_stamps_evidence(self) -> None:
+        r = self.make_bare_repo("rf02")
+        td = r / ".devloop/tasks/t1"
+        td.mkdir(parents=True)
+        (td / "prd.md").write_text("# PRD\n" + ACCEPT_BLOCK)
+        (td / "design.md").write_text("# Design\n")
+        # Claude 7d exhausted for 5 days (432000s > 7200s) -> degrades at task start to [gpt, gemini:gemini-4-carbon]!
+        self.set_windowed_quota(claude_7d=1.0, claude_wait_s=5 * 86400)
+        p2 = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/t1", "--risk", "high", "--goal", "Degrade to carbon",
+                          "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        self.assertEqual((p2["action"], p2["mode"], len(p2["jobs"])), ("REVIEW", "plan", 2))
+        run_id = p2["run_id"]
+        self.assertEqual([j["target"]["model"] for j in p2["jobs"]], ["gpt-6.2-sol", "gemini-4-carbon"])
+        self.assertEqual([j["target"]["options"] for j in p2["jobs"]], [{"reasoningEffort": "high"}, {"thought_level": "high"}])
+        for j in p2["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "IMPLEMENT")
+
+        # P4 R1: reviewer_1 raises F1-1, reviewer_2 (carbon) passes.
+        (r / "app.py").write_text("def add(a, b):\n    return a + b + 0\n")
+        sn1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual([j["target"]["model"] for j in sn1["jobs"]], ["gpt-6.2-sol", "gemini-4-carbon"])
+        self.write_reply(sn1["jobs"][0], reply_json([F("Important", "app.py", "correctness", line=2)]))
+        self.write_reply(sn1["jobs"][1], PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REWORK")
+
+        # Dispute F1-1: because reviewer_2 shares family with author (`gemini`), council_voters has only 1 non-author (`gpt`),
+        # preventing same-family council collusion and routing cleanly to `recheck` on reviewer_1!
+        rc = self.loop_in(r, "dispute", "--run", run_id, "--id", "F1-1", "--evidence", "check", "--cite", "app.py:1-2", expected_rc=0)[1]
+        self.assertEqual([(j["slot"], j["scope"], j["target"]["model"]) for j in rc["jobs"]],
+                         [("reviewer_1", "recheck", "gpt-6.2-sol")])
+
+        # Even if Claude recovers to 100% mid-task while Codex hits a short 5h limit, mid-task NEVER swaps models (SLEEPs on Codex)!
+        self.write_reply(rc["jobs"][0], reply_json([], {"F1-1": {"status": "still_open", "evidence": "fix it"}}))
+        nd = self.loop_in(r, "ingest", "--run", run_id, expected_rc=20)[1]
+        self.assertEqual(nd["gate"], "TIER2_DISPUTE")
+        self.loop_in(r, "approve", "--run", run_id, "--target", "rework:F1-1", "--user-said", "will rework", expected_rc=0)
+        self.set_windowed_quota(claude_7d=95.0, codex_5h=2.0, codex_wait_s=1800)
+        (r / "app.py").write_text("def add(a, b):\n    return int(a) + int(b)\n")
+        slp2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=10)[1]
+        self.assertEqual(slp2["action"], "SLEEP")
+        self.set_windowed_quota()
+        woke = self.loop_in(r, "wake", "--run", run_id, "--gen", str(slp2["generation"]), "--owner-thread", "th1", expected_rc=0)[1]
+        self.assertEqual(woke["action"], "REVIEW")
+        for j in woke["jobs"]:
+            self.write_reply(j, reply_json([], {"F1-1": "fixed"}) if j["required_ids"] else PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        done = self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: rf02", "--summary", "verified", expected_rc=0)[1]
+        msg = run_git(r, "show", "-s", "--format=%B", done["work_sha"]).stdout
+        self.assertIn("reviews=gpt,gemini(same-family:gemini-4-carbon)", msg)
+        ev_md = Path(done["evidence_path"]).with_name("evidence.md").read_text()
+        self.assertIn("degraded:cross_plus_same_family_distinct_model (gpt,gemini:gemini-4-carbon)", ev_md)
+        shared = (r / ".git/dev-loop").resolve()
+        events = [json.loads(x) for x in (shared / "runs" / f"{run_id}.events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["kind"] == "roster_degraded" and e["tier"] == "cross_plus_same_family_distinct_model" for e in events))
+        self.loop_in(r, "finish-run", "--run", run_id, expected_rc=0)
+        self.assert_no_runtime_leak(r, shared, run_git(r, "rev-parse", "HEAD~1").stdout.strip())
+
+    def test_rf03_same_model_self_review_and_high_risk_zero_cross_always_blocked(self) -> None:
+        r = self.make_bare_repo("rf03")
+        td = r / ".devloop/tasks/t1"
+        td.mkdir(parents=True)
+        (td / "prd.md").write_text("# PRD\n" + ACCEPT_BLOCK)
+        (td / "design.md").write_text("# Design\n")
+        base_args = ("start", "--task-dir", ".devloop/tasks/t1", "--goal", "Guard checks", "--owner-thread", "th1", "--orchestrator-family", "gemini")
+        # 1) Same-family without --allow-same-family-model -> HETEROGENEITY_VIOLATION.
+        self.assertEqual(self.loop_in(r, *base_args, "--reviewers", "gpt,gemini", expected_rc=20)[1]["reason"], "HETEROGENEITY_VIOLATION")
+        # 2) Exact same model (neon reviewing neon) even with --allow-same-family-model -> HETEROGENEITY_VIOLATION.
+        self.assertEqual(
+            self.loop_in(r, *base_args, "--allow-same-family-model", "--reviewers", "gpt,gemini",
+                         "--override-target", "reviewer_2=antigravity_florette_ultra:gemini-4-neon:thought_level=high", expected_rc=20)[1]["reason"],
+            "HETEROGENEITY_VIOLATION",
+        )
+        # 3) Disguised provider-prefixed `[1m]` same model -> HETEROGENEITY_VIOLATION.
+        self.assertEqual(
+            self.loop_in(r, *base_args, "--allow-same-family-model", "--reviewers", "gpt,gemini",
+                         "--override-target", "reviewer_2=claudeAgent:agy-cli/gemini-4-neon[1m]", expected_rc=20)[1]["reason"],
+            "HETEROGENEITY_VIOLATION",
+        )
+        # 4) Orchestrator overridden to `gemini-4-carbon` with `implementer=self` -> `self` IS `carbon`, so `carbon` reviewer is blocked!
+        self.assertEqual(
+            self.loop_in(r, *base_args, "--allow-same-family-model", "--reviewers", "gpt,gemini",
+                         "--override-target", "orchestrator=antigravity_florette_ultra:gemini-4-carbon:thought_level=high", expected_rc=20)[1]["reason"],
+            "HETEROGENEITY_VIOLATION",
+        )
+        # 5) High-risk single reviewer -> NEED_TWO_HETEROGENEOUS_REVIEWERS.
+        self.assertEqual(self.loop_in(r, *base_args, "--risk", "high", "--reviewers", "gpt", expected_rc=20)[1]["reason"], "NEED_TWO_HETEROGENEOUS_REVIEWERS")
+        # 6) High-risk when BOTH gpt and claude are 7d-exhausted (>6h): even with --allow-same-family-model, refuses 0-cross degradation -> TIER2_QUOTA_HALT!
+        self.set_windowed_quota(claude_7d=1.0, claude_wait_s=5 * 86400, codex_7d=1.0, codex_wait_s=5 * 86400)
+        qhalt = self.loop_in(r, *base_args, "--risk", "high", "--allow-same-family-model", expected_rc=20)[1]
+        self.assertEqual((qhalt["action"], qhalt["gate"]["reason"]), ("TIER2_QUOTA_HALT", "WAIT_EXCEEDS_MAX_SINGLE_WAIT"))
+        self.loop_in(r, "finish-run", "--run", qhalt["run_id"], "--abort", expected_rc=0)
+
+    def test_rf04_normal_single_reviewer_modes_and_dispute_recheck_no_self_close(self) -> None:
+        r = self.make_bare_repo("rf04")
+        # Tier 2: orchestrator/self is overridden to `gemini-4-carbon` (so `gemini-4-carbon` reviewer cannot be used as distinct model)
+        # and `claude` 7d is exhausted -> degrades to single surviving cross-family `["gpt"]`!
+        self.set_windowed_quota(claude_7d=1.0, claude_wait_s=5 * 86400)
+        s_t2 = self.loop_in(
+            r, "start", "--goal", "Normal single cross", "--owner-thread", "th1", "--orchestrator-family", "gemini",
+            "--override-target", "orchestrator=antigravity_florette_ultra:gemini-4-carbon:thought_level=high", expected_rc=0,
+        )[1]
+        rid_t2 = s_t2["run_id"]
+        st_t2 = json.loads(((r / ".git/dev-loop").resolve() / "runs" / f"{rid_t2}.json").read_text())
+        self.assertEqual(st_t2["task"]["roster_selection"]["tier"], "normal_single_cross_family")
+        self.assertEqual([st_t2["roles"][s]["family"] for s in st_t2["reviewer_names"]], ["gpt"])
+        self.loop_in(r, "finish-run", "--run", rid_t2, "--abort", expected_rc=0)
+
+        # Tier 3: BOTH `claude` and `codex` 7d-exhausted on `--risk normal`:
+        # - Without `--allow-same-family-model`, keeps primary and halts at P4 dispatch (`TIER2_QUOTA_HALT`).
+        self.set_windowed_quota(claude_7d=1.0, claude_wait_s=5 * 86400, codex_7d=1.0, codex_wait_s=5 * 86400)
+        rid_no_sf = self.loop_in(r, "start", "--goal", "No silent same-family solo", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        qh = self.loop_in(r, "snapshot", "--run", rid_no_sf, "--actor-family", "gemini", "--no-checks-reason", "rf04", expected_rc=20)[1]
+        self.assertEqual((qh["action"], qh["gate"]["reason"]), ("TIER2_QUOTA_HALT", "WAIT_EXCEEDS_MAX_SINGLE_WAIT"))
+        self.loop_in(r, "finish-run", "--run", rid_no_sf, "--abort", expected_rc=0)
+        run_git(r, "checkout", "--", "app.py")
+
+        # - With explicit `--allow-same-family-model`, selects `gemini:gemini-4-carbon` solo review and routes dispute -> recheck -> NEEDS_DECISION!
+        rid_sf = self.loop_in(
+            r, "start", "--goal", "Opt-in carbon solo with evidence debate", "--allow-same-family-model",
+            "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0,
+        )[1]["run_id"]
+        (r / "app.py").write_text("v = 2\n")
+        sn = self.loop_in(r, "snapshot", "--run", rid_sf, "--actor-family", "gemini", "--no-checks-reason", "rf04", expected_rc=0)[1]
+        self.assertEqual([(j["slot"], j["target"]["model"]) for j in sn["jobs"]], [("reviewer_1", "gemini-4-carbon")])
+        self.write_reply(sn["jobs"][0], reply_json([F("Important", "app.py", "correctness", line=1)]))
+        self.assertEqual(self.loop_in(r, "ingest", "--run", rid_sf, expected_rc=0)[1]["action"], "REWORK")
+        rc = self.loop_in(r, "dispute", "--run", rid_sf, "--id", "F1-1", "--evidence", "intended", "--cite", "app.py:1", expected_rc=0)[1]
+        self.assertEqual([(j["slot"], j["scope"], j["target"]["model"]) for j in rc["jobs"]], [("reviewer_1", "recheck", "gemini-4-carbon")])
+        # Reviewer keeps F1-1 open -> escalates to human NEEDS_DECISION (author can NEVER self-close!).
+        self.write_reply(rc["jobs"][0], reply_json([], {"F1-1": {"status": "still_open", "evidence": "still broken"}}))
+        nd = self.loop_in(r, "ingest", "--run", rid_sf, expected_rc=20)[1]
+        self.assertEqual((nd["action"], nd["gate"]), ("NEEDS_DECISION", "TIER2_DISPUTE"))
+        self.assertEqual(self.loop_in(r, "approve", "--run", rid_sf, "--target", "dispute:F1-1", "--user-said", "waive", expected_rc=0)[1]["action"], "FINISH_TASK")
+        done = self.loop_in(r, "finish-task", "--run", rid_sf, "--title", "feat: solo", "--summary", "s", expected_rc=0)[1]
+        self.assertIn("reviews=gemini(same-family:gemini-4-carbon)", run_git(r, "show", "-s", "--format=%B", done["work_sha"]).stdout)
+        self.loop_in(r, "finish-run", "--run", rid_sf, expected_rc=0)
+
+    def test_rf05_queue_task_boundary_degradation_and_slot_stat_isolation(self) -> None:
+        r = self.make_bare_repo("rf05")
+        for d in (".devloop/tasks/q1", ".devloop/tasks/q2"):
+            (r / d).mkdir(parents=True)
+            (r / d / "prd.md").write_text(f"# {d}\n")
+        self.set_windowed_quota()
+        run_id = self.loop_in(
+            r, "start", "--task-dir", ".devloop/tasks/q1", "--queue", ".devloop/tasks/q2", "--max-tasks", "2",
+            "--goal", "Queue boundary fallback", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0,
+        )[1]["run_id"]
+        (r / "app.py").write_text("step = 1\n")
+        sn1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "q1", expected_rc=0)[1]
+        self.assertEqual([j["target"]["model"] for j in sn1["jobs"]], ["gpt-6.2-sol", "claude-opus-5-5"])
+        for j in sn1["jobs"]:
+            self.write_reply(j, PASS)
+        self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)
+        ft1 = self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: q1", "--summary", "s1", expected_rc=0)[1]
+        self.assertEqual(ft1["action"], "START_NEXT")
+        self.assertIn("reviews=gpt,claude", run_git(r, "show", "-s", "--format=%B", ft1["work_sha"]).stdout)
+
+        # Before Task 2 starts (`round=0`), Claude 7d hits floor -> Task 2 cleanly degrades to `reviewer_1` (gpt) + `reviewer_3` (gemini-4-carbon)!
+        self.set_windowed_quota(claude_7d=1.0, claude_wait_s=5 * 86400)
+        self.loop_in(r, "start", "--run", run_id, "--task-dir", ".devloop/tasks/q2", expected_rc=0)
+        (r / "app.py").write_text("step = 2\n")
+        sn2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "q2", expected_rc=0)[1]
+        self.assertEqual([(j["slot"], j["target"]["model"]) for j in sn2["jobs"]],
+                         [("reviewer_1", "gpt-6.2-sol"), ("reviewer_3", "gemini-4-carbon")])
+        for j in sn2["jobs"]:
+            self.write_reply(j, PASS)
+        self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)
+        ft2 = self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: q2", "--summary", "s2", expected_rc=0)[1]
+        self.assertEqual(ft2["action"], "FINISH_RUN")
+        self.assertIn("reviews=gpt,gemini(same-family:gemini-4-carbon)", run_git(r, "show", "-s", "--format=%B", ft2["work_sha"]).stdout)
+        ev2_md = Path(ft2["evidence_path"]).with_name("evidence.md").read_text()
+        self.assertIn("| reviewer_1 | gpt/gpt-6.2-sol |", ev2_md)
+        self.assertIn("| reviewer_3 | gemini/gemini-4-carbon |", ev2_md)
+        self.assertNotIn("| reviewer_2 |", ev2_md)
+
+        fin = self.loop_in(r, "finish-run", "--run", run_id, expected_rc=0)[1]
+        by_slot = {row["slot"]: (row["family"], row["model"], row["jobs"]) for row in fin["stats_rows"]}
+        self.assertEqual(by_slot, {
+            "reviewer_1": ("gpt", "gpt-6.2-sol", 2),
+            "reviewer_2": ("claude", "claude-opus-5-5", 1),
+            "reviewer_3": ("gemini", "gemini-4-carbon", 1),
+        })
+
+    def test_rf06_same_model_multi_instance_pool_failover(self) -> None:
+        r = self.make_bare_repo("rf06")
+        cfg = self.base_cfg()
+        cfg["families"]["gemini"]["instances"] = [
+            {"providerInstanceId": "antigravity_pro", "quota_sources": [{"provider": "agy-cli", "kind": "subscription", "pool": "Gemini", "user": "u1"}]},
+            {"providerInstanceId": "antigravity_resou888_pro", "quota_sources": [{"provider": "agy-cli", "kind": "subscription", "pool": "Gemini", "user": "u2"}]},
+        ]
+        cfg_p = Path(self._tmp.name) / "pool-roles.json"
+        cfg_p.write_text(json.dumps(cfg))
+        now = dt.datetime.now(dt.timezone.utc)
+        iso = lambda s: (now + dt.timedelta(seconds=s)).isoformat(timespec="seconds")  # noqa: E731
+
+        def set_pool(u1_rem: float, u2_rem: float) -> None:
+            self.set_quota(json.dumps([
+                {"provider": "codex", "kind": "subscription", "user": "x1", "windows": [
+                    {"name": "5 hours", "remaining": 80.0, "resetsAt": iso(1800)}, {"name": "7 days", "remaining": 80.0, "resetsAt": iso(1800)}]},
+                {"provider": "agy-cli", "kind": "subscription", "user": "u1", "windows": [
+                    {"name": "5 hours", "pool": "Gemini", "remaining": u1_rem, "resetsAt": iso(1800)}, {"name": "7 days", "pool": "Gemini", "remaining": 80.0, "resetsAt": iso(1800)}]},
+                {"provider": "agy-cli", "kind": "subscription", "user": "u2", "windows": [
+                    {"name": "5 hours", "pool": "Gemini", "remaining": u2_rem, "resetsAt": iso(1800)}, {"name": "7 days", "pool": "Gemini", "remaining": 80.0, "resetsAt": iso(1800)}]},
+            ]))
+
+        # R1: u1 exhausted (1%), u2 healthy (90%) -> selects `antigravity_resou888_pro` keeping `gemini-4-carbon`!
+        set_pool(1.0, 90.0)
+        run_id = self.loop_in(
+            r, "start", "--goal", "Instance pool failover", "--config", str(cfg_p), "--allow-same-family-model",
+            "--reviewers", "gpt,gemini", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0,
+        )[1]["run_id"]
+        (r / "app.py").write_text("p = 1\n")
+        sn1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "pool", expected_rc=0)[1]
+        j_gem1 = next(j for j in sn1["jobs"] if j["slot"] == "reviewer_2")
+        self.assertEqual((j_gem1["target"]["providerInstanceId"], j_gem1["target"]["model"]), ("antigravity_resou888_pro", "gemini-4-carbon"))
+        self.write_reply(sn1["jobs"][0], PASS)
+        self.write_reply(j_gem1, reply_json([F("Important", "app.py", "correctness", line=1)]))
+        self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)
+
+        # R2: u1 recovers (90%), u2 exhausted (1%) -> fails over to `antigravity_pro` with ZERO model change (`gemini-4-carbon`)!
+        set_pool(90.0, 1.0)
+        (r / "app.py").write_text("p = 2\n")
+        sn2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "pool", expected_rc=0)[1]
+        j_gem2 = next(j for j in sn2["jobs"] if j["slot"] == "reviewer_2")
+        self.assertEqual((j_gem2["target"]["providerInstanceId"], j_gem2["target"]["model"]), ("antigravity_pro", "gemini-4-carbon"))
+        # Both instances exhausted -> SLEEP (not HALT!)
+        set_pool(1.0, 1.0)
+        (r / "app.py").write_text("p = 3\n")
+        self.assertEqual(self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "pool", expected_rc=10)[1]["action"], "SLEEP")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_rf07_prompt_prefix_cache_invariance_and_recency_layout(self) -> None:
+        loop_mod = load_loop_module()
+        tdir = self.create_task("11-26-cache", with_design=True)
+        r1 = self.start(tdir, "--goal", "Keep prefix static across rounds\nLine 2 invariant")
+        run_id = r1["run_id"]
+        p2_r1_text = Path(r1["jobs"][0]["prompt_path"]).read_text()
+        self.write_reply(r1["jobs"][0], reply_json([F("Important", "prd.md", "untestable_acceptance", line=2, verify_by="python3 -c 'import app'")]))
+        self.ingest(run_id)
+        (self.repo / tdir / "prd.md").write_text("# PRD\nAcceptance: `python3 -c 'import app'`.\n")
+        delta_p2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        p2_r2_text = Path(delta_p2["jobs"][0]["prompt_path"]).read_text()
+        p2_cut = "## Job & Plan Snapshot Under Review"
+        self.assertGreater(p2_r1_text.index(p2_cut), 2000)
+        self.assertEqual(p2_r1_text[:p2_r1_text.index(p2_cut)], p2_r2_text[:p2_r2_text.index(p2_cut)])
+        self.write_reply(delta_p2["jobs"][0], reply_json(disp={"P1-1": {"status": "fixed"}}))
+        self.ingest(run_id)
+
+        sn1 = self.code_round(run_id, "x = 1\n", reply_json([F("Important", "app.py", "correctness", line=1)]), PASS,
+                              flags=("--check", "python3 -c 'import app'"))
+        p4_r1_text = Path(sn1["jobs"][0]["prompt_path"]).read_text()
+        self.ingest(run_id)
+        sn2 = self.code_round(run_id, "x = 2\n")
+        p4_r2_text = Path(sn2["jobs"][0]["prompt_path"]).read_text()
+        p4_cut = "## Job & Candidate Under Review"
+        self.assertGreater(p4_r1_text.index(p4_cut), 1800)
+        self.assertEqual(p4_r1_text[:p4_r1_text.index(p4_cut)], p4_r2_text[:p4_r2_text.index(p4_cut)])
+        # Recency attention: Required Finding Dispositions sit AFTER Inline Diff and right before Output Format!
+        self.assertLess(p4_r2_text.index("## Inline Diff"), p4_r2_text.index("## Required Finding Dispositions"))
+        self.assertLess(p4_r2_text.index("## Required Finding Dispositions"), p4_r2_text.index("## Output Format"))
+        # replay_prompt_meta extracts all fields accurately from the reordered layout.
+        meta = loop_mod.replay_prompt_meta(p4_r2_text)
+        self.assertEqual(meta["task_dir"], tdir)
+        self.assertEqual(meta["candidate"], sn2["candidate_tree"])
+        self.assertEqual(meta["from_tree"], sn1["candidate_tree"])
+        self.assertEqual(meta["checks"], ["python3 -c 'import app'"])
+        self.assertEqual(meta["required"], ["F1-1"])
+        self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
 
 
 if __name__ == "__main__":

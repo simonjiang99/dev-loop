@@ -25,6 +25,20 @@
           "thought_level": "xhigh"
         }
       },
+      "t3_reviewer_target": {
+        "providerInstanceId": "antigravity_florette_ultra",
+        "model": "gemini-4-carbon",
+        "options": {
+          "thought_level": "medium"
+        }
+      },
+      "t3_reviewer_high_target": {
+        "providerInstanceId": "antigravity_florette_ultra",
+        "model": "gemini-4-carbon",
+        "options": {
+          "thought_level": "high"
+        }
+      },
       "quota_sources": [
         {
           "provider": "agy-cli",
@@ -121,7 +135,8 @@
     "provider_overrides": {},
     "wakeup_buffer_seconds": 120,
     "fallback_wakeup_offset_seconds": 3600,
-    "max_single_wait_seconds": 21600
+    "max_single_wait_seconds": 21600,
+    "fallback_wait_threshold_seconds": 7200
   },
   "review_policy": {
     "max_code_review_rounds": 3,
@@ -132,7 +147,9 @@
     "regression_recheck_line_threshold": 120,
     "max_council_runs": 2,
     "council_rework_budget": 1,
-    "max_p2_reentries": 1
+    "max_p2_reentries": 1,
+    "allow_same_family_distinct_model_fallback": true,
+    "allow_normal_single_reviewer_fallback": true
   },
   "sensitive_globs": [
     "**/auth/**",
