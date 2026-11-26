@@ -294,6 +294,46 @@ def any_existing_lease(repo: Path) -> dict[str, Any] | None:
     """Only `cmd_start` checks both roots so a new run never collides with an active native or legacy run."""
     return read_lease_at(local_lease_path(repo)) or read_lease_at(legacy_lease_path(repo))
 
+_RUN_ID_DIR_RE = re.compile(r"^dl-[A-Za-z0-9._-]+$")
+
+def _cleanup_dangling_run_artifacts(repo: Path, rid: str, *, is_local: bool) -> None:
+    if not _RUN_ID_DIR_RE.fullmatch(rid):
+        return
+    root = shared_dir(repo) if is_local else legacy_dir(repo)
+    rdir = root / rid
+    if not rdir.is_symlink() and rdir.exists():
+        shutil.rmtree(rdir, ignore_errors=True)
+    if is_local:
+        safe_remove_view_run(repo, rid)
+
+def is_dangling_start_lease(repo: Path, lease: dict[str, Any] | None) -> bool:
+    """True when a non-corrupt lease names a run_id whose state file does not exist in SHARED or LEGACY
+    (only possible after SIGKILL between lease write and initial save_state in cmd_start)."""
+    if not isinstance(lease, dict) or lease.get("corrupt"):
+        return False
+    rid = lease.get("run_id")
+    if not isinstance(rid, str) or not rid or "/" in rid or "\\" in rid or rid in (".", ".."):
+        return False
+    return not (shared_dir(repo) / "runs" / f"{rid}.json").is_file() and not (legacy_dir(repo) / "runs" / f"{rid}.json").is_file()
+
+def reap_dangling_start_lease(repo: Path, only_run_id: str | None = None) -> str | None:
+    """Reap dangling cmd_start lease(s) while holding RepoLock(repo) and SharedLock(repo). Returns reaped run_id if any."""
+    reaped: str | None = None
+    for lp, is_local in ((local_lease_path(repo), True), (legacy_lease_path(repo), False)):
+        lease = read_lease_at(lp)
+        if not is_dangling_start_lease(repo, lease):
+            continue
+        rid = str(lease["run_id"])
+        if only_run_id is not None and rid != only_run_id:
+            continue
+        _cleanup_dangling_run_artifacts(repo, rid, is_local=is_local)
+        try:
+            lp.unlink()
+        except FileNotFoundError:
+            pass
+        reaped = rid
+    return reaped
+
 def assert_lease(repo: Path, run_id: str) -> None:
     bind_run(repo, run_id)
     lease = read_lease(repo)
@@ -310,6 +350,7 @@ def load_state(repo: Path, run_id: str, allow_old_rev: bool = False) -> dict[str
     state.setdefault("layout", _LAYOUT or "legacy")
     state.setdefault("task_seq", max(1, len(state.get("completed_tasks") or []) + 1))
     state.setdefault("stats_written", state.get("status") != "active")
+    state.setdefault("pending_stats", [])
     if isinstance(state.get("task"), dict):
         task = state["task"]
         task.setdefault("task_uid", f"t{state['task_seq']}")
@@ -551,14 +592,17 @@ def ensure_view_ignored(repo: Path) -> None:
 
 def safe_view_path(repo: Path, *parts: str) -> Path:
     """Return a path strictly inside `view_dir(repo)`, halting if VIEW or any subpath component is a symlink or escapes."""
-    cur = repo
+    top = layout(repo)[2]
+    cur = top
     for seg in Path(VIEW_REL).parts:
         cur = cur / seg
         if cur.is_symlink():
-            halt("RUNTIME_VIEW_UNSAFE_PATH", path=cur.relative_to(repo).as_posix(), detail="symlink in VIEW root")
+            halt("RUNTIME_VIEW_UNSAFE_PATH", path=cur.relative_to(top).as_posix(), detail="symlink in VIEW root")
     vroot = view_dir(repo)
     vroot.mkdir(parents=True, exist_ok=True)
     vroot_real = vroot.resolve()
+    if not vroot_real.is_relative_to(top):
+        halt("RUNTIME_VIEW_UNSAFE_PATH", path=str(vroot), detail="VIEW root escapes repository")
     cur = vroot
     for raw_part in parts:
         for seg in Path(raw_part).parts:
@@ -566,10 +610,36 @@ def safe_view_path(repo: Path, *parts: str) -> Path:
                 halt("RUNTIME_VIEW_UNSAFE_PATH", path=raw_part, detail="invalid VIEW path segment")
             cur = cur / seg
             if cur.is_symlink():
-                halt("RUNTIME_VIEW_UNSAFE_PATH", path=cur.relative_to(repo).as_posix(), detail="symlink in VIEW path")
+                halt("RUNTIME_VIEW_UNSAFE_PATH", path=cur.relative_to(top).as_posix(), detail="symlink in VIEW path")
     if cur.exists() and not cur.resolve().is_relative_to(vroot_real):
         halt("RUNTIME_VIEW_UNSAFE_PATH", path=str(cur), detail="VIEW path escapes VIEW root")
     return cur
+
+def safe_remove_view_run(repo: Path, run_id: str) -> None:
+    """Safely remove `VIEW/<run_id>` without traversing symlinked `.devloop` / `.devloop/.runtime` ancestors or escaping the worktree."""
+    if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+        return
+    top = layout(repo)[2]
+    cur = top
+    for seg in Path(VIEW_REL).parts:
+        cur = cur / seg
+        if cur.is_symlink() or not cur.is_dir():
+            return
+    vroot_real = cur.resolve()
+    if not vroot_real.is_relative_to(top):
+        return
+    vrun = cur / run_id
+    if vrun.is_symlink():
+        try:
+            vrun.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    if not vrun.exists():
+        return
+    if not vrun.resolve().is_relative_to(vroot_real):
+        return
+    shutil.rmtree(vrun, ignore_errors=True)
 
 def pending_dirs(state: dict[str, Any]) -> list[str]:
     """Queued task dirs not yet started (OBL-A2-1: always `state['queue']`, never `auth_dirs - {task_dir}`)."""
@@ -627,34 +697,58 @@ def make_pending_inputs(pend_files: dict[str, str | None]) -> dict[str, Any] | N
     digest = sha256_hex(json.dumps(sorted(pend_files.items())).encode())[:12]
     return {"count": len(pend_files), "digest": digest, "files": pend_files}
 
-def _to_repo_rel(repo: Path, raw: str) -> str | None:
-    """Normalize a repo-relative OR repo-absolute path (collapsing intermediate `.`/`..` and stripping `::node`/`:line`)."""
-    s = str(raw or "").strip().strip("`").replace("\\", "/")
+def _resolve_with_ancestor(p: Path) -> Path:
+    """Resolve the deepest existing ancestor of `p` (canonicalizing symlinks & macOS case) while preserving non-existent tail/globs."""
+    cur = p
+    tail: list[str] = []
+    while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+        tail.append(cur.name)
+        cur = cur.parent
+    try:
+        base = cur.resolve()
+    except OSError:
+        base = cur
+    return base.joinpath(*reversed(tail)) if tail else base
+
+def _to_repo_rels(repo: Path, raw: str) -> list[str]:
+    """Return distinct repo-relative representations for `raw` (collapsing `.`/`..`, `../<wt>/...` re-entry, symlinks, and absolute paths)."""
+    s = str(raw or "").strip().strip("`\"'").replace("\\", "/")
     if not s:
-        return None
+        return []
     s = s.split("::", 1)[0]
     s = re.sub(r":\d+(?:[-:]\d+)?$", "", s)
     if not s:
-        return None
+        return []
+    repo_real = repo.resolve()
+    bases = (repo, repo_real) if repo != repo_real else (repo,)
+    out: list[str] = []
+
+    def add_rel(rel: str | None) -> None:
+        if rel and rel not in (".", "..") and not rel.startswith(("/", "../")) and rel not in out:
+            out.append(rel)
+
+    cands: list[Path] = []
     if s.startswith("/"):
-        repo_real = repo.resolve()
-        cands = [Path(os.path.normpath(s))]
-        try:
-            cands.append(Path(s).resolve())
-        except OSError:
-            pass
-        for cand_p in cands:
-            for base_p in (repo, repo_real):
-                try:
-                    rel = cand_p.relative_to(base_p).as_posix()
-                    return None if rel == "." else rel
-                except ValueError:
-                    pass
-        return None
-    norm = posixpath.normpath(s)
-    if norm in ("", ".") or norm.startswith("/") or norm == ".." or norm.startswith("../"):
-        return None
-    return norm
+        p_norm = Path(os.path.normpath(s))
+        cands.extend([p_norm, _resolve_with_ancestor(p_norm)])
+    else:
+        norm = posixpath.normpath(s)
+        if norm not in ("", ".") and not norm.startswith("/") and norm != ".." and not norm.startswith("../"):
+            add_rel(norm)
+        for base_p in bases:
+            joined = Path(os.path.normpath(os.path.join(str(base_p), s)))
+            cands.extend([joined, _resolve_with_ancestor(joined)])
+    for cand_p in cands:
+        for base_p in bases:
+            try:
+                add_rel(cand_p.relative_to(base_p).as_posix())
+            except ValueError:
+                pass
+    return out
+
+def _to_repo_rel(repo: Path, raw: str) -> str | None:
+    rels = _to_repo_rels(repo, raw)
+    return rels[0] if rels else None
 
 def _is_under_banned(rel: str | None, banned: list[str], banned_lower: list[str]) -> bool:
     return bool(rel) and (is_under_any(rel, banned) or is_under_any(rel.lower(), banned_lower))
@@ -786,7 +880,7 @@ def pending_check_conflicts(
             conflicts.append({"source": source, "path": path})
 
     def check_token(source: str, raw: str) -> None:
-        if rel := _to_repo_rel(repo, raw):
+        for rel in _to_repo_rels(repo, raw):
             if _is_under_banned(rel, banned, banned_lower):
                 add(source, rel)
 
@@ -799,7 +893,7 @@ def pending_check_conflicts(
         exact, globs = policy.harness_command_specs(cmds)
         for p in sorted(exact | policy.registered_paths(cmds)):
             check_token("command", p)
-        # Also inspect raw shell words (incl. nested `sh -c '...'` words, absolute paths, intermediate `./`/`..`, and `flag=path`).
+        # Also inspect raw shell words (incl. nested `sh -c '...'` words, absolute paths, `../<wt>/` re-entry, and `flag=path`).
         extra_globs: set[str] = set()
         for cmd in cmds:
             raw_words = list(policy._shell_words(cmd))
@@ -812,7 +906,7 @@ def pending_check_conflicts(
                 for part in (w, w.split("=", 1)[1]) if "=" in w else (w,):
                     check_token("command", part)
                     if any(ch in part for ch in "*?["):
-                        if g_rel := _to_repo_rel(repo, part):
+                        for g_rel in _to_repo_rels(repo, part):
                             extra_globs.add(g_rel)
         all_globs = set(globs) | extra_globs
         if all_globs:
@@ -3023,7 +3117,12 @@ def append_stats(repo: Path, rows: list[dict[str, Any]]) -> list[dict[str, Any]]
                         existing.add((rec.get("run_id"), rec.get("slot"), rec.get("task_uid")))
                 except json.JSONDecodeError:
                     pass
-        to_write = [r for r in rows if (r.get("run_id"), r.get("slot"), r.get("task_uid")) not in existing]
+        to_write: list[dict[str, Any]] = []
+        for r in rows:
+            k = (r.get("run_id"), r.get("slot"), r.get("task_uid"))
+            if k not in existing:
+                existing.add(k)
+                to_write.append(r)
         if to_write:
             with open(sp, "a", encoding="utf-8") as fh:
                 for row in to_write:
@@ -3031,6 +3130,15 @@ def append_stats(repo: Path, rows: list[dict[str, Any]]) -> list[dict[str, Any]]
                 fh.flush()
                 os.fsync(fh.fileno())
         return to_write
+
+def flush_pending_stats(repo: Path, state: dict[str, Any]) -> None:
+    """Flush any durable pending task stats rows (e.g. from `split`) to stats.jsonl and clear them once durable."""
+    pend = state.get("pending_stats") or []
+    if not pend:
+        return
+    append_stats(repo, pend)
+    state["pending_stats"] = []
+    save_state(repo, state)
 
 def stop_with_evidence(repo: Path, state: dict[str, Any], residual: list[dict[str, Any]], reason: str) -> tuple[dict[str, Any], int]:
     task = state["task"]
@@ -3052,6 +3160,7 @@ def stop_with_evidence(repo: Path, state: dict[str, Any], residual: list[dict[st
     kstep(repo, state, {"type": "terminal", "state": "STOPPED_WITH_EVIDENCE", "reason": reason})
     task["evidence_path"] = str(path)
     save_state(repo, state)
+    flush_pending_stats(repo, state)
     append_stats(repo, [task_stats_row(state, "STOPPED_WITH_EVIDENCE")])
     return stopped_payload(state), EXIT_OK
 
@@ -3754,8 +3863,9 @@ def cmd_start(args: argparse.Namespace) -> None:
                 new_task["split_parent"] = meta["split_parent"]
             if rev2(state):
                 freeze_or_halt(repo, {**state, "queue": new_queue, "task": new_task})
-            # B4 + B3: finalize previous task's SHARED meta & PASS stats row before replacing `state['task']`.
+            # B4 + B3: finalize previous task's SHARED meta & PASS/pending stats rows before replacing `state['task']`.
             reconcile_shared_meta(repo, state)
+            flush_pending_stats(repo, state)
             if is_v4(state) and state["task"].get("terminal_state") == "PASS":
                 append_stats(repo, [task_stats_row(state, "PASS")])
             state["queue"] = new_queue
@@ -3768,6 +3878,9 @@ def cmd_start(args: argparse.Namespace) -> None:
 
         if not args.owner_thread or not args.orchestrator_family:
             halt("MISSING_REQUIRED_ARGS", need=["--owner-thread", "--orchestrator-family"])
+        if any_existing_lease(repo):
+            with SharedLock(repo):
+                reap_dangling_start_lease(repo)
         if existing := any_existing_lease(repo):
             halt("ACTIVE_RUN_ALREADY_EXISTS", lease=existing)
         branch = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
@@ -3900,6 +4013,7 @@ def cmd_start(args: argparse.Namespace) -> None:
                 "authorized_task_dirs": authorized_dirs, "queue": queue, "task_seq": 1, "tasks_completed": 0, "completed_tasks": [],
                 "pause": {"active": False, "generation": 0, "last_slot_resets": {}},
                 "stats": {"slots": {}, "task_rounds": [], "quota_sleeps": 0, "sleep_total_s": 0.0}, "stats_written": False,
+                "pending_stats": [],
                 "task": task_obj,
                 "user_request": user_request,  # run-level, frozen: queue tasks and split children share it; v3 only records it
             }
@@ -3927,11 +4041,7 @@ def cmd_start(args: argparse.Namespace) -> None:
                     pass
             shutil.rmtree(rt_dir(repo) / run_id, ignore_errors=True)
             if v4cfg:
-                vrun = view_dir(repo) / run_id
-                if vrun.is_symlink():
-                    vrun.unlink()
-                else:
-                    shutil.rmtree(vrun, ignore_errors=True)
+                safe_remove_view_run(repo, run_id)
             raise
         emit(*route(repo, state))
 
@@ -4494,6 +4604,9 @@ def dispute_proof(repo: Path, state: dict[str, Any], f: dict[str, Any], args: ar
         # A4: only extend existing credential in place when pending queue inputs also match the credential's recorded digest.
         if was_valid and pend_now == prev_pend and not credential_drifted_files(repo, task):
             task["verification"]["checks"] = [*task["verification"]["checks"], *results]
+        elif was_valid and pend_now != prev_pend:
+            # Invalidate the old credential explicitly so an already-registered dispute check cannot leave stale pending_inputs passing.
+            task["verification"] = {**(task.get("verification") or {}), "status": "stale", "reason": "PENDING_QUEUE_INPUTS_CHANGED"}
     cites = []
     for raw in args.cite or []:
         m = re.match(r"^(.*?)(?::(\d+)(?:-(\d+))?)?$", raw.strip())
@@ -4749,6 +4862,7 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             halt("BRANCH_CHANGED")
         if fin["stage"] == "done":
             reconcile_shared_meta(repo, state)
+            flush_pending_stats(repo, state)
             if is_v4(state) and task.get("terminal_state") == "PASS":
                 append_stats(repo, [task_stats_row(state, "PASS")])
             emit(*route(repo, state))
@@ -4931,8 +5045,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             fin["archive_paths"] = archive_scope
             if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha)):
                 halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
+            allowed_child = set(child_files)
             if auto_on:
-                allowed_child = set(child_files)
                 dirty = dirty_paths(repo, state)
                 if dirty and all(is_under_any(p, [task["task_dir"], arch_rel]) or p in child_files for p in dirty):
                     add_r = run_cmd(["git", "add", "-A", "--", *archive_scope], cwd=repo)
@@ -4957,7 +5071,18 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                     halt("ARCHIVE_LEFT_DIRTY_WORKTREE", files=dirty)
                 if git_out(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", task["task_dir"]) or not git_out(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", arch_rel):
                     halt("ARCHIVE_NOT_IN_HEAD")
-                # B2: post-commit verification catches any path added by git hooks during the archive commit.
+            else:
+                if bad_arch_staged := [
+                    p for p in staged_paths(repo)
+                    if (not is_under_any(p, [task["task_dir"], arch_rel]) and p not in allowed_child)
+                    or (is_under_any(p, pending) and (p not in allowed_child or not git_has(repo, work_sha, p)))
+                    or is_under_any(p, [VIEW_REL, *ledger.LEDGER_RELS])
+                ]:
+                    halt("ARCHIVE_SCOPE_VIOLATION", EXIT_TAMPERED, files=bad_arch_staged,
+                         detail="Unexpected staged paths left in real index after archive step.")
+            cur_arch_head = git_out(repo, "rev-parse", "HEAD")
+            if auto_on or cur_arch_head != work_sha:
+                # B2: post-commit verification catches any path added by git hooks or archive scripts (even when auto_on=False).
                 arch_committed, arch_err = diff_files(repo, work_sha, "HEAD")
                 bad_arch = [
                     p for p in (arch_committed or [])
@@ -4967,8 +5092,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                 ]
                 if arch_err or bad_arch:
                     halt("ARCHIVE_SCOPE_VIOLATION", EXIT_TAMPERED, files=bad_arch, detail=arch_err,
-                         work_sha=work_sha, archive_sha=git_out(repo, "rev-parse", "HEAD"))
-                fin["archive_sha"] = git_out(repo, "rev-parse", "HEAD")
+                         work_sha=work_sha, archive_sha=cur_arch_head)
+                fin["archive_sha"] = cur_arch_head
             fin["stage"] = "journal"
             save_state(repo, state)
 
@@ -5034,8 +5159,17 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             jst2 = inspect_journal_state(repo, work_sha, auto_on, is_v4(state), pending)
             if not (jst2["committed"] if auto_on else (jst2["in_journal"] and jst2["in_index"])):
                 halt("JOURNAL_VERIFICATION_FAILED", short_sha=work_sha[:7], state=jst2, dirty=dirty_paths(repo, state))
-            if auto_on:
-                # B2: post-commit verification catches anything add_session.py or git hooks swept into HEAD.
+            if bad_post := [
+                p for p in staged_paths(repo)
+                if not is_under_any(p, [".trellis/workspace"]) or is_under_any(p, [*pending, VIEW_REL, *ledger.LEDGER_RELS])
+            ]:
+                halt("JOURNAL_SCOPE_VIOLATION", EXIT_TAMPERED, files=bad_post,
+                     detail="Unexpected staged paths left in real index after journal step.")
+            cur_j_head = git_out(repo, "rev-parse", "HEAD")
+            if auto_on or cur_j_head != j_base:
+                # B2: post-commit verification catches anything add_session.py or git hooks swept into HEAD (even when session_auto_commit=false).
+                if run_cmd(["git", "merge-base", "--is-ancestor", j_base, "HEAD"], cwd=repo).returncode != 0:
+                    halt("JOURNAL_SCOPE_VIOLATION", EXIT_TAMPERED, detail=f"HEAD {cur_j_head} is not a descendant of {j_base}", journal_sha=cur_j_head)
                 j_committed, j_err = diff_files(repo, j_base, "HEAD")
                 bad_j = [
                     p for p in (j_committed or [])
@@ -5043,8 +5177,8 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                 ]
                 if j_err or bad_j:
                     halt("JOURNAL_SCOPE_VIOLATION", EXIT_TAMPERED, files=bad_j, detail=j_err,
-                         journal_sha=git_out(repo, "rev-parse", "HEAD"))
-                fin["journal_sha"] = git_out(repo, "rev-parse", "HEAD")
+                         journal_sha=cur_j_head)
+                fin["journal_sha"] = cur_j_head
             if rev2(state) and (probs := close_guard(repo, state, work_sha=work_sha)):
                 halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
             fin["stage"] = "done"
@@ -5068,6 +5202,7 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                 task["evidence_path"] = write_evidence(repo, state, "PASS")
         # B3: persist state FIRST (atomic commit point); write PASS stats row AFTER so an abort before save_state is never blocked.
         save_state(repo, state)
+        flush_pending_stats(repo, state)
         if is_v4(state):
             append_stats(repo, [task_stats_row(state, "PASS")])
         payload, code = route(repo, state)
@@ -5182,15 +5317,16 @@ def reconcile_shared_meta(repo: Path, state: dict[str, Any]) -> None:
 def sync_view_replies_to_shared(repo: Path, state: dict[str, Any]) -> None:
     """Before deleting VIEW/<run_id>/, archive any unarchived known-job VIEW replies into SHARED marked `uningested` (B4 + I5)."""
     reconcile_shared_meta(repo, state)
-    cur = repo
+    top = layout(repo)[2]
+    cur = top
     for seg in Path(VIEW_REL).parts:
         cur = cur / seg
-        if cur.is_symlink():
+        if cur.is_symlink() or not cur.is_dir():
             return
-    vroot = view_dir(repo)
-    if not vroot.is_dir():
-        return
+    vroot = cur
     vroot_real = vroot.resolve()
+    if not vroot_real.is_relative_to(top):
+        return
     vrun = vroot / state["run_id"]
     if vrun.is_symlink() or not vrun.is_dir() or not vrun.resolve().is_relative_to(vroot_real):
         return
@@ -5233,11 +5369,38 @@ def sync_view_replies_to_shared(repo: Path, state: dict[str, Any]) -> None:
                     m["reply_sha256"] = sha256_hex(raw)
                     atomic_json(mp, m)
 
+def clear_uncommitted_pass_evidence(repo: Path, run_id: str, task_uid: str) -> None:
+    """Independently remove uncommitted PASS evidence.md and/or evidence.json (safe across mid-write or mid-delete crashes)."""
+    ev_base = rt_dir(repo) / run_id / task_uid
+    ev_md = ev_base / "evidence.md"
+    if ev_md.is_file():
+        try:
+            with open(ev_md, "r", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline().strip()
+            if first_line == "# Dev-Loop Evidence: PASS":
+                ev_md.unlink()
+        except OSError:
+            pass
+    ev_json = ev_base / "evidence.json"
+    if ev_json.is_file():
+        try:
+            if json.loads(ev_json.read_text(encoding="utf-8")).get("verdict") == "PASS":
+                ev_json.unlink()
+        except (OSError, json.JSONDecodeError):
+            pass
+
 def cmd_finish_run(args: argparse.Namespace) -> None:
     if args.orphan and args.abort:
         halt("CONFLICTING_FLAGS", flags=["--orphan", "--abort"], detail="--orphan and --abort are mutually exclusive.")
     repo = git_root()
     with RepoLock(repo):
+        # I4: allow `finish-run --run <id> --abort` to recover a dangling lease left by SIGKILL before initial save_state.
+        if (args.abort and not (shared_dir(repo) / "runs" / f"{args.run}.json").is_file()
+                and not (legacy_dir(repo) / "runs" / f"{args.run}.json").is_file()):
+            with SharedLock(repo):
+                if reap_dangling_start_lease(repo, only_run_id=args.run):
+                    emit({"status": "OK", "action": "DONE", "run_id": args.run, "run_status": "aborted_dangling_lease",
+                          "refs_cleaned": 0, "stats_rows": []})
         # I4: acquire SharedLock BEFORE load_state for `--orphan` so concurrent reclaims serialize cleanly.
         lock_ctx = SharedLock(repo) if args.orphan else None
         if lock_ctx is not None:
@@ -5247,7 +5410,6 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
             if is_v4(state) and not rev2(state) and state["status"] == "active" and not args.abort and not args.orphan:
                 halt("POLICY_REV_UNSUPPORTED", policy_rev=state.get("policy_rev"), recovery=f"loop.py finish-run --run {args.run} --abort")
             was_active = state["status"] == "active"
-            task_stats_backfill: list[dict[str, Any]] = []
             if args.orphan:
                 if was_active:
                     if not is_native_layout(state) or not isinstance(state.get("repo"), dict):
@@ -5269,8 +5431,6 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                         task["evidence_path"] = str(ep)
                     state["status"] = "orphaned"
                     state["finished_at"] = iso_now()
-                    if is_v4(state) and task["finish"]["stage"] != "done" and task.get("terminal_state") != "STOPPED_WITH_EVIDENCE":
-                        task_stats_backfill.append(task_stats_row(state, "ORPHANED"))
                     gdir_hash = sha256_hex(str((state.get("repo") or {}).get("git_dir") or "").encode())[:12]
                     log_event(repo, state, "orphan_reclaimed", task_ref=task_ref(task), git_dir_hash=gdir_hash)
                     reconcile_shared_meta(repo, state)
@@ -5281,31 +5441,34 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                     halt("TASK_NOT_FINISHED_USE_ABORT")
                 state["status"] = "aborted" if args.abort else "stopped_with_evidence" if stopped else "completed"
                 state["finished_at"] = iso_now()
-                if is_v4(state) and args.abort and state["task"]["finish"]["stage"] != "done" and not stopped:
-                    # B3: discard any uncommitted PASS evidence left by a finish-task crash before save_state.
-                    ev_base = rt_dir(repo) / state["run_id"] / state["task"]["task_uid"]
-                    ev_json = ev_base / "evidence.json"
-                    if ev_json.is_file():
-                        try:
-                            if json.loads(ev_json.read_text(encoding="utf-8")).get("verdict") == "PASS":
-                                ev_json.unlink()
-                                if (ev_md := ev_base / "evidence.md").is_file():
-                                    ev_md.unlink()
-                        except (OSError, json.JSONDecodeError):
-                            pass
-                    task_stats_backfill.append(task_stats_row(state, "ABORTED"))
-            # B3: idempotently ensure a committed PASS / STOPPED_WITH_EVIDENCE task row exists in stats.jsonl.
+            # B3: persist terminal run status BEFORE appending stats, keeping `stats_written=False` until stats are durable!
+            if was_active:
+                save_state(repo, state)
+
+            cur_t = state["task"]
+            if (is_v4(state) and state["status"] == "aborted"
+                    and cur_t["finish"]["stage"] != "done"
+                    and cur_t.get("terminal_state") != "STOPPED_WITH_EVIDENCE"):
+                # B3: crash-safe cleanup of any uncommitted PASS evidence.md / evidence.json (runs on initial abort AND retries).
+                clear_uncommitted_pass_evidence(repo, state["run_id"], cur_t["task_uid"])
+
+            # B3: idempotently reconstruct task terminal stats row from persisted state (survives crash before append_stats).
+            task_stats_backfill: list[dict[str, Any]] = []
             if is_v4(state):
-                cur_t = state["task"]
                 if cur_t["finish"]["stage"] == "done" and cur_t.get("terminal_state") == "PASS":
                     task_stats_backfill.append(task_stats_row(state, "PASS"))
                 elif cur_t.get("terminal_state") == "STOPPED_WITH_EVIDENCE":
                     task_stats_backfill.append(task_stats_row(state, "STOPPED_WITH_EVIDENCE"))
+                elif state["status"] == "aborted":
+                    task_stats_backfill.append(task_stats_row(state, "ABORTED"))
+                elif state["status"] == "orphaned":
+                    task_stats_backfill.append(task_stats_row(state, "ORPHANED"))
 
             cleaned = cleanup_refs(repo, state["run_id"])
+            pend_stats = list(state.get("pending_stats") or [])
             rows: list[dict[str, Any]] = []
-            wrote_stats = False
-            if not state.get("stats_written"):
+            need_run_rows = not state.get("stats_written")
+            if need_run_rows:
                 rounds = state["stats"].get("task_rounds") or []
                 avg_r = round(sum(rounds) / len(rounds), 2) if rounds else 0.0
                 rows = [
@@ -5327,15 +5490,16 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                             row.update({k: st.get(k, 0) for k in ("fixed_without_evidence", "withdrawn_without_evidence", "late_blockers")})
                         if (c := council.get(row.get("family"))) and c.get("votes"):
                             row["council_dismiss_rate"] = round(c["dismiss"] / c["votes"], 2)
-                state["stats_written"] = True
-                wrote_stats = True
 
-            if was_active or wrote_stats:
+            all_stats = [*pend_stats, *task_stats_backfill, *rows]
+            if all_stats:
+                append_stats(repo, all_stats)
+            if need_run_rows or pend_stats:
+                if need_run_rows:
+                    state["stats_written"] = True
+                if pend_stats:
+                    state["pending_stats"] = []
                 save_state(repo, state)
-            if task_stats_backfill:
-                append_stats(repo, task_stats_backfill)
-            if rows:
-                append_stats(repo, rows)
             if args.orphan:
                 raw_gdir = (state.get("repo") or {}).get("git_dir")
                 if raw_gdir and Path(raw_gdir).resolve() != layout(repo)[1]:
@@ -5355,11 +5519,7 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                 if (is_native_layout(state) and (state.get("repo") or {}).get("git_dir") == str(layout(repo)[1])
                         and (rt_dir(repo) / "runs" / f"{state['run_id']}.json").is_file()):
                     sync_view_replies_to_shared(repo, state)
-                    vrun = view_dir(repo) / state["run_id"]
-                    if vrun.is_symlink():
-                        vrun.unlink()
-                    else:
-                        shutil.rmtree(vrun, ignore_errors=True)
+                    safe_remove_view_run(repo, state["run_id"])
             out = {"status": "OK", "action": "DONE", "run_id": state["run_id"], "run_status": state["status"], "refs_cleaned": cleaned, "stats_rows": rows}
             if state["task"].get("evidence_ref"):  # also on --abort / --orphan: the pinned evidence tree outlives the run
                 out.update(preserved_evidence_ref=state["task"]["evidence_ref"], unprocessed_queue=state.get("queue") or [])
@@ -5488,16 +5648,16 @@ def cmd_split(args: argparse.Namespace) -> None:
         state.setdefault("splits", []).append({"parent": task_ref(task), "task_uid": task["task_uid"], "children": child_refs, "recommendation": task.get("split"), "at": iso_now()})
         for c in children[1:]:
             state.setdefault("queue_meta", {})[c] = {"split_parent": task_ref(task), "risk": task["risk"], "sensitive_cli": scope}
-        # B4 + B3: reconcile parent task's SHARED meta before switching tasks, and write SPLIT stats row AFTER save_state.
+        # B4 + B3: reconcile parent task's SHARED meta and durably queue SPLIT stats row before switching tasks.
         reconcile_shared_meta(repo, state)
-        split_row = task_stats_row(state, "SPLIT")
+        state.setdefault("pending_stats", []).append(task_stats_row(state, "SPLIT"))
         log_event(repo, state, "split", parent=task_ref(task), children=child_refs)
         state["queue"] = new_queue
         state["task_seq"] = int(state.get("task_seq", 1)) + 1
         state["task"] = child
         log_event(repo, state, "task_start", task_ref=task_ref(child), split_parent=task_ref(task))
         save_state(repo, state)
-        append_stats(repo, [split_row])
+        flush_pending_stats(repo, state)
         emit(*route(repo, state))
 
 def cmd_ledger(args: argparse.Namespace) -> None:
@@ -5566,13 +5726,9 @@ def replay_task(
     degraded: set[str] = set()
     sjobs = state_jobs or {}
     has = lambda rev, p: git_ok and bool(rev) and git_has(repo, rev, p)  # noqa: E731
+    verified_jobs: list[tuple[re.Match[str], Path, bytes, dict[str, Any] | None]] = []
     for m, reply in jobs:
         jid = m.group(0)
-        _tuid, _seq, mode, rnd_s, slot, scope = m.groups()
-        rnd = int(rnd_s)
-        raw_bytes = reply.read_bytes()
-        text = raw_bytes.decode("utf-8", errors="replace")
-        prompt_p = reply.with_name(reply.name.replace(".reply.md", ".prompt.md"))
         meta_p = reply.with_name(reply.name.replace(".reply.md", ".meta.json"))
         jm = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else None
         sj = sjobs.get(jid)
@@ -5583,10 +5739,25 @@ def replay_task(
                 eff_status = sj["status"]
             if eff_status != "ingested":
                 continue  # the run never acted on this reply
+        raw_bytes = reply.read_bytes()
         exp_sha = (sj or {}).get("reply_sha256") or (jm or {}).get("reply_sha256")
         if exp_sha and sha256_hex(raw_bytes) != exp_sha:
             degraded.add("reply_digest_mismatch")
-            continue  # B4: fail closed — never score findings or dispositions from digest-mismatched reply bytes
+        else:
+            verified_jobs.append((m, reply, raw_bytes, jm))
+    if "reply_digest_mismatch" in degraded:
+        # B4: fail closed for the entire task — skipping one reply would renumber F<r>-<n>/P<r>-<n> IDs and misapply later dispositions.
+        return {
+            **res, "findings": [], "regression_only": [], "degraded": sorted(degraded),
+            "p2_halt_before": False, "p2_open_before": [], "p2_halt_after": False,
+            "p2_council_after": [], "p2_decide_after": [], "p2_deferred_after": [],
+            "p4_halt_before": False, "p4_open_before": [], "p4_halt_after": False, "p4_council_after": [],
+        }
+    for m, reply, raw_bytes, jm in verified_jobs:
+        _tuid, _seq, mode, rnd_s, slot, scope = m.groups()
+        rnd = int(rnd_s)
+        text = raw_bytes.decode("utf-8", errors="replace")
+        prompt_p = reply.with_name(reply.name.replace(".reply.md", ".prompt.md"))
         if jm is None:
             degraded.add("prompt_parse")
             meta = replay_prompt_meta(prompt_p.read_text(encoding="utf-8", errors="replace") if prompt_p.is_file() else "")

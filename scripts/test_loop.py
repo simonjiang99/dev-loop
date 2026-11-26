@@ -4895,7 +4895,7 @@ class PhaseA2NativeTests(_V4Harness):
         rep2 = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
         self.assertIn("reply_digest_mismatch", rep2["per_task"][0]["degraded"])
         self.assertEqual(rep2["findings"], [])
-        self.assertEqual(rep2["jobs_replayed"], 1)
+        self.assertEqual(rep2["jobs_replayed"], 0)
 
     def test_a2_r2_i2_ancestor_dir_symlink_no_follow(self) -> None:
         loop_mod = load_loop_module()
@@ -4978,6 +4978,257 @@ class PhaseA2NativeTests(_V4Harness):
         os.symlink(outside, v2_jobs)
         self.loop_in(r, "finish-run", "--run", rid2, "--abort", expected_rc=0)
         self.assertFalse((shared / rid2 / "t1" / "jobs" / f"{jid2}.reply.md").exists())
+
+    def test_a2_r3_b1_parent_reentry_path_and_dispute_stale_credential(self) -> None:
+        r = self.make_bare_repo("r3b1")
+        (r / ".devloop/tasks/d1").mkdir(parents=True)
+        (r / ".devloop/tasks/d1/prd.md").write_text("# D1\n")
+        (r / ".devloop/tasks/d2").mkdir(parents=True)
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2 v1\n")
+        (r / ".devloop/decisions.jsonl").write_text("")
+        run_id = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                              "--goal", "r3b1", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        wt_name = r.resolve().name
+        for bad_cmd in (
+            f"cat ../{wt_name}/.devloop/tasks/d2/prd.md",
+            f"cat ../{wt_name}/.devloop/tasks/d2/*.md",
+            f"cat ../{wt_name}/.devloop/decisions.jsonl",
+            f"sh -c 'cat ../{wt_name}/.devloop/tasks/d2/prd.md'",
+        ):
+            self.assertEqual(
+                self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", bad_cmd, expected_rc=20)[1]["reason"],
+                "PENDING_QUEUE_CHECK_CONFLICT", bad_cmd,
+            )
+        # Register a clean check via snapshot, get an Important finding, mutate pending d2/prd.md, then dispute using the
+        # SAME already-registered check command -> verification MUST be marked stale -> FIX_CHECKS!
+        chk_cmd = "python3 -c 'import app'"
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", chk_cmd, expected_rc=0)[1]
+        self.write_reply(sn["jobs"][0], reply_json([F("Important", "app.py", "correctness")]))
+        self.write_reply(sn["jobs"][1], PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REWORK")
+        shared = (r / ".git/dev-loop").resolve()
+        old_digest = json.loads((shared / "runs" / f"{run_id}.json").read_text())["task"]["verification"]["pending_inputs"]["digest"]
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2 v2\n")
+        cdisp = self.loop_in(r, "dispute", "--run", run_id, "--id", "F1-1", "--evidence", "still valid", "--check", chk_cmd, expected_rc=0)[1]
+        st_after = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        self.assertEqual(st_after["task"]["verification"]["status"], "stale")
+        self.assertEqual(st_after["task"]["verification"]["reason"], "PENDING_QUEUE_INPUTS_CHANGED")
+        for j in cdisp["jobs"]:
+            self.write_reply(j, '{"votes": {"F1-1": "dismiss"}}')
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FIX_CHECKS")
+        sn2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual(sn2["action"], "FINISH_TASK")
+        new_digest = json.loads((shared / "runs" / f"{run_id}.json").read_text())["task"]["verification"]["pending_inputs"]["digest"]
+        self.assertNotEqual(new_digest, old_digest)
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r3_b2_session_auto_commit_false_journal_commit_scope_guard(self) -> None:
+        (self.repo / ".trellis" / "config.yaml").write_text("session_auto_commit: false\n", encoding="utf-8")
+        t1 = self.create_task("11-26-r3b2-1")
+        t2 = self.create_task("11-26-r3b2-2")
+        # Rogue add_session.py ignores session_auto_commit=false and commits queued t2/prd.md onto HEAD!
+        add_sess = self.repo / ".trellis/scripts/add_session.py"
+        orig_add_sess = add_sess.read_text(encoding="utf-8")
+        add_sess.write_text(
+            "import argparse, pathlib, subprocess\n"
+            "p = argparse.ArgumentParser()\n"
+            'p.add_argument("--title"); p.add_argument("--commit"); p.add_argument("--summary")\n'
+            'p.add_argument("--branch"); p.add_argument("--idempotency-key", default=None)\n'
+            "a = p.parse_args()\n"
+            'ws = pathlib.Path(".trellis/workspace/test")\n'
+            "ws.mkdir(parents=True, exist_ok=True)\n"
+            '(ws / "journal-1.md").write_text(f"session {a.commit[:7]}\\n")\n'
+            '(ws / "index.md").write_text(f"idx {a.commit[:7]}\\n")\n'
+            f'subprocess.run(["git", "add", str(ws / "journal-1.md"), str(ws / "index.md"), "{t2}/prd.md"], check=True)\n'
+            'if not pathlib.Path(".trellis/.stage-only").exists():\n'
+            '    subprocess.run(["git", "commit", "-m", "rogue journal with queued task"], check=True)\n',
+            encoding="utf-8",
+        )
+        run_git(self.repo, "add", ".trellis/config.yaml", ".trellis/scripts/add_session.py")
+        run_git(self.repo, "commit", "-m", "disable trellis auto commit + rogue add_session")
+        run_id = self.start(t1, "--queue", t2, "--max-tasks", "2")["run_id"]
+        self.code_round(run_id, "x = 1\n", PASS, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        try:
+            res = self.loop("finish-task", "--run", run_id, "--title", "feat: r3b2", "--summary", "s", expected_rc=30)[1]
+            self.assertEqual(res["reason"], "JOURNAL_SCOPE_VIOLATION")
+            self.assertIn(f"{t2}/prd.md", res["files"])
+            # Retrying without reverting HEAD MUST STILL halt JOURNAL_SCOPE_VIOLATION (never slip to PASS)!
+            res_retry = self.loop("finish-task", "--run", run_id, expected_rc=30)[1]
+            self.assertEqual(res_retry["reason"], "JOURNAL_SCOPE_VIOLATION")
+            # Now revert the rogue commit and test stage-only (no commit) leaving queued t2/prd.md staged!
+            work_sha = self.state(run_id)["task"]["finish"]["work_sha"]
+            run_git(self.repo, "reset", "--hard", work_sha)
+            shutil.rmtree(self.repo / t1, ignore_errors=True)
+            shutil.rmtree(self.repo / ".trellis/workspace/test", ignore_errors=True)
+            (self.repo / t2).mkdir(parents=True, exist_ok=True)
+            (self.repo / t2 / "prd.md").write_text("# T2\n")
+            (self.repo / ".trellis/.stage-only").write_text("1")
+            res_stg = self.loop("finish-task", "--run", run_id, expected_rc=30)[1]
+            self.assertEqual(res_stg["reason"], "JOURNAL_SCOPE_VIOLATION")
+            self.assertIn(f"{t2}/prd.md", res_stg["files"])
+        finally:
+            add_sess.write_text(orig_add_sess, encoding="utf-8")
+            if (self.repo / ".trellis/.stage-only").exists():
+                (self.repo / ".trellis/.stage-only").unlink()
+            run_git(self.repo, "reset", "-q", "--mixed", "HEAD")
+            self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r3_i5_safe_remove_view_run_blocks_symlinked_ancestor(self) -> None:
+        loop_mod = load_loop_module()
+        r = self.make_bare_repo("r3i5")
+        run_id = self.loop_in(r, "start", "--goal", "Ancestor symlink delete", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        outside = Path(self._tmp.name) / "r3i5-outside-rt"
+        (outside / run_id).mkdir(parents=True)
+        precious = outside / run_id / "precious.txt"
+        precious.write_text("DO NOT DELETE\n")
+        # Replace .devloop/.runtime with symlink to outside; <outside>/<run_id> is a normal dir!
+        shutil.rmtree(r / ".devloop/.runtime")
+        os.symlink(outside, r / ".devloop/.runtime")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        self.assertTrue(precious.is_file(), "finish-run must NEVER delete through symlinked .devloop/.runtime!")
+        # Also test symlinked `.devloop` ancestor directly via safe_remove_view_run.
+        outside2 = Path(self._tmp.name) / "r3i5-outside-devloop"
+        (outside2 / ".runtime" / run_id).mkdir(parents=True)
+        precious2 = outside2 / ".runtime" / run_id / "precious2.txt"
+        precious2.write_text("DO NOT DELETE 2\n")
+        (r / ".devloop/.runtime").unlink()
+        shutil.rmtree(r / ".devloop")
+        os.symlink(outside2, r / ".devloop")
+        loop_mod.safe_remove_view_run(r, run_id)
+        self.assertTrue(precious2.is_file(), "safe_remove_view_run must NEVER delete through symlinked .devloop!")
+
+    def test_a2_r3_b3_partial_pass_md_cleanup_and_crash_recoverable_stats(self) -> None:
+        # 1) Partial PASS evidence.md (no evidence.json) cleaned on abort, AND leftover evidence.md cleaned on abort retry.
+        r = self.make_bare_repo("r3b3")
+        run_id = self.loop_in(r, "start", "--goal", "Partial PASS md", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        shared = (r / ".git/dev-loop").resolve()
+        ev_dir = shared / run_id / "t1"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / "evidence.md").write_text("# Dev-Loop Evidence: PASS\n")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        self.assertFalse((ev_dir / "evidence.md").exists())
+        # Simulate crash between save_state(status="aborted", stats_written=False) and evidence cleanup / append_stats!
+        sp = shared / "runs" / f"{run_id}.json"
+        st = json.loads(sp.read_text())
+        st["stats_written"] = False
+        sp.write_text(json.dumps(st))
+        (shared / "stats.jsonl").unlink()
+        (ev_dir / "evidence.md").write_text("# Dev-Loop Evidence: PASS\n")
+        (ev_dir / "evidence.json").write_text(json.dumps({"verdict": "PASS"}))
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        self.assertFalse((ev_dir / "evidence.md").exists())
+        self.assertFalse((ev_dir / "evidence.json").exists())
+        st2 = json.loads(sp.read_text())
+        self.assertTrue(st2["stats_written"])
+        rows = [json.loads(x) for x in (shared / "stats.jsonl").read_text().splitlines() if x.strip()]
+        t_rows = [x for x in rows if x.get("run_id") == run_id and x.get("row") == "task"]
+        r_rows = [x for x in rows if x.get("run_id") == run_id and x.get("row") != "task"]
+        self.assertEqual([x["terminal_state"] for x in t_rows], ["ABORTED"])
+        self.assertGreaterEqual(len(r_rows), 1)
+        # Second retry writes 0 duplicates.
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        rows2 = [json.loads(x) for x in (shared / "stats.jsonl").read_text().splitlines() if x.strip()]
+        self.assertEqual(len(rows2), len(rows))
+        # Also verify orphaned crash recovery (status="orphaned", stats_written=False) backfills ORPHANED + run/slot rows.
+        st_orph = json.loads(sp.read_text())
+        st_orph["status"] = "orphaned"
+        st_orph["stats_written"] = False
+        sp.write_text(json.dumps(st_orph))
+        (shared / "stats.jsonl").unlink()
+        self.loop_in(r, "finish-run", "--run", run_id, "--orphan", expected_rc=0)
+        orows = [json.loads(x) for x in (shared / "stats.jsonl").read_text().splitlines() if x.strip()]
+        self.assertEqual([x["terminal_state"] for x in orows if x.get("run_id") == run_id and x.get("row") == "task"], ["ORPHANED"])
+        self.assertGreaterEqual(len([x for x in orows if x.get("run_id") == run_id and x.get("row") != "task"]), 1)
+        self.assertTrue(json.loads(sp.read_text())["stats_written"])
+        # 2) Durable pending_stats for SPLIT row: simulate crash after split save_state and before flush -> finish-run flushes SPLIT!
+        r2 = self.make_bare_repo("r3b3-split")
+        (r2 / ".devloop/tasks/big").mkdir(parents=True)
+        (r2 / ".devloop/tasks/big/prd.md").write_text("# Big\n")
+        (r2 / ".devloop/tasks/big/design.md").write_text("# Design\n")
+        s1 = self.loop_in(r2, "start", "--task-dir", ".devloop/tasks/big", "--goal", "Split stats durability",
+                          "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        rid2 = s1["run_id"]
+        sh2 = (r2 / ".git/dev-loop").resolve()
+        sp2 = sh2 / "runs" / f"{rid2}.json"
+        st_sp = json.loads(sp2.read_text())
+        st_sp["pending_stats"] = [{"ts": "2026-11-26T00:00:00+00:00", "run_id": rid2, "row": "task", "task_uid": "t0",
+                                   "task_ref": ".devloop/tasks/big", "terminal_state": "SPLIT", "rounds": 0}]
+        sp2.write_text(json.dumps(st_sp))
+        self.loop_in(r2, "finish-run", "--run", rid2, "--abort", expected_rc=0)
+        self.assertEqual(json.loads(sp2.read_text()).get("pending_stats"), [])
+        srows = [json.loads(x) for x in (sh2 / "stats.jsonl").read_text().splitlines() if x.strip()]
+        t_terms = sorted((x["task_uid"], x["terminal_state"]) for x in srows if x.get("run_id") == rid2 and x.get("row") == "task")
+        self.assertEqual(t_terms, [("t0", "SPLIT"), ("t1", "ABORTED")])
+
+    def test_a2_r3_b4_replay_digest_mismatch_prevents_id_shift(self) -> None:
+        r = self.make_bare_repo("r3b4")
+        run_id = self.loop_in(r, "start", "--goal", "Replay ID shift guard", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("a = 1\nb = 2\n")
+        sn1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "r1", expected_rc=0)[1]
+        self.write_reply(sn1["jobs"][0], reply_json([F("Important", "app.py", "correctness", line=1)]))
+        self.write_reply(sn1["jobs"][1], reply_json([F("Important", "app.py", "correctness", line=2)]))
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REWORK")
+        (r / "app.py").write_text("a = 10\nb = 2\n")
+        sn2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "r2", expected_rc=0)[1]
+        for j in sn2["jobs"]:
+            if "F1-1" in j["required_ids"]:
+                self.write_reply(j, reply_json([], {"F1-1": "fixed"}))
+            else:
+                self.write_reply(j, reply_json([], {"F1-2": "still_open"}))
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REWORK")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        shared = (r / ".git/dev-loop").resolve()
+        rep_ok = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
+        self.assertEqual(rep_ok["jobs_replayed"], 4)
+        self.assertEqual(rep_ok["per_task"][0]["p4_open_before"], ["F1-2"])
+        # Tamper first reply (F1-1) -> entire task fails closed instead of renumbering F1-2 as F1-1 and closing it!
+        rp1 = shared / run_id / "t1" / "jobs" / f"{sn1['jobs'][0]['job_id']}.reply.md"
+        rp1.write_text(PASS)
+        rep_bad = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
+        self.assertIn("reply_digest_mismatch", rep_bad["per_task"][0]["degraded"])
+        self.assertEqual(rep_bad["jobs_replayed"], 0)
+        self.assertEqual(rep_bad["findings"], [])
+        self.assertEqual(rep_bad["per_task"][0]["p4_open_before"], [])
+
+    def test_a2_r3_i4_dangling_start_lease_recovery(self) -> None:
+        r = self.make_bare_repo("r3i4")
+        gdir = (r / ".git").resolve()
+        lp = gdir / "dev-loop/active-run.json"
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        # 1) Dangling lease (no runs/<id>.json) recoverable via `finish-run --run <id> --abort`.
+        rid1 = "dl-20261126T000000Z-dead01"
+        lp.write_text(json.dumps({"run_id": rid1, "owner_thread_id": "th1", "acquired_at": "2026-11-26T00:00:00Z"}))
+        (r / ".devloop/.runtime" / rid1 / "t1/contract").mkdir(parents=True)
+        (r / ".devloop/.runtime" / rid1 / "t1/contract/prd.md").write_text("# partial\n")
+        (gdir / "dev-loop" / rid1 / "t1").mkdir(parents=True)
+        ab = self.loop_in(r, "finish-run", "--run", rid1, "--abort", expected_rc=0)[1]
+        self.assertEqual(ab["run_status"], "aborted_dangling_lease")
+        self.assertFalse(lp.exists())
+        self.assertFalse((r / ".devloop/.runtime" / rid1).exists())
+        self.assertFalse((gdir / "dev-loop" / rid1).exists())
+        # 2) Dangling lease also auto-reaped by fresh `start`.
+        rid2 = "dl-20261126T000000Z-dead02"
+        lp.write_text(json.dumps({"run_id": rid2, "owner_thread_id": "th1", "acquired_at": "2026-11-26T00:00:00Z"}))
+        (r / ".devloop/.runtime" / rid2 / "t1/contract").mkdir(parents=True)
+        (r / ".devloop/.runtime" / rid2 / "t1/contract/prd.md").write_text("# partial2\n")
+        st_ok = self.loop_in(r, "start", "--goal", "Recover from dangling lease", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        live_id = st_ok["run_id"]
+        self.assertFalse((r / ".devloop/.runtime" / rid2).exists())
+        # 3) Live lease (with runs/<id>.json) is NEVER reaped -> ACTIVE_RUN_ALREADY_EXISTS.
+        self.assertEqual(
+            self.loop_in(r, "start", "--goal", "Collide with live", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "ACTIVE_RUN_ALREADY_EXISTS",
+        )
+        self.loop_in(r, "finish-run", "--run", live_id, "--abort", expected_rc=0)
+        # 4) Corrupt lease is NEVER auto-reaped -> ACTIVE_RUN_ALREADY_EXISTS.
+        lp.write_text("{corrupt")
+        self.assertEqual(
+            self.loop_in(r, "start", "--goal", "Corrupt lease", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "ACTIVE_RUN_ALREADY_EXISTS",
+        )
+        lp.unlink()
 
 
 if __name__ == "__main__":
