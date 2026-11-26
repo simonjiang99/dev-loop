@@ -2708,6 +2708,7 @@ class DevLoopV4Tests(_V4Harness):
         snap = self.code_round(run_id, MUL_OK, PASS, PASS)
         self.assertEqual(snap["action"], "REVIEW")
         v = self.state(run_id)["task"]["verification"]
+        self.assertTrue(Path(v["dir"]).is_relative_to(self.rt()))  # durable attempt dir lives in SHARED
         art = v["checks"][1]["artifacts"][0]
         self.assertEqual(Path(art["path"]), Path(v["dir"]) / "art" / "2" / "report.txt")  # OBL-A1-6: attempt_dir/art/<i>/
         self.assertEqual(art["sha256"], hashlib.sha256(b"mul ok").hexdigest())
@@ -2716,10 +2717,14 @@ class DevLoopV4Tests(_V4Harness):
         self.assertEqual(hashlib.sha256(Path(art["view_path"]).read_bytes()).hexdigest(), art["sha256"])
         self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
         done = self.loop("finish-task", "--run", run_id, "--title", "feat: mul", "--summary", "s", expected_rc=0)[1]
-        md = Path(done["evidence_path"]).with_name("evidence.md").read_text()
+        ev_dir = Path(done["evidence_path"]).parent
+        md = (ev_dir / "evidence.md").read_text()
         self.assertIn(hashlib.sha256(goal.encode()).hexdigest()[:12], md)
         self.assertIn("red(assert) → green (env identical)", md)
-        self.assertIn(art["view_path"], md)
+        rel_art = Path(art["path"]).relative_to(ev_dir).as_posix()
+        self.assertIn(rel_art, md)  # I1: durable relative path inside SHARED survives VIEW cleanup
+        self.assertNotIn(art["view_path"], md)
+        self.assertEqual(hashlib.sha256((ev_dir / rel_art).read_bytes()).hexdigest(), art["sha256"])
         self.assertIn(art["sha256"][:12], md)
         self.assertIn("acceptance=2/2(red@base=1)", run_git(self.repo, "show", "-s", "--format=%B", done["work_sha"]).stdout)
 
@@ -3923,6 +3928,7 @@ class PhaseA2NativeTests(_V4Harness):
 
     def test_a2_n02_linked_worktrees_concurrent_and_orphan_reclaim(self) -> None:
         r = self.make_bare_repo("n02")
+        base = run_git(r, "rev-parse", "HEAD").stdout.strip()
         wt2 = Path(self._tmp.name) / "n02-wt2"
         run_git(r, "worktree", "add", "-b", "feat/wt2", str(wt2))
         shared = (r / ".git" / "dev-loop").resolve()
@@ -3977,6 +3983,19 @@ class PhaseA2NativeTests(_V4Harness):
         keys = [(x.get("run_id"), x.get("slot"), x.get("task_uid")) for x in stats]
         self.assertEqual(len(keys), len(set(keys)))
         self.assertTrue({run1, run2, run3} <= {x["run_id"] for x in stats})
+        # I4 / Opus I-2: orphan_reclaimed events must never leak absolute repo/git_dir paths.
+        self.assert_no_runtime_leak(r, shared, base)
+        for rid in (run2, run3):
+            ev_txt = (shared / "runs" / f"{rid}.events.jsonl").read_text()
+            self.assertNotIn(str(r), ev_txt)
+            self.assertNotIn(str(wt2_gdir), ev_txt)
+            evs = [json.loads(x) for x in ev_txt.splitlines() if x.strip()]
+            rec_evs = [e for e in evs if e.get("kind") == "orphan_reclaimed"]
+            self.assertEqual(len(rec_evs), 1)
+            self.assertIn("task_ref", rec_evs[0])
+            self.assertIn("git_dir_hash", rec_evs[0])
+            self.assertNotIn("git_dir", rec_evs[0])
+            self.assertNotIn("toplevel", rec_evs[0])
 
     def test_a2_n03_legacy_v3_and_in_flight_legacy_rev2_compat(self) -> None:
         v3_cfg = _Harness.base_cfg(self)
@@ -4291,6 +4310,383 @@ class PhaseA2NativeTests(_V4Harness):
         self.assertIn(".devloop/tasks/d2/prd.md", t2_files)
         self.assertEqual(len(run_git(r, "rev-list", f"{base}..HEAD").stdout.split()), 2)
         self.loop_in(r, "finish-run", "--run", run_id, expected_rc=0)
+
+    def test_a2_r1_b1_pending_queue_option_a_plus_guards(self) -> None:
+        r = self.make_bare_repo("r1b1")
+        # Commit a tracked script inside d2 AND a base manifest gate referencing d2/gate.sh -> A3 conflict!
+        (r / ".devloop/tasks/d1").mkdir(parents=True)
+        (r / ".devloop/tasks/d1/prd.md").write_text("# D1\n")
+        (r / ".devloop/tasks/d2").mkdir(parents=True)
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2\n")
+        (r / ".devloop/tasks/d2/gate.sh").write_text("#!/bin/sh\nexit 1\n")
+        (r / ".devloop/manifest.json").write_text(json.dumps({"schema": 1, "gate": [{"name": "g", "cmd": "sh .devloop/tasks/d2/gate.sh"}]}))
+        run_git(r, "add", ".devloop/tasks/d2/gate.sh", ".devloop/manifest.json")
+        run_git(r, "commit", "-m", "manifest gate points at pending d2")
+        self.assertEqual(
+            self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                         "--goal", "b1", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "PENDING_QUEUE_CHECK_CONFLICT",
+        )
+        # Replace manifest gate with clean gate so start succeeds, keeping tracked d2/gate.sh at base.
+        (r / ".devloop/manifest.json").write_text(json.dumps({"schema": 1, "gate": [{"name": "ok", "cmd": "python3 -c 'import app'"}]}))
+        run_git(r, "add", ".devloop/manifest.json")
+        run_git(r, "commit", "-m", "clean manifest gate")
+        # A2 at start: unsafe untracked .sh in pending d2 halts PENDING_QUEUE_UNSAFE_FILE.
+        (r / ".devloop/tasks/d2/evil.sh").write_text("exit 0\n")
+        self.assertEqual(
+            self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                         "--goal", "b1", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "PENDING_QUEUE_UNSAFE_FILE",
+        )
+        (r / ".devloop/tasks/d2/evil.sh").unlink()
+        run_id = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                              "--goal", "b1", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("ok = True\n")
+        # A1: modifying tracked d2/gate.sh in worktree halts PENDING_QUEUE_TRACKED_MODIFIED at snapshot.
+        (r / ".devloop/tasks/d2/gate.sh").write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=20)[1]["reason"],
+                         "PENDING_QUEUE_TRACKED_MODIFIED")
+        run_git(r, "checkout", "--", ".devloop/tasks/d2/gate.sh")
+        # A2: untracked conftest.py, package.json, executable .md, and symlink in pending d2 all halt PENDING_QUEUE_UNSAFE_FILE.
+        for fname, setup in (
+            ("conftest.py", lambda p: p.write_text("x = 1\n")),
+            ("package.json", lambda p: p.write_text("{}\n")),
+            ("exec.md", lambda p: (p.write_text("# x\n"), p.chmod(0o755))),
+            ("link.md", lambda p: os.symlink(r / "app.py", p)),
+        ):
+            fp = r / ".devloop/tasks/d2" / fname
+            setup(fp)
+            self.assertEqual(self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=20)[1]["reason"],
+                             "PENDING_QUEUE_UNSAFE_FILE", fname)
+            fp.unlink()
+        # A3: --check referencing pending dir OR ledger halts PENDING_QUEUE_CHECK_CONFLICT.
+        for bad_chk in ("cat .devloop/tasks/d2/prd.md", "cat .devloop/decisions.jsonl"):
+            self.assertEqual(
+                self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", bad_chk, expected_rc=20)[1]["reason"],
+                "PENDING_QUEUE_CHECK_CONFLICT", bad_chk,
+            )
+        # A4: check creating a new file in d2 OR mutating existing d2/prd.md -> CHECK_MUTATED_WORKTREE.
+        cmd_new = "python3 -c \"open('.devloop/tasks/d2/new.txt', 'w').write('x')\""
+        mut1 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", cmd_new, expected_rc=0)[1]
+        self.assertEqual((mut1["action"], mut1["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
+        (r / ".devloop/tasks/d2/new.txt").unlink()
+        self.loop_in(r, "approve", "--run", run_id, "--target", f"drop-check:{hashlib.sha256(cmd_new.encode()).hexdigest()[:12]}/implementer",
+                     "--user-said", "drop bad check", expected_rc=0)
+        cmd_edit = "python3 -c \"open('.devloop/tasks/d2/prd.md', 'a').write('mut\\n')\""
+        mut2 = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", cmd_edit, expected_rc=0)[1]
+        self.assertEqual((mut2["action"], mut2["reason"]), ("FIX_CHECKS", "CHECK_MUTATED_WORKTREE"))
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2\n")
+        self.loop_in(r, "approve", "--run", run_id, "--target", f"drop-check:{hashlib.sha256(cmd_edit.encode()).hexdigest()[:12]}/implementer",
+                     "--user-said", "drop bad check 2", expected_rc=0)
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.assertEqual(sn["action"], "REVIEW")
+        shared = (r / ".git/dev-loop").resolve()
+        st = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        self.assertGreaterEqual(st["task"]["verification"]["pending_inputs"]["count"], 2)
+        for j in sn["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        done = self.loop_in(r, "finish-task", "--run", run_id, "--title", "feat: d1", "--summary", "s", expected_rc=0)[1]
+        md = Path(done["evidence_path"]).with_name("evidence.md").read_text()
+        self.assertIn("Out-of-tree inputs: pending queue", md)
+        self.assertIn(st["task"]["verification"]["pending_inputs"]["digest"], md)
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r1_b2_trellis_archive_excludes_untracked_pending_child_and_keeps_tracked(self) -> None:
+        t1 = self.create_task("11-26-parent")
+        t2_untracked = self.create_task("11-26-child-untracked")
+        t3_tracked = self.create_task("11-26-child-tracked")
+        # Commit t3_tracked (including task.json) at base so it is tracked; leave t2_untracked untracked.
+        (self.repo / t3_tracked / "task.json").write_text(json.dumps({"id": "11-26-child-tracked", "parent": "11-26-parent"}) + "\n")
+        (self.repo / t2_untracked / "task.json").write_text(json.dumps({"id": "11-26-child-untracked", "parent": "11-26-parent"}) + "\n")
+        run_git(self.repo, "add", t3_tracked)
+        run_git(self.repo, "commit", "-m", "track t3")
+        (self.repo / t1 / "task.json").write_text(json.dumps({
+            "id": "11-26-parent", "status": "in_progress",
+            "children": ["11-26-child-untracked", "11-26-child-tracked"],
+        }))
+        # Fake task.py archive moves t1 to archive AND updates both children's task.json (typical Trellis bookkeeping).
+        task_py = self.repo / ".trellis/scripts/task.py"
+        task_py.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, shutil, sys\n"
+            "from pathlib import Path\n"
+            "name = sys.argv[2]\n"
+            "root = Path('.trellis/tasks')\n"
+            "dst = root / 'archive' / '2026-11' / name\n"
+            "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+            "shutil.move(str(root / name), str(dst))\n"
+            "for ch in ('11-26-child-untracked', '11-26-child-tracked'):\n"
+            "    p = root / ch / 'task.json'\n"
+            "    p.write_text(json.dumps({'id': ch, 'archived_parent': True}) + '\\n')\n"
+        )
+        run_git(self.repo, "add", ".trellis/scripts/task.py")
+        run_git(self.repo, "commit", "-m", "custom archive updates children")
+        run_id = self.start(t1, "--queue", f"{t2_untracked},{t3_tracked}", "--max-tasks", "3")["run_id"]
+        self.code_round(run_id, "x = 1\n", PASS, PASS)
+        self.assertEqual(self.ingest(run_id)["action"], "FINISH_TASK")
+        done = self.loop("finish-task", "--run", run_id, "--title", "feat: p", "--summary", "s", expected_rc=0)[1]
+        self.assertEqual(done["action"], "START_NEXT")
+        # Untracked pending child must NOT be in HEAD; tracked pending child bookkeeping IS synced with HEAD (so A1 passes!).
+        head_files = set(run_git(self.repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines())
+        self.assertNotIn(f"{t2_untracked}/task.json", head_files)
+        self.assertNotIn(f"{t2_untracked}/prd.md", head_files)
+        self.assertIn(f"{t3_tracked}/task.json", head_files)
+        self.assertEqual(run_git(self.repo, "diff", "--name-only", "HEAD", "--", t3_tracked).stdout.strip(), "")
+        # Advancing to t2_untracked works cleanly without A1 halting on t3_tracked!
+        adv = self.loop("start", "--run", run_id, "--task-dir", t2_untracked, expected_rc=0)[1]
+        self.assertEqual(adv["action"], "IMPLEMENT")
+        self.loop("finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r1_b3_native_finish_task_crash_window_recovery(self) -> None:
+        r = self.make_bare_repo("r1b3")
+        (r / ".devloop/tasks/b3").mkdir(parents=True)
+        (r / ".devloop/tasks/b3/prd.md").write_text("# PRD\n")
+        run_id = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/b3", "--goal", "Crash recovery",
+                              "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "b3", expected_rc=0)[1]
+        for j in sn["jobs"]:
+            self.write_reply(j, PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        shared = (r / ".git/dev-loop").resolve()
+        sp = shared / "runs" / f"{run_id}.json"
+        st = json.loads(sp.read_text())
+        base = st["task"]["base_sha"]
+        # Simulate crash right after work commit and before final save_state: stage is still `commit` on disk.
+        st["task"]["finish"].update(stage="commit", title="feat: b3", summary="s", branch=st["branch"])
+        sp.write_text(json.dumps(st))
+        run_git(r, "add", "-A")
+        run_git(r, "commit", "-m", f"feat: b3\n\ns\n\nDev-Loop-Run: {run_id}\nDev-Loop-Task: .devloop/tasks/b3\n")
+        self.assertEqual(self.loop_in(r, "next", "--run", run_id, "--peek", expected_rc=0)[1]["resume_stage"], "commit")
+        done = self.loop_in(r, "finish-task", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual(done["action"], "FINISH_RUN")
+        commits = run_git(r, "rev-list", f"{base}..HEAD").stdout.split()
+        self.assertEqual(commits, [done["work_sha"]])
+        st_after = json.loads(sp.read_text())
+        self.assertEqual((st_after["task"]["finish"]["stage"], st_after["task"]["terminal_state"], st_after["tasks_completed"]),
+                         ("done", "PASS", 1))
+        self.assertEqual(len(st_after["completed_tasks"]), 1)
+        self.assertTrue(Path(done["evidence_path"]).with_name("evidence.md").is_file())
+        # Idempotent retry after stage=done does not double-count.
+        done2 = self.loop_in(r, "finish-task", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual(done2["action"], "FINISH_RUN")
+        self.assertEqual(json.loads(sp.read_text())["tasks_completed"], 1)
+        self.loop_in(r, "finish-run", "--run", run_id, expected_rc=0)
+
+    def test_a2_r1_b4_ingest_archive_first_reply_sha_reconcile_and_uningested(self) -> None:
+        r = self.make_bare_repo("r1b4")
+        run_id = self.loop_in(r, "start", "--goal", "Ingest durability", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "b4", expected_rc=0)[1]
+        j0, j1 = sn["jobs"]
+        bad_bytes, ok_bytes = b"not json at all\n", PASS.encode("utf-8")
+        Path(j0["reply_path"]).write_bytes(bad_bytes)
+        Path(j1["reply_path"]).write_bytes(ok_bytes)
+        err = self.loop_in(r, "ingest", "--run", run_id, expected_rc=40)[1]
+        shared = (r / ".git/dev-loop").resolve()
+        sjdir = shared / run_id / "t1" / "jobs"
+        st = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        # Both rejected & ingested replies archived with exact parsed bytes + reply_sha256 in state and meta.json.
+        self.assertEqual((sjdir / f"{j0['job_id']}.reply.md").read_bytes(), bad_bytes)
+        self.assertEqual((sjdir / f"{j1['job_id']}.reply.md").read_bytes(), ok_bytes)
+        self.assertEqual(st["task"]["jobs"][j0["job_id"]]["reply_sha256"], hashlib.sha256(bad_bytes).hexdigest())
+        self.assertEqual(st["task"]["jobs"][j1["job_id"]]["reply_sha256"], hashlib.sha256(ok_bytes).hexdigest())
+        m0 = json.loads((sjdir / f"{j0['job_id']}.meta.json").read_text())
+        m1 = json.loads((sjdir / f"{j1['job_id']}.meta.json").read_text())
+        self.assertEqual((m0["status"], m0["reply_sha256"]), ("rejected", hashlib.sha256(bad_bytes).hexdigest()))
+        self.assertEqual((m1["status"], m1["reply_sha256"]), ("ingested", hashlib.sha256(ok_bytes).hexdigest()))
+        # Simulate crash between save_state and meta.json update -> read-only replay still reconciles j1 from state!
+        m1["status"] = "pending"
+        (sjdir / f"{j1['job_id']}.meta.json").write_text(json.dumps(m1))
+        rep_rec = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
+        self.assertEqual(rep_rec["jobs_replayed"], 1)
+        self.assertEqual(json.loads((sjdir / f"{j1['job_id']}.meta.json").read_text())["status"], "pending")  # strictly read-only!
+        # Simulate crash after archiving retry job j2 to SHARED (with VIEW file absent): ingest recovers from SHARED!
+        j2 = err["next"]["jobs"][0]
+        (sjdir / f"{j2['job_id']}.reply.md").write_bytes(ok_bytes)
+        self.assertFalse(Path(j2["reply_path"]).exists())
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "FINISH_TASK")
+        # Also verify leftover uningested VIEW reply gets archived as `uningested` on finish-run before VIEW delete.
+        r2 = self.make_bare_repo("r1b4-un")
+        rid2 = self.loop_in(r2, "start", "--goal", "Uningested", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r2 / "app.py").write_text("v = 2\n")
+        sn2 = self.loop_in(r2, "snapshot", "--run", rid2, "--actor-family", "gemini", "--no-checks-reason", "b4", expected_rc=0)[1]
+        Path(sn2["jobs"][0]["reply_path"]).write_text(PASS)
+        self.loop_in(r2, "finish-run", "--run", rid2, "--abort", expected_rc=0)
+        sh2 = (r2 / ".git/dev-loop").resolve()
+        sj2 = sh2 / rid2 / "t1" / "jobs"
+        self.assertTrue((sj2 / f"{sn2['jobs'][0]['job_id']}.reply.md").is_file())
+        self.assertEqual(json.loads((sj2 / f"{sn2['jobs'][0]['job_id']}.meta.json").read_text())["status"], "uningested")
+        rep2 = self.loop_in(r2, "replay", "--runtime-dir", str(sh2), expected_rc=0)[1]
+        self.assertEqual(rep2["jobs_replayed"], 0)
+        self.assertTrue(any(sn2["jobs"][0]["job_id"] in s for s in rep2["skipped_never_ingested"]))
+
+    def test_a2_r1_i1_shared_diff_spill_and_relative_prompt(self) -> None:
+        r = self.make_bare_repo("r1i1")
+        run_id = self.loop_in(r, "start", "--goal", "Large diff", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("".join(f"x_{i} = {i}\n" for i in range(4000)))
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "i1", expected_rc=0)[1]
+        j0 = sn["jobs"][0]
+        shared = (r / ".git/dev-loop").resolve()
+        sjdir = shared / run_id / "t1" / "jobs"
+        view_diff = Path(j0["prompt_path"]).with_name(f"{j0['job_id']}.diff")
+        shared_diff = sjdir / f"{j0['job_id']}.diff"
+        self.assertTrue(view_diff.is_file())
+        self.assertTrue(shared_diff.is_file())
+        self.assertEqual(view_diff.read_bytes(), shared_diff.read_bytes())
+        self.assertIn(f"`{view_diff}`", Path(j0["prompt_path"]).read_text())
+        sp_text = (sjdir / f"{j0['job_id']}.prompt.md").read_text()
+        self.assertIn(f"`{j0['job_id']}.diff`", sp_text)
+        self.assertNotIn(str(view_diff), sp_text)
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        self.assertFalse(view_diff.exists())
+        self.assertTrue(shared_diff.is_file())
+
+    def test_a2_r1_i2_contract_symlink_escape_and_plan_hasher(self) -> None:
+        loop_mod = load_loop_module()
+        r = self.make_bare_repo("r1i2")
+        outside = Path(self._tmp.name) / "secret-prd.md"
+        outside.write_text("# Secret\n")
+        # Symlinked prd.md rejected at start.
+        td = r / ".devloop/tasks/sym1"
+        td.mkdir(parents=True)
+        os.symlink(outside, td / "prd.md")
+        self.assertEqual(
+            self.loop_in(r, "start", "--task-dir", ".devloop/tasks/sym1", "--goal", "sym",
+                         "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "INVALID_TASK_DIR",
+        )
+        # plan_hasher distinguishes regular file vs symlink to identical bytes AND dangling symlink vs absent file.
+        d_reg, d_sym, d_dang, d_abs = [Path(self._tmp.name) / n for n in ("ph-reg", "ph-sym", "ph-dang", "ph-abs")]
+        for d in (d_reg, d_sym, d_dang, d_abs):
+            d.mkdir()
+        (d_reg / "prd.md").write_text("# Same\n")
+        same_target = Path(self._tmp.name) / "same-target.md"
+        same_target.write_text("# Same\n")
+        os.symlink(same_target, d_sym / "prd.md")
+        os.symlink(Path(self._tmp.name) / "does-not-exist.md", d_dang / "prd.md")
+        self.assertNotEqual(loop_mod.plan_hasher(d_reg).hexdigest(), loop_mod.plan_hasher(d_sym).hexdigest())
+        self.assertNotEqual(loop_mod.plan_hasher(d_dang).hexdigest(), loop_mod.plan_hasher(d_abs).hexdigest())
+        # Post-freeze swap of ephemeral prd.md to symlink with identical bytes halts INVALID_CONTRACT_FILE at snapshot & dispute --cite.
+        shutil.rmtree(td)
+        ep = r / ".devloop/.runtime/tasks/ep-sym"
+        ep.mkdir(parents=True)
+        (ep / "prd.md").write_text("# Same\n")
+        run_id = self.loop_in(r, "start", "--ephemeral", "--task-dir", "ep-sym", "--goal", "ep",
+                              "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("ok = 1\n")
+        (ep / "prd.md").unlink()
+        os.symlink(same_target, ep / "prd.md")
+        self.assertEqual(
+            self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "i2", expected_rc=20)[1]["reason"],
+            "INVALID_CONTRACT_FILE",
+        )
+        (ep / "prd.md").unlink()
+        (ep / "prd.md").write_text("# Same\n")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--no-checks-reason", "i2", expected_rc=0)[1]
+        self.write_reply(sn["jobs"][0], reply_json([F("Important", "app.py")]))
+        self.write_reply(sn["jobs"][1], PASS)
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REWORK")
+        (ep / "prd.md").unlink()
+        os.symlink(same_target, ep / "prd.md")
+        self.assertEqual(
+            self.loop_in(r, "dispute", "--run", run_id, "--id", "F1-1", "--evidence", "see prd", "--cite", "prd.md:1", expected_rc=20)[1]["reason"],
+            "INVALID_CONTRACT_FILE",
+        )
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
+    def test_a2_r1_i3_off_tree_ephemeral_replay_parity(self) -> None:
+        r = self.make_bare_repo("r1i3")
+        ep = r / ".devloop/.runtime/tasks/ep-i3"
+        ep.mkdir(parents=True)
+        chk = ".devloop/.runtime/tasks/ep-i3/check_ep.py"
+        (r / chk).write_text("print('ok')\n")
+        (ep / "prd.md").write_text(f"# Ephemeral I3\n```acceptance\npass: python3 {chk}\n```\n")
+        run_id = self.loop_in(r, "start", "--ephemeral", "--task-dir", "ep-i3", "--goal", "i3",
+                              "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("x = 1\n")
+        sn = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)[1]
+        self.write_reply(sn["jobs"][0], reply_json([F("Important", chk, "correctness")]))
+        self.write_reply(sn["jobs"][1], PASS)
+        ing = self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]
+        self.assertEqual(ing["action"], "REWORK")
+        shared = (r / ".git/dev-loop").resolve()
+        st = json.loads((shared / "runs" / f"{run_id}.json").read_text())
+        live_f = st["task"]["findings"][0]
+        self.assertEqual((live_f["policy"]["decision"], live_f["policy"]["reason"]), ("blocking", "round1_full"))
+        meta = json.loads((shared / run_id / "t1" / "jobs" / f"{sn['jobs'][0]['job_id']}.meta.json").read_text())
+        self.assertIn(".devloop/.runtime/tasks/ep-i3", meta["p4_task_dirs"])
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        rep = self.loop_in(r, "replay", "--runtime-dir", str(shared), expected_rc=0)[1]
+        self.assertEqual(len(rep["findings"]), 1)
+        self.assertEqual((rep["findings"][0]["v4"], rep["findings"][0]["reason"]), ("blocking", "round1_full"))
+
+    def test_a2_r1_i4_orphan_conflict_flag_and_concurrent_race(self) -> None:
+        r = self.make_bare_repo("r1i4")
+        wt1 = Path(self._tmp.name) / "r1i4-wt1"
+        wt2 = Path(self._tmp.name) / "r1i4-wt2"
+        run_git(r, "worktree", "add", "-b", "feat/i4-1", str(wt1))
+        run_git(r, "worktree", "add", "-b", "feat/i4-2", str(wt2))
+        run_id = self.loop_in(wt1, "start", "--goal", "Concurrent orphan", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        # --orphan + --abort mutually exclusive -> CONFLICTING_FLAGS.
+        self.assertEqual(self.loop_in(r, "finish-run", "--run", run_id, "--orphan", "--abort", expected_rc=20)[1]["reason"],
+                         "CONFLICTING_FLAGS")
+        shutil.rmtree(wt1)
+        env = {**os.environ, "DEV_LOOP_QUOTA_FILE": str(self.quota_file)}
+        p1 = subprocess.Popen([sys.executable, str(LOOP_PY), "finish-run", "--run", run_id, "--orphan"],
+                              cwd=str(r), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p2 = subprocess.Popen([sys.executable, str(LOOP_PY), "finish-run", "--run", run_id, "--orphan"],
+                              cwd=str(wt2), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        o1, _ = p1.communicate(timeout=30)
+        o2, _ = p2.communicate(timeout=30)
+        self.assertEqual((p1.returncode, p2.returncode), (0, 0), f"o1={o1!r}\no2={o2!r}")
+        shared = (r / ".git/dev-loop").resolve()
+        evs = [json.loads(x) for x in (shared / "runs" / f"{run_id}.events.jsonl").read_text().splitlines() if x.strip()]
+        self.assertEqual(sum(1 for e in evs if e.get("kind") == "orphan_reclaimed"), 1)
+        stats = [json.loads(x) for x in (shared / "stats.jsonl").read_text().splitlines() if x.strip()]
+        keys = [(x.get("run_id"), x.get("slot"), x.get("task_uid")) for x in stats]
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_a2_r1_i5_view_dir_ignore_bypass_blocked(self) -> None:
+        r = self.make_bare_repo("r1i5")
+        # .gitignore re-includes .devloop/.runtime/ while ignoring ONLY .probe -> must halt RUNTIME_VIEW_NOT_IGNORED!
+        (r / ".gitignore").write_text("!/.devloop/.runtime/\n/.devloop/.runtime/.probe\n")
+        run_git(r, "add", ".gitignore")
+        run_git(r, "commit", "-m", "sneaky gitignore")
+        self.assertEqual(
+            self.loop_in(r, "start", "--goal", "i5", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "RUNTIME_VIEW_NOT_IGNORED",
+        )
+        # Clean .gitignore -> start succeeds; then mutating .gitignore mid-run before mint_jobs halts RUNTIME_VIEW_NOT_IGNORED!
+        (r / ".gitignore").unlink()
+        run_git(r, "add", "-A")
+        run_git(r, "commit", "-m", "clean gitignore")
+        # Mid-run: clearing info/exclude (or writing !.runtime/ in info/exclude) before mint_jobs halts RUNTIME_VIEW_NOT_IGNORED!
+        (r / ".devloop/tasks/p2").mkdir(parents=True)
+        (r / ".devloop/tasks/p2/prd.md").write_text("# PRD\n")
+        (r / ".devloop/tasks/p2/design.md").write_text("# Design\n")
+        r1 = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/p2", "--goal", "i5-mid",
+                          "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]
+        run_id = r1["run_id"]
+        self.write_reply(r1["jobs"][0], reply_json([F("Blocker", "prd.md", "contract_conflict")]))
+        self.assertEqual(self.loop_in(r, "ingest", "--run", run_id, expected_rc=0)[1]["action"], "REVISE_PLAN")
+        (r / ".devloop/tasks/p2/prd.md").write_text("# PRD revised\n")
+        shutil.rmtree(r / ".devloop/.runtime" / run_id, ignore_errors=True)  # keep git status clean so preflight reaches mint_jobs
+        exc = r / ".git/info/exclude"
+        exc.write_text("/.devloop/.runtime/\n!/.devloop/.runtime/\n/.devloop/.runtime/.probe\n")
+        self.assertEqual(self.loop_in(r, "next", "--run", run_id, expected_rc=20)[1]["reason"], "RUNTIME_VIEW_NOT_IGNORED")
+        exc.write_text("/.devloop/.runtime/\n")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+        # Nested .devloop/.gitignore re-including .runtime/ while ignoring .probe also halts RUNTIME_VIEW_NOT_IGNORED.
+        (r / ".devloop/.gitignore").write_text("!.runtime/\n.runtime/.probe\n")
+        run_git(r, "add", ".devloop/.gitignore")
+        run_git(r, "commit", "-m", "nested gitignore bypass")
+        self.assertEqual(
+            self.loop_in(r, "start", "--task-dir", ".devloop/tasks/p2", "--goal", "i5-nested",
+                         "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=20)[1]["reason"],
+            "RUNTIME_VIEW_NOT_IGNORED",
+        )
 
 
 if __name__ == "__main__":

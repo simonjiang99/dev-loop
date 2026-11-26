@@ -30,7 +30,6 @@ from devloop import kernel, ledger, policy  # noqa: E402
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "roles.json"
 PROMPTS_DIR = SKILL_DIR / "prompts"
-LEDGER_EXCLUDES = tuple(f":(exclude){rel}" for rel in ledger.LEDGER_RELS)
 VIEW_REL = ".devloop/.runtime"
 INLINE_DIFF_LIMIT = 40 * 1024
 MAX_RUN_TASKS = 6
@@ -386,12 +385,80 @@ def derive_contract_meta(repo: Path, task_dir: str, user_request: dict[str, Any]
     fmode = "trellis" if (task_dir.startswith(".trellis/tasks/") and (repo / ".trellis" / "scripts" / "task.py").is_file()) else "native"
     return "dir", task_dir, fmode
 
+CONTRACT_AND_META_DOCS = (*policy.P2_CONTRACT_DOCS, *policy.P2_ADVICE_DOCS, "task.json")
+
+def safe_task_dir(repo: Path, task_dir: str) -> tuple[Path | None, str | None]:
+    """Verify `task_dir` and every component under `repo` are non-symlink directories resolving inside `repo`."""
+    repo_real = repo.resolve()
+    cur = repo
+    for part in Path(task_dir).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"{cur.relative_to(repo).as_posix()}: symlinked task path is not allowed"
+    td = repo / task_dir
+    if not td.is_dir():
+        return None, f"{task_dir}: task dir missing or not a directory"
+    td_real = td.resolve()
+    if not td_real.is_relative_to(repo_real):
+        return None, f"{task_dir}: resolves outside repository"
+    return td_real, None
+
+def safe_task_file(repo: Path, task_dir: str, name: str) -> tuple[Path | None, str | None]:
+    """Verify `<task_dir>/<name>` is absent or a regular non-symlink file resolving inside `<task_dir>`."""
+    td_real, td_err = safe_task_dir(repo, task_dir)
+    if td_err or td_real is None:
+        return None, td_err
+    p = repo / task_dir / name
+    if p.is_symlink():
+        return None, f"{task_dir}/{name}: symlink is not allowed"
+    if not p.exists():
+        return None, None
+    if not p.is_file():
+        return None, f"{task_dir}/{name}: not a regular file"
+    p_real = p.resolve()
+    if not p_real.is_relative_to(td_real):
+        return None, f"{task_dir}/{name}: resolves outside task dir"
+    return p, None
+
+def safe_repo_file(repo: Path, rel: str) -> tuple[Path | None, str | None]:
+    """Verify `rel` is absent or a regular non-symlink file with no symlink path components under `repo`."""
+    norm = policy.norm_path(rel)
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return None, f"{rel!r}: invalid repo-relative path"
+    cur = repo
+    for part in Path(norm).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"{norm}: symlink is not allowed"
+    p = repo / norm
+    if not p.exists():
+        return None, None
+    if not p.is_file():
+        return None, f"{norm}: not a regular file"
+    if not p.resolve().is_relative_to(repo.resolve()):
+        return None, f"{norm}: resolves outside repository"
+    return p, None
+
+def validate_contract_files(repo: Path, task_dir: str, names: tuple[str, ...] = CONTRACT_AND_META_DOCS) -> list[str]:
+    """Return error strings for any symlinked or escaping contract/advice/meta files under `task_dir`."""
+    td_real, td_err = safe_task_dir(repo, task_dir)
+    if td_err or td_real is None:
+        return [td_err or f"{task_dir}: invalid task dir"]
+    errs: list[str] = []
+    for name in names:
+        _, err = safe_task_file(repo, task_dir, name)
+        if err:
+            errs.append(err)
+    return errs
+
 def snapshot_contract_to_shared(repo: Path, run_id: str, task_uid: str, task_dir: str) -> None:
     """Copy off-tree contract docs into SHARED/<run>/<uid>/contract/ so evidence survives VIEW cleanup."""
-    src, dst = repo / task_dir, rt_dir(repo) / run_id / task_uid / "contract"
-    for name in (*policy.P2_CONTRACT_DOCS, *policy.P2_ADVICE_DOCS, "task.json"):
-        sp = src / name
-        if sp.is_file() and not sp.is_symlink():
+    if errs := validate_contract_files(repo, task_dir):
+        halt("INVALID_CONTRACT_FILE", task_dir=task_dir, errors=errs)
+    dst = rt_dir(repo) / run_id / task_uid / "contract"
+    for name in CONTRACT_AND_META_DOCS:
+        sp, _ = safe_task_file(repo, task_dir, name)
+        if sp is not None:
             atomic_write_bytes(dst / name, sp.read_bytes())
         elif (dst / name).exists():
             (dst / name).unlink()
@@ -451,8 +518,22 @@ def assert_no_tracked_view(repo: Path) -> None:
 
 def runtime_gitignored(repo: Path, native: bool = False) -> bool:
     rel = VIEW_REL if native else _LEGACY_RT_REL
+    cur = repo
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
     (repo / rel).mkdir(parents=True, exist_ok=True)
-    return run_cmd(["git", "check-ignore", "-q", f"{rel}/.probe"], cwd=repo).returncode == 0
+    # Check the directory itself (git cannot re-include files inside an ignored directory) AND `.probe`.
+    return (
+        run_cmd(["git", "check-ignore", "-q", rel], cwd=repo).returncode == 0
+        and run_cmd(["git", "check-ignore", "-q", f"{rel}/.probe"], cwd=repo).returncode == 0
+    )
+
+def assert_view_ready(repo: Path) -> None:
+    assert_no_tracked_view(repo)
+    if not runtime_gitignored(repo, True):
+        halt("RUNTIME_VIEW_NOT_IGNORED", detail=f"git check-ignore failed for {VIEW_REL} (check negated .gitignore rules).")
 
 def ensure_view_ignored(repo: Path) -> None:
     """Idempotently ignore /.devloop/.runtime/ via <git-common-dir>/info/exclude (zero .gitignore edits)."""
@@ -465,8 +546,7 @@ def ensure_view_ignored(repo: Path) -> None:
         if rule not in existing.splitlines():
             prefix = "" if (not existing or existing.endswith("\n")) else "\n"
             atomic_write(exc, existing + prefix + rule + "\n")
-        if not runtime_gitignored(repo, True):
-            halt("RUNTIME_VIEW_NOT_IGNORED", detail=f"git check-ignore failed for {VIEW_REL}/.probe (check negated .gitignore rules).")
+        assert_view_ready(repo)
 
 def pending_dirs(state: dict[str, Any]) -> list[str]:
     """Queued task dirs not yet started (OBL-A2-1: always `state['queue']`, never `auth_dirs - {task_dir}`)."""
@@ -493,8 +573,11 @@ def list_dirty_paths(repo: Path, v4: bool = False, ignore_dirs: list[str] | None
 def dirty_paths(repo: Path, state: dict[str, Any]) -> list[str]:
     return list_dirty_paths(repo, is_v4(state), pending_dirs(state))
 
-def ledger_spec(v4: bool) -> list[str]:
-    return list(LEDGER_EXCLUDES) if v4 else []
+def staged_paths(repo: Path) -> list[str]:
+    r = run_cmd(["git", "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD"], cwd=repo)
+    if r.returncode != 0:
+        halt("GIT_DIFF_FAILED", stderr=r.stderr.strip())
+    return [p for p in r.stdout.split("\0") if p]
 
 def snap_exclude_paths(state: dict[str, Any]) -> list[str]:
     """Raw repo-relative paths excluded from snapshot trees and finish-task commits."""
@@ -509,8 +592,161 @@ def snap_excludes(state: dict[str, Any]) -> list[str]:
 def has_staged_changes(repo: Path, ref: str = "HEAD") -> bool:
     return run_cmd(["git", "diff", "--cached", "--quiet", ref, "--"], cwd=repo).returncode != 0
 
+_PENDING_SAFE_EXTS = {".md", ".jsonl", ".json", ".txt"}
+_PENDING_FORBIDDEN_NAMES = {"pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py",
+                            "package.json", "Makefile", "makefile", "GNUmakefile"}
+
+def inspect_pending_queue(repo: Path, expected_head: str, pdirs: list[str]) -> tuple[str | None, str | None, dict[str, Any]]:
+    """Option A+ queue guards: A1 (tracked files in pending dirs must equal expected_head) & A2 (untracked files are data-only)."""
+    if not pdirs:
+        return None, None, {}
+    specs = [f":(literal){d}" for d in pdirs]
+    dr = run_cmd(["git", "diff", "--name-only", "-z", expected_head, "--", *specs], cwd=repo)
+    if dr.returncode != 0:
+        return "PENDING_QUEUE_TRACKED_MODIFIED", f"git diff on pending queue failed: {dr.stderr.strip()}", {"pending_dirs": pdirs}
+    if diff_p := sorted(p for p in dr.stdout.split("\0") if p):
+        return (
+            "PENDING_QUEUE_TRACKED_MODIFIED",
+            f"Tracked files in pending queue dirs differ from {expected_head[:12]}: {diff_p}",
+            {"files": diff_p},
+        )
+    ls_t = run_cmd(["git", "ls-tree", "-r", "--name-only", "-z", expected_head, "--", *specs], cwd=repo)
+    if ls_t.returncode != 0:
+        return "PENDING_QUEUE_UNSAFE_FILE", f"git ls-tree on pending queue failed: {ls_t.stderr.strip()}", {"pending_dirs": pdirs}
+    tracked_at_head = {p for p in ls_t.stdout.split("\0") if p}
+    unsafe: list[dict[str, str]] = []
+    repo_real = repo.resolve()
+    for d in pdirs:
+        cur = repo
+        for part in Path(d).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                unsafe.append({"path": cur.relative_to(repo).as_posix(), "why": "symlink_dir"})
+                break
+        else:
+            dp = repo / d
+            if not dp.exists():
+                continue
+            if not dp.is_dir():
+                if d not in tracked_at_head:
+                    unsafe.append({"path": d, "why": "not_a_directory"})
+                continue
+            for root_s, dirs, files in os.walk(dp, followlinks=False):
+                rpath = Path(root_s)
+                for dn in list(dirs):
+                    sub = rpath / dn
+                    if sub.is_symlink():
+                        unsafe.append({"path": sub.relative_to(repo).as_posix(), "why": "symlink"})
+                        dirs.remove(dn)
+                for fn in sorted(files):
+                    fp = rpath / fn
+                    rel = fp.relative_to(repo).as_posix()
+                    if fp.is_symlink():
+                        unsafe.append({"path": rel, "why": "symlink"})
+                        continue
+                    if rel in tracked_at_head:
+                        continue
+                    if not fp.is_file():
+                        unsafe.append({"path": rel, "why": "not_regular_file"})
+                        continue
+                    if not fp.resolve().is_relative_to(repo_real):
+                        unsafe.append({"path": rel, "why": "escapes_repo"})
+                        continue
+                    if fp.lstat().st_mode & 0o111:
+                        unsafe.append({"path": rel, "why": "executable"})
+                        continue
+                    ext = ("." + fn.rsplit(".", 1)[-1].lower()) if "." in fn else ""
+                    if (
+                        ext not in _PENDING_SAFE_EXTS
+                        or fn in _PENDING_FORBIDDEN_NAMES
+                        or bool(policy.match_globs([rel], policy.HARNESS_GLOBS))
+                    ):
+                        unsafe.append({"path": rel, "why": "disallowed_file_type_or_name"})
+    if unsafe:
+        return (
+            "PENDING_QUEUE_UNSAFE_FILE",
+            f"Untracked pending queue dirs may only contain non-executable data files ({sorted(_PENDING_SAFE_EXTS)}): {unsafe[:10]}",
+            {"files": unsafe},
+        )
+    return None, None, {}
+
+def collect_pending_files(repo: Path, pdirs: list[str]) -> dict[str, str | None]:
+    """Option A+ rule A4: deterministic disk sha256 map of all regular files under `pending_dirs`."""
+    if not pdirs:
+        return {}
+    out: dict[str, str | None] = {}
+    for d in pdirs:
+        dp = repo / d
+        if not dp.is_dir() or dp.is_symlink():
+            continue
+        for root_s, dirs, files in os.walk(dp, followlinks=False):
+            rpath = Path(root_s)
+            dirs[:] = sorted(dn for dn in dirs if not (rpath / dn).is_symlink())
+            for fn in sorted(files):
+                fp = rpath / fn
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                out[fp.relative_to(repo).as_posix()] = file_sha(fp)
+    return out
+
+def pending_check_conflicts(
+    repo: Path, state: dict[str, Any], checks: list[dict[str, Any]] | None = None,
+    acc: dict[str, Any] | None = None, results: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Option A+ rule A3: checks, acceptance files, and pytest probes must never reference pending queue dirs or ledgers."""
+    if not rev2(state):
+        return []
+    pdirs = pending_dirs(state)
+    banned = [*pdirs, *ledger.LEDGER_RELS]
+    task = state["task"]
+    cmds = [c["cmd"] for c in (required_checks(task) if checks is None else checks)]
+    conflicts: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(source: str, path: str) -> None:
+        key = (source, path)
+        if key not in seen:
+            seen.add(key)
+            conflicts.append({"source": source, "path": path})
+
+    if cmds:
+        exact, globs = policy.harness_command_specs(cmds)
+        for p in sorted(exact | policy.registered_paths(cmds)):
+            if is_under_any(p, banned):
+                add("command", p)
+        if globs:
+            for g in sorted(globs):
+                if is_under_any(g, banned):
+                    add("command_glob", g)
+            candidates: set[str] = set(collect_pending_files(repo, pdirs)) | set(ledger.LEDGER_RELS)
+            ls = run_cmd(["git", "ls-tree", "-r", "--name-only", "-z", task["base_sha"]], cwd=repo)
+            if ls.returncode == 0:
+                candidates.update(p for p in ls.stdout.split("\0") if p and is_under_any(p, banned))
+            for p in sorted(policy.expand_harness_globs(cmds, sorted(candidates))):
+                if is_under_any(p, banned):
+                    add("command_glob", p)
+    eff_acc = task.get("acceptance") if acc is None else acc
+    if eff_acc:
+        for p in sorted((eff_acc.get("files") or {}).keys()):
+            if is_under_any(p, banned):
+                add("acceptance_file", p)
+        for it in eff_acc.get("items") or []:
+            if it.get("kind") == "red":
+                for n in it.get("nodeids") or []:
+                    f = policy.norm_path(n.split("::", 1)[0])
+                    if is_under_any(f, banned):
+                        add("acceptance_red", f)
+    for r in results or []:
+        if r.get("kind") == "pytest":
+            pr = r.get("probe") or {}
+            for p in sorted(set(pr.get("files") or ()) | set(pr.get("shadow") or ())):
+                if is_under_any(p, banned):
+                    add("pytest_probe", p)
+    return conflicts
+
 def compute_snapshot_tree(
-    repo: Path, expected_head: str, v4: bool = False, *, native: bool = False, exclude_paths: list[str] | None = None,
+    repo: Path, expected_head: str, v4: bool = False, *, native: bool = False,
+    exclude_paths: list[str] | None = None, pending_dirs: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
     head = git_out(repo, "rev-parse", "HEAD")
     if head != expected_head:
@@ -521,6 +757,9 @@ def compute_snapshot_tree(
         assert_no_tracked_view(repo)
     if not runtime_gitignored(repo, native):
         return None, f"{VIEW_REL if native else _LEGACY_RUNTIME_REL}/ is NOT gitignored."
+    p_reason, p_detail, _ = inspect_pending_queue(repo, expected_head, list(pending_dirs or []))
+    if p_reason:
+        return None, f"{p_reason}: {p_detail}"
     excl_paths = list(exclude_paths) if exclude_paths is not None else (list(ledger.LEDGER_RELS) if v4 else [])
     cmds = [["git", "read-tree", expected_head], ["git", "add", "-A", "--", "."]]
     if excl_paths:
@@ -538,7 +777,7 @@ def compute_snapshot_tree(
 def snap_tree(repo: Path, state: dict[str, Any], expected_head: str | None = None) -> tuple[str | None, str | None]:
     return compute_snapshot_tree(
         repo, expected_head or state["task"]["base_sha"], is_v4(state),
-        native=is_native_layout(state), exclude_paths=snap_exclude_paths(state),
+        native=is_native_layout(state), exclude_paths=snap_exclude_paths(state), pending_dirs=pending_dirs(state),
     )
 
 V3_PLAN_DOCS = ("prd.md", "design.md", "implement.md", "implement.jsonl", "check.jsonl")
@@ -547,8 +786,12 @@ def plan_hasher(base: Path, names: tuple[str, ...] = V3_PLAN_DOCS) -> Any:
     h = hashlib.sha256()
     for name in names:
         p = base / name
-        if p.exists():
+        if p.is_symlink():
+            h.update(name.encode() + b"\0L\0" + os.readlink(p).encode("utf-8", "surrogateescape") + b"\0")
+        elif p.is_file():
             h.update(name.encode() + b"\0" + p.read_bytes() + b"\0")
+        elif p.is_dir():
+            h.update(name.encode() + b"\0D\0")
     return h
 
 def compute_plan_fp(repo: Path, task_dir_rel: str, v4: bool = False) -> str:
@@ -670,15 +913,20 @@ def red_cmd(item: dict[str, Any]) -> str:
     return "pytest " + " ".join(item["nodeids"])
 
 def acceptance_spec(repo: Path, task: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    p = repo / task["task_dir"] / "prd.md"
-    text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+    prd_p, prd_err = safe_task_file(repo, task["task_dir"], "prd.md")
+    if prd_err:
+        return {"status": "none", "block_digest": policy.block_digest(""), "items": [], "files": {}, "harness": {}, "base": None}, [prd_err]
+    text = prd_p.read_text(encoding="utf-8", errors="replace") if prd_p is not None else ""
     items, errors = policy.parse_acceptance(text)
     files: dict[str, str | None] = {}
     for it in items:
         for n in it.get("nodeids") or []:
             f = n.split("::", 1)[0]
-            if (repo / f).is_file():
-                files[f] = file_sha(repo / f)
+            fp, ferr = safe_repo_file(repo, f)
+            if ferr:
+                errors.append(f"acceptance: {ferr}")
+            elif fp is not None:
+                files[f] = file_sha(fp)
             else:
                 errors.append(f"acceptance: red test file {f!r} not found")
     harness: dict[str, str | None] = {}
@@ -818,15 +1066,22 @@ def red_at_base(repo: Path, state: dict[str, Any], spec: dict[str, Any]) -> tupl
     spec["base"] = None
     if not reds:
         return None, None
+    p_reason, p_detail, _ = inspect_pending_queue(repo, task["base_sha"], pending_dirs(state))
+    if p_reason:
+        return p_reason, p_detail
+    items = [{"cmd": red_cmd(it), "kind": "pytest", "nodeids": it["nodeids"], "sources": [f"acceptance:{it['i']}"]} for it in reds]
+    if conflicts := pending_check_conflicts(repo, state, items, spec):
+        return "PENDING_QUEUE_CHECK_CONFLICT", conflicts
     tree, err = snap_tree(repo, state)
     if err or not tree:
         return "ACCEPTANCE_EXEC_ERROR_AT_BASE", err
     root = rt_dir(repo) / state["run_id"] / task["task_uid"] / "attempts"
     adir = root / f"base-{len(list(root.glob('base-*'))) + 1 if root.is_dir() else 1}"
-    items = [{"cmd": red_cmd(it), "kind": "pytest", "nodeids": it["nodeids"], "sources": [f"acceptance:{it['i']}"]} for it in reds]
     results, problem = run_checks(repo, state, items, adir, tree, "base", spec["files"])
     if problem:
         return "ACCEPTANCE_EXEC_ERROR_AT_BASE", problem
+    if conflicts := pending_check_conflicts(repo, state, items, spec, results):
+        return "PENDING_QUEUE_CHECK_CONFLICT", conflicts
     outs = {r["outcome"] for r in results}
     if outs != {"red"}:
         detail = [{k: r.get(k) for k in ("cmd", "outcome", "per_node", "log")} for r in results]
@@ -844,9 +1099,14 @@ def freeze_acceptance(repo: Path, state: dict[str, Any], frozen_at: str) -> tupl
         return "ACCEPTANCE_INVALID", errors
     if task["risk"] == "high" and not spec["items"]:
         return "ACCEPTANCE_REQUIRED_FOR_HIGH_RISK", "high risk needs an executable ```acceptance block in prd.md"
+    acc_checks = required_checks({**task, "acceptance": spec})
+    if conflicts := pending_check_conflicts(repo, state, acc_checks, spec):
+        return "PENDING_QUEUE_CHECK_CONFLICT", conflicts
     pre = task.get("acceptance_pre")
     if pre and acc_key(pre) == acc_key(spec) and base_probe_fresh(repo, pre):
         spec["base"] = pre.get("base")
+        if conflicts := pending_check_conflicts(repo, state, acc_checks, spec, (spec.get("base") or {}).get("results")):
+            return "PENDING_QUEUE_CHECK_CONFLICT", conflicts
     else:
         reason, detail = red_at_base(repo, state, spec)
         if reason:
@@ -929,8 +1189,8 @@ def probe_fingerprint(repo: Path, records: list[dict[str, Any]], tree: str, acc_
         "ext_shadow": dict(har.get("ext_shadow") or {}),
     }
 
-def collect_watched_harness(repo: Path, task: dict[str, Any]) -> tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]]:
-    """Pre-check baseline hashes of git-ignored, dynamic/shadowed repo, and external harness files."""
+def collect_watched_harness(repo: Path, task: dict[str, Any], pdirs: list[str] | None = None) -> tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]]:
+    """Pre-check baseline hashes of git-ignored, dynamic/shadowed repo, pending queue (A4), and external harness files."""
     ign_before = ignored_python_files(repo)
     watched_repo: set[str] = {".pytest.ini"}
     watched_ext: set[str] = set()
@@ -947,16 +1207,19 @@ def collect_watched_harness(repo: Path, task: dict[str, Any]) -> tuple[dict[str,
                 watched_repo.update((pr.get("shadow") or {}).keys())
                 watched_ext.update((pr.get("external") or {}).keys())
                 watched_ext.update((pr.get("ext_shadow") or {}).keys())
-    return (ign_before, {p: file_sha(repo / p) for p in sorted(watched_repo)},
-            {p: file_sha(Path(p)) for p in sorted(watched_ext)})
+    repo_hashes = {p: file_sha(repo / p) for p in sorted(watched_repo)}
+    if pdirs:
+        repo_hashes.update(collect_pending_files(repo, pdirs))
+    return (ign_before, repo_hashes, {p: file_sha(Path(p)) for p in sorted(watched_ext)})
 
 
 def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], adir: Path, expect_tree: str,
                phase: str = "candidate", acc_files: dict[str, Any] | None = None,
                watched: tuple[dict[str, str | None], dict[str, str | None], dict[str, str | None]] | None = None,
                expect_head: str | None = None, origin_repo: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Run every item; after EACH one (whatever its rc) branch, snapshot tree, and dynamic/ignored/external harness files must be unchanged."""
+    """Run every item; after EACH one (whatever its rc) branch, snapshot tree, pending queue files, and dynamic/ignored/external harness files must be unchanged."""
     task = state["task"]
+    pdirs = pending_dirs(state)
     runner = list((task.get("manifest") or {}).get("pytest") or policy.DEFAULT_PYTEST)
     if (origin_repo is not None and runner and not os.path.isabs(runner[0])
             and ("/" in runner[0] or "\\" in runner[0])
@@ -964,8 +1227,9 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
         # Preserve symlink path (no `.resolve()`) so virtualenv interpreters still locate pyvenv.cfg.
         runner[0] = os.path.abspath(str(origin_repo / runner[0]))
     ign_before, repo_before, ext_before = (
-        (dict(watched[0]), dict(watched[1]), dict(watched[2])) if watched is not None else collect_watched_harness(repo, task)
+        (dict(watched[0]), dict(watched[1]), dict(watched[2])) if watched is not None else collect_watched_harness(repo, task, pdirs)
     )
+    pend_before = collect_pending_files(repo, pdirs)
     results: list[dict[str, Any]] = []
     for i, it in enumerate(items, 1):
         art = adir / "art" / str(i)
@@ -998,13 +1262,13 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
             res["outcome"] = "pass" if rc == 0 else "timeout" if rc == 124 else "fail"
         art_rows: list[dict[str, Any]] = []
         vrepo = origin_repo or repo
-        for p in sorted(art.rglob("*")):
-            if not p.is_file() or p.is_symlink() or p == probe_p:
-                continue
+        art_paths = [p for p in sorted(art.rglob("*")) if p.is_file() and not p.is_symlink() and p != probe_p]
+        if art_paths and is_native_layout(state):
+            assert_view_ready(vrepo)
+        for p in art_paths:
             rel = p.relative_to(art).as_posix()
             rec_a: dict[str, Any] = {"path": str(p), "rel": rel, "sha256": file_sha(p), "bytes": p.stat().st_size}
             if is_native_layout(state):
-                assert_no_tracked_view(vrepo)
                 vp = view_dir(vrepo) / state["run_id"] / task["task_uid"] / "art" / adir.name / str(i) / rel
                 atomic_write_bytes(vp, p.read_bytes())
                 rec_a["view_path"] = str(vp)
@@ -1023,14 +1287,16 @@ def run_checks(repo: Path, state: dict[str, Any], items: list[dict[str, Any]], a
             mutated = (diff_files(repo, expect_tree, tree_mid)[0] or ["<diff unavailable>"]) if tree_mid else []
             return results, {"reason": "CHECK_MUTATED_WORKTREE", "cmd": it["cmd"], "mutated_files": mutated, "detail": err_mid}
         ign_now = ignored_python_files(repo)
+        pend_now = collect_pending_files(repo, pdirs)
         mutated_dyn = sorted(
             {p for p in set(ign_before) | set(ign_now) if ign_before.get(p) != ign_now.get(p)}
+            | {p for p in set(pend_before) | set(pend_now) if pend_before.get(p) != pend_now.get(p)}
             | {p for p, s in repo_before.items() if file_sha(repo / p) != s}
             | {p for p, s in ext_before.items() if file_sha(Path(p)) != s}
         )
         if mutated_dyn:
             return results, {"reason": "CHECK_MUTATED_WORKTREE", "cmd": it["cmd"], "mutated_files": mutated_dyn,
-                             "detail": "Check mutated dynamic/ignored/external harness files"}
+                             "detail": "Check mutated dynamic/ignored/pending/external harness files"}
         if it["kind"] == "pytest" and (pr := res.get("probe")):
             for p, s in {**(pr.get("shadow") or {}), **(pr.get("files") or {})}.items():
                 repo_before.setdefault(p, s)
@@ -1044,6 +1310,8 @@ def check_cmds(task: dict[str, Any]) -> list[str]:
 def harness_state(repo: Path, state: dict[str, Any], cand: str, results: list[dict[str, Any]]) -> dict[str, Any]:
     """Approvable gate: lint/test config, gate-referenced scripts, the red tests' harness, and the probe's dynamic view."""
     task = state["task"]
+    if conflicts := pending_check_conflicts(repo, state, required_checks(task), task.get("acceptance"), results):
+        halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=conflicts)
     acc, man = task.get("acceptance") or {}, task.get("manifest") or {}
     base_tree = git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}")
     changed = diff_files(repo, base_tree, cand)[0] or []
@@ -1133,23 +1401,31 @@ def acceptance_drifted_problems(repo: Path, task: dict[str, Any], *, archived: b
     task_dir = task.get("task_dir") or ""
     probs: list[str] = []
 
-    def resolve_disk(p: str) -> Path | None:
+    def resolve_rel(p: str) -> str | None:
         if archived and task_dir and is_under_any(p, [task_dir]):
-            return (repo / (arch_rel + p[len(task_dir):])) if arch_rel else None
-        return repo / p
+            return (arch_rel + p[len(task_dir):]) if arch_rel else None
+        return p
 
     if task_dir:
-        prd_p = resolve_disk(f"{task_dir}/prd.md")
-        if prd_p is None:
+        eff_dir = arch_rel if archived else task_dir
+        if not eff_dir:
             probs.append("cannot verify frozen acceptance block in prd.md: archive dir unavailable")
         else:
-            prd_text = prd_p.read_text(encoding="utf-8", errors="replace") if prd_p.is_file() else ""
-            if (cur_bd := policy.block_digest(prd_text)) != acc.get("block_digest"):
-                probs.append(f"frozen acceptance block in prd.md changed (expected {acc.get('block_digest')!r}, got {cur_bd!r})")
+            prd_p, prd_err = safe_task_file(repo, eff_dir, "prd.md")
+            if prd_err:
+                probs.append(f"invalid frozen prd.md: {prd_err}")
+            else:
+                prd_text = prd_p.read_text(encoding="utf-8", errors="replace") if prd_p is not None else ""
+                if (cur_bd := policy.block_digest(prd_text)) != acc.get("block_digest"):
+                    probs.append(f"frozen acceptance block in prd.md changed (expected {acc.get('block_digest')!r}, got {cur_bd!r})")
     mod_files: list[str] = []
     for p, expected in sorted((acc.get("files") or {}).items()):
-        dp = resolve_disk(p)
-        if dp is None or file_sha(dp) != expected:
+        rrel = resolve_rel(p)
+        if rrel is None:
+            mod_files.append(p)
+            continue
+        dp, derr = safe_repo_file(repo, rrel)
+        if derr or dp is None or file_sha(dp) != expected:
             mod_files.append(p)
     if mod_files:
         probs.append(f"frozen acceptance files modified: {mod_files}")
@@ -1221,6 +1497,10 @@ def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = Non
             probs.append(f"work commit {work_sha} tree does not match candidate {cand}")
         elif run_cmd(["git", "merge-base", "--is-ancestor", work_sha, "HEAD"], cwd=repo).returncode != 0:
             probs.append(f"work commit {work_sha} is not an ancestor of HEAD")
+    if rev2(state) and task_dir:
+        eff_dir = arch_rel if archived else task_dir
+        if eff_dir:
+            probs.extend(validate_contract_files(repo, eff_dir, policy.P2_CONTRACT_DOCS))
     if rev2(state) and contract_mode(task) != "dir" and (exp_fp := frozen_contract_fp(task)):
         cur_fp = state_plan_fp(repo, state)
         if cur_fp != exp_fp:
@@ -1289,11 +1569,18 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
            f"Given verbatim at kickoff: sha256 `{ur['sha256'][:12]}`, {len(ur['text'].splitlines())} line(s)." if ur.get("status") == "given" else "missing"]
     md += ["", f"## 3. Engine-verified checks (attempt {v.get('attempt')})", "",
            "| source | command | kind | base | candidate | duration | artifacts |", "|---|---|---|---|---|---|---|"]
+    def _art_md_path(a: dict[str, Any]) -> str:
+        ap = Path(a["path"])
+        try:
+            return ap.relative_to(base).as_posix()
+        except ValueError:
+            return a.get("rel") or ap.name
+
     for c in v.get("checks") or []:
         is_red_pytest = c.get("kind") == "pytest" and c["cmd"] in red
         b = base_res.get(c["cmd"]) if is_red_pytest else None
         env_same = b and (b.get("probe") or {}).get("env") == (c.get("probe") or {}).get("env")
-        arts = "; ".join(f"`{a.get('view_path') or a['path']}` sha256 {a['sha256'][:12]}" for a in c.get("artifacts") or [])
+        arts = "; ".join(f"`{_art_md_path(a)}` sha256 {a['sha256'][:12]}" for a in c.get("artifacts") or [])
         cand_label = "red(assert) → green" if is_red_pytest and c.get("outcome") == "green" else c.get("outcome")
         md.append(f"| {cell(', '.join(c.get('sources') or []))} | `{cell(c['cmd'])}` | {c['kind']} | "
                   f"{'red(assert)' if b else '-'} | {cand_label}"
@@ -1304,6 +1591,8 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
         md.append("- acceptance=none: PRD acceptance is NOT engine-verified.")
     if v.get("no_checks_reason"):
         md.append(f"- No checks: {v['no_checks_reason']}")
+    if pi := v.get("pending_inputs"):
+        md.append(f"- Out-of-tree inputs: pending queue {pi['count']} data-only file(s), digest `{pi['digest']}` (hash-bound during checks; full scratch isolation is Phase B).")
     md += ["", "## 5. Review coverage", "", f"Rounds: {task['round']}; council runs: {(task.get('budgets') or {}).get('council_runs', 0)}; "
            f"regression_only skipped: {(task.get('metrics') or {}).get('regression_only_skipped', 0)}.", "",
            "| slot | family/model | jobs by scope | raised | fixed_without_evidence | withdrawn_without_evidence | late_blockers |", "|---|---|---|---|---|---|---|"]
@@ -1661,10 +1950,14 @@ def plan_snapshot_dir(repo: Path, state: dict[str, Any], snap_id: str | int) -> 
     return rt_dir(repo) / state["run_id"] / state["task"]["task_uid"] / seg
 
 def snapshot_plan(repo: Path, state: dict[str, Any], snap_id: str | int) -> None:
-    src, dst = repo / state["task"]["task_dir"], plan_snapshot_dir(repo, state, snap_id)
+    task_dir = state["task"]["task_dir"]
+    if errs := validate_contract_files(repo, task_dir, policy.P2_CONTRACT_DOCS):
+        halt("INVALID_CONTRACT_FILE", task_dir=task_dir, errors=errs)
+    dst = plan_snapshot_dir(repo, state, snap_id)
     for name in policy.P2_CONTRACT_DOCS:
-        if (src / name).is_file():
-            atomic_write_bytes(dst / name, (src / name).read_bytes())
+        sp, _ = safe_task_file(repo, task_dir, name)
+        if sp is not None:
+            atomic_write_bytes(dst / name, sp.read_bytes())
         elif (dst / name).exists():
             (dst / name).unlink()
 
@@ -1835,6 +2128,9 @@ def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> 
         elif r.returncode == 0:
             spill = Path(job["prompt_path"]).with_name(f"{job['job_id']}.diff")
             atomic_write(spill, r.stdout)
+            shared_spill = rt_dir(repo) / state["run_id"] / task["task_uid"] / "jobs" / f"{job['job_id']}.diff"
+            if shared_spill.resolve() != spill.resolve():
+                atomic_write(shared_spill, r.stdout)
             out["{{inline_diff_block}}"] = f"\n## Diff\nDiff exceeds 40KB; read it from `{spill}`.\n"
     elif job["mode"] == "plan" and job["scope"] == "delta":
         prev_r = int(job.get("base_plan_round") or max(1, int(job["round"]) - 1))
@@ -2040,6 +2336,12 @@ def apply_new_v3(state: dict[str, Any], job: dict[str, Any], raw_new: list[Any],
         sstat["raised_important"] += 1
     return added
 
+def p4_task_dirs(state: dict[str, Any]) -> list[str]:
+    """Effective task_dirs passed to policy.p4_decide (includes off-tree task_dir for ephemeral/goal modes)."""
+    task = state["task"]
+    auth = auth_dirs(state)
+    return auth if contract_mode(task) == "dir" else list(dict.fromkeys([*auth, task["task_dir"]]))
+
 def apply_new_v4(repo: Path, state: dict[str, Any], job: dict[str, Any], raw_new: list[Any], rep: dict[str, int], unverified: list[dict[str, Any]]) -> list[str]:
     """v4: never promote, backfill or synthesize evidence; classify via policy; settle via the decision ledger."""
     task, sstat, plan = state["task"], slot_stat(state, job["slot"]), job["mode"] == "plan"
@@ -2095,10 +2397,9 @@ def apply_new_v4(repo: Path, state: dict[str, Any], job: dict[str, Any], raw_new
                                                 request_lines=len(ur.get("text", "").splitlines()) if rev2(state) and ur.get("status") == "given" else 0)
         else:
             checks = check_cmds(task) if rev2(state) else task.get("registered_checks") or []
-            p4_tdirs = auth_dirs(state) if contract_mode(task) == "dir" else list(dict.fromkeys([*auth_dirs(state), task["task_dir"]]))
             decision, rec["severity"], reason = policy.p4_decide(
                 rec, rnd=job["round"], scope=job["scope"], product_diff=set(task.get("product_diff") or []),
-                rework_changed=rework, task_dirs=p4_tdirs,
+                rework_changed=rework, task_dirs=p4_task_dirs(state),
                 registered_checks=checks, cand_has=lambda p: git_has(repo, job["fingerprint"], p))
             if reason == "round3_late_blocker":
                 metric(task, "late_blockers")
@@ -2215,7 +2516,9 @@ def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]
             elif o == "upheld" and f.get("council_trigger") == "max_rounds" and not granted:
                 f["needs_stop"] = True
 
-def parse_and_apply_reply(repo: Path, state: dict[str, Any], job: dict[str, Any], raw: str, reply_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+def parse_and_apply_reply(
+    repo: Path, state: dict[str, Any], job: dict[str, Any], raw: str, reply_path: Path, *, reply_mtime: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     obj, repaired = extract_last_json(raw, job["mode"])
     if obj is None:
         want = "'votes'" if job["mode"] == "council" else "'new' or 'dispositions'"
@@ -2303,7 +2606,8 @@ def parse_and_apply_reply(repo: Path, state: dict[str, Any], job: dict[str, Any]
 
     created = parse_iso(job.get("created_at"))
     if created:
-        replied = dt.datetime.fromtimestamp(reply_path.stat().st_mtime, tz=dt.timezone.utc)
+        mtime = reply_mtime if reply_mtime is not None else reply_path.stat().st_mtime
+        replied = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc)
         latency = (max(created, min(replied, now_utc())) - created).total_seconds()
         sstat["latency_sum_s"] = round(sstat["latency_sum_s"] + latency, 2)
         if v4:
@@ -2404,13 +2708,15 @@ def pending_job_summary(state: dict[str, Any], j: dict[str, Any]) -> dict[str, A
 def preflight(repo: Path, state: dict[str, Any], mode: str) -> list[str]:
     """Zero-token checks before any LLM dispatch (v4)."""
     task = state["task"]
-    td, problems = repo / task["task_dir"], []
-    prd = td / "prd.md"
-    if not prd.is_file() or not prd.read_text(encoding="utf-8", errors="replace").strip():
+    problems: list[str] = validate_contract_files(repo, task["task_dir"])
+    prd, prd_err = safe_task_file(repo, task["task_dir"], "prd.md")
+    if not prd_err and (prd is None or not prd.read_text(encoding="utf-8", errors="replace").strip()):
         problems.append("prd.md missing or empty")
     for name in ("implement.jsonl", "check.jsonl"):
-        p = td / name
-        for i, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines() if p.is_file() else [], 1):
+        p, p_err = safe_task_file(repo, task["task_dir"], name)
+        if p_err or p is None:
+            continue
+        for i, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if not line.strip():
                 continue
             try:
@@ -2445,8 +2751,13 @@ def preverify_acceptance(repo: Path, state: dict[str, Any]) -> list[str]:
         return [f"ACCEPTANCE_INVALID: {e}" for e in errors]
     if task["risk"] == "high" and not spec["items"]:
         return ["ACCEPTANCE_REQUIRED_FOR_HIGH_RISK: add an executable ```acceptance block (red:/pass:) to prd.md"]
+    acc_checks = required_checks({**task, "acceptance": spec})
+    if conflicts := pending_check_conflicts(repo, state, acc_checks, spec):
+        return [f"PENDING_QUEUE_CHECK_CONFLICT: {json.dumps(conflicts, ensure_ascii=False)[:400]}"]
     pre = task.get("acceptance_pre")
     if pre and acc_key(spec) == acc_key(pre) and base_probe_fresh(repo, pre):
+        if conflicts := pending_check_conflicts(repo, state, acc_checks, spec, (pre.get("base") or {}).get("results")):
+            return [f"PENDING_QUEUE_CHECK_CONFLICT: {json.dumps(conflicts, ensure_ascii=False)[:400]}"]
         return []
     reason, detail = red_at_base(repo, state, spec)
     if reason:
@@ -2456,12 +2767,16 @@ def preverify_acceptance(repo: Path, state: dict[str, Any]) -> list[str]:
 
 def refresh_sensitive_scope(repo: Path, task: dict[str, Any]) -> dict[str, Any]:
     sc = task.setdefault("sensitive_scope", {"globs": [], "cli": [], "errors": []})
-    plan = []
+    plan: list[str] = []
+    file_errs: list[str] = []
     for name in ("prd.md", "design.md"):
-        p = repo / task["task_dir"] / name
-        plan += policy.parse_sensitive_scope(p.read_text(encoding="utf-8", errors="replace")) if p.is_file() else []
+        p, err = safe_task_file(repo, task["task_dir"], name)
+        if err:
+            file_errs.append(f"sensitive_scope: {err}")
+        elif p is not None:
+            plan += policy.parse_sensitive_scope(p.read_text(encoding="utf-8", errors="replace"))
     sc["plan"] = list(dict.fromkeys(plan))
-    sc["errors"] = [f"sensitive_scope: {e}" for g in sc["plan"] if (e := policy.validate_scope_glob(g))]
+    sc["errors"] = file_errs + [f"sensitive_scope: {e}" for g in sc["plan"] if (e := policy.validate_scope_glob(g))]
     sc["globs"] = list(dict.fromkeys(sc.get("cli", []) + [g for g in sc["plan"] if not policy.validate_scope_glob(g)]))
     return sc
 
@@ -2624,7 +2939,7 @@ def mint_jobs(repo: Path, state: dict[str, Any], specs: list[dict[str, Any]]) ->
     shared_jdir = rt_dir(repo) / state["run_id"] / tuid / "jobs"
     shared_jdir.mkdir(parents=True, exist_ok=True)
     if is_native_layout(state):
-        assert_no_tracked_view(repo)
+        assert_view_ready(repo)
         pub_jdir = view_dir(repo) / state["run_id"] / tuid / "jobs"
         pub_jdir.mkdir(parents=True, exist_ok=True)
     else:
@@ -2659,12 +2974,15 @@ def mint_jobs(repo: Path, state: dict[str, Any], specs: list[dict[str, Any]]) ->
         prompt_text = render_job_prompt(repo, state, job)
         atomic_write(pp, prompt_text)
         if pub_jdir != shared_jdir:
-            atomic_write(shared_jdir / f"{jid}.prompt.md", prompt_text)
+            pub_spill_str = str(pub_jdir / f"{jid}.diff")
+            shared_prompt = prompt_text.replace(f"`{pub_spill_str}`", f"`{jid}.diff`")
+            atomic_write(shared_jdir / f"{jid}.prompt.md", shared_prompt)
         if rev2(state):  # machine-readable replay input in SHARED: no prompt scraping, real filters even after GC
             rework = diff_files(repo, sp.get("from_tree"), sp["fingerprint"])[0] if sp["mode"] == "code" and sp.get("from_tree") else None
             atomic_json(shared_jdir / f"{jid}.meta.json", {
                 "policy_rev": state.get("policy_rev"), "job_id": jid, "mode": sp["mode"], "scope": sp["scope"], "slot": sp["slot"],
-                "round": sp["round"], "task_ref": task_ref(task), "task_dir": task["task_dir"], "auth_dirs": list(state.get("authorized_task_dirs") or []),
+                "round": sp["round"], "task_ref": task_ref(task), "task_dir": task["task_dir"],
+                "auth_dirs": list(state.get("authorized_task_dirs") or []), "p4_task_dirs": p4_task_dirs(state),
                 "base_sha": task["base_sha"], "from_tree": sp.get("from_tree"), "fingerprint": sp["fingerprint"], "required_ids": sp["required_ids"],
                 "product_diff": task.get("product_diff"), "rework_files": rework,
                 "required_checks": [{k: r[k] for k in ("cmd", "kind", "sources")} for r in required_checks(task)], "status": "pending"})
@@ -2729,10 +3047,12 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             if (deadline := run_deadline(state)) and now_utc() > deadline:
                 return {"status": "OK", "action": "FINISH_RUN", "run_id": run_id, "tasks_completed": state["tasks_completed"], "wall_time_exceeded": True}, EXIT_OK
             if dirty := dirty_paths(repo, state):
+                msg = ("Commit uncommitted Trellis archive/journal files before advancing to the next task."
+                       if finish_mode(task) == "trellis" else "Commit uncommitted files before advancing to the next task.")
                 return {
                     "status": "HALT", "action": "TIER2_COMMIT_TRELLIS_BEFORE_NEXT", "run_id": run_id,
                     "next_task_dir": state["queue"][0], "dirty_files": dirty,
-                    "message": "Commit uncommitted Trellis archive/journal files before advancing to the next task.",
+                    "message": msg,
                 }, EXIT_HALT
             nxt_dir = state["queue"][0]
             _, nxt_ref, nxt_fmode = derive_contract_meta(repo, nxt_dir, state.get("user_request"))
@@ -3095,7 +3415,10 @@ def validate_task_dir(repo: Path, raw_dir: str | None, *, ephemeral: bool = Fals
     if tasks_root != repo_real / root or tasks_root not in real.parents or real.is_relative_to(tasks_root / "archive"):
         halt("INVALID_TASK_DIR", task_dir=raw_dir, resolved=str(real))
     rel = real.relative_to(repo_real).as_posix()  # canonical spelling for dedupe / cycle checks
-    if not (repo / rel / "prd.md").is_file():
+    if errs := validate_contract_files(repo, rel):
+        halt("INVALID_TASK_DIR", task_dir=rel, errors=errs)
+    prd_p, _ = safe_task_file(repo, rel, "prd.md")
+    if prd_p is None:
         halt("TASK_DIR_OR_PRD_MISSING", task_dir=rel)
     return rel
 
@@ -3145,7 +3468,16 @@ def freeze_or_halt(repo: Path, state: dict[str, Any], cleanup: Path | None = Non
     """Tasks without P2 freeze acceptance now, while the worktree is exactly base + authorized task dirs.
     P2 tasks are pre-verified on every plan dispatch and frozen with the P2 credential."""
     task = state["task"]
+    p_reason, p_detail, p_extra = inspect_pending_queue(repo, task["base_sha"], pending_dirs(state))
+    if p_reason:
+        if cleanup:
+            shutil.rmtree(cleanup, ignore_errors=True)
+        halt(p_reason, detail=p_detail, **p_extra)
     spec, errors = acceptance_spec(repo, task)
+    if conflicts := pending_check_conflicts(repo, state, required_checks({**task, "acceptance": spec}), spec):
+        if cleanup:
+            shutil.rmtree(cleanup, ignore_errors=True)
+        halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=conflicts)
     if task["needs_p2"]:
         reason, detail = ("ACCEPTANCE_REQUIRED_FOR_HIGH_RISK", "add an executable ```acceptance block to prd.md") if task["risk"] == "high" and not spec["items"] and not errors else (None, None)
     else:
@@ -3159,24 +3491,35 @@ def verify_snapshot_rev2(repo: Path, state: dict[str, Any], args: argparse.Names
     """Engine verification of a candidate. Any failure voids the credential; success returns the new credential."""
     task = state["task"]
     acc = task.get("acceptance") or {}
-    spec, _ = acceptance_spec(repo, task)
+    spec, acc_errs = acceptance_spec(repo, task)
+    if acc_errs:
+        halt("ACCEPTANCE_INVALID", errors=acc_errs)
     if spec["block_digest"] != acc.get("block_digest"):  # the exam is frozen and not approvable
         halt("ACCEPTANCE_CHANGED_AFTER_FREEZE", frozen=acc.get("block_digest"), current=spec["block_digest"],
              recovery="Restore the frozen ```acceptance block in prd.md, or `finish-run --abort` and restart.")
-    if modified := sorted(p for p, sha in (acc.get("files") or {}).items() if file_sha(repo / p) != sha):
+    modified: list[str] = []
+    for p, sha in sorted((acc.get("files") or {}).items()):
+        fp, ferr = safe_repo_file(repo, p)
+        if ferr or fp is None or file_sha(fp) != sha:
+            modified.append(p)
+    if modified:
         halt("ACCEPTANCE_FILE_MODIFIED", files=modified, recovery="Red acceptance tests are frozen at kickoff: restore them, or abort and restart.")
     srcs = task.setdefault("check_sources", {})
     for c in args.check or []:
         if "implementer" not in srcs.setdefault(c, []):
             srcs[c].append("implementer")
     required, warnings = required_checks(task), []
+    if conflicts := pending_check_conflicts(repo, state, required, acc):
+        halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=conflicts)
     if not required and not args.no_checks_reason:
         emit({"status": "OK", "action": "FIX_CHECKS", "reason": "MISSING_VERIFICATION_EVIDENCE",
               "message": "Pass --check <cmd> (or --no-checks-reason when nothing is executable). --attest is a claim, not evidence."})
     if required and args.no_checks_reason:
         warnings.append("--no-checks-reason ignored: this task has required checks")
-    # OBL-A1-3: capture prior watched harness paths BEFORE voiding the old credential, then persist `in_progress` before running checks.
-    watched_before = collect_watched_harness(repo, task)
+    pdirs = pending_dirs(state)
+    # OBL-A1-3: capture prior watched harness & pending-queue paths BEFORE voiding the old credential, then persist `in_progress`.
+    watched_before = collect_watched_harness(repo, task, pdirs)
+    pend_before = collect_pending_files(repo, pdirs)
     task["attempt"] = n = int(task.get("attempt") or 0) + 1
     task["registered_checks"] = check_cmds(task)
     adir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "attempts" / f"a{n}"
@@ -3186,6 +3529,10 @@ def verify_snapshot_rev2(repo: Path, state: dict[str, Any], args: argparse.Names
     task["verification"] = {**base_v, "status": "in_progress", "checks": []}
     save_state(repo, state)
     results, problem = run_checks(repo, state, required, adir, tree, "candidate", acc.get("files"), watched=watched_before)
+    if post_conflicts := pending_check_conflicts(repo, state, required, acc, results):
+        task["verification"] = {**base_v, "status": "failed", "reason": "PENDING_QUEUE_CHECK_CONFLICT", "checks": results}
+        save_state(repo, state)
+        halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=post_conflicts)
     failed = [r for r in results if not check_passed(r)]
     if problem or failed:
         outs = {r["outcome"] for r in failed}
@@ -3197,9 +3544,14 @@ def verify_snapshot_rev2(repo: Path, state: dict[str, Any], args: argparse.Names
               "missing": [r["cmd"] for r in failed] + [r["cmd"] for r in required[len(results):]],
               "droppable": [f"drop-check:{sha256_hex(r['cmd'].encode())[:12]}/{s}" for r in failed for s in r["sources"] if not s.startswith(("gate:", "acceptance:"))],
               "warnings": warnings})
+    pend_inputs = (
+        {"count": len(pend_before), "digest": sha256_hex(json.dumps(sorted(pend_before.items())).encode())[:12], "files": pend_before}
+        if pend_before else None
+    )
     return {**base_v, "status": "passed", "checks": results,
             "harness_snapshot": harness_snapshot_files(repo, acc, results),
-            "ignored_files": ignored_python_files(repo)}, warnings
+            "ignored_files": ignored_python_files(repo),
+            **({"pending_inputs": pend_inputs} if pend_inputs else {})}, warnings
 
 def check_clean_except(repo: Path, allowed_dirs: list[str], v4: bool = False) -> None:
     if has_staged_changes(repo):
@@ -3234,7 +3586,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     with RepoLock(repo):
         if args.run:
             if not args.task_dir:
-                halt("QUEUE_NEEDS_TASK_DIRS")
+                halt("QUEUE_NEEDS_TASK_DIRS" if args.goal else "TASK_DIR_REQUIRED")
             if args.accept:
                 halt("ACCEPT_ONLY_FOR_GOAL_TASKS")
             assert_lease(repo, args.run)
@@ -3417,7 +3769,7 @@ def cmd_start(args: argparse.Namespace) -> None:
                 freeze_or_halt(repo, state)  # before any state or lease exists
             log_event(repo, state, "task_start", task_ref=task_ref(task_obj), schema_version=schema)
             save_state(repo, state)
-        except SystemExit:
+        except BaseException:
             shutil.rmtree(rt_dir(repo) / run_id, ignore_errors=True)
             if v4cfg:
                 shutil.rmtree(view_dir(repo) / run_id, ignore_errors=True)
@@ -3458,7 +3810,11 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
     cand = task["candidate_tree"]
     acc = task.get("acceptance") or {}
     required = required_checks(task)
-    watched_before = collect_watched_harness(repo, task)
+    if conflicts := pending_check_conflicts(repo, state, required, acc):
+        halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=conflicts)
+    pdirs = pending_dirs(state)
+    watched_before = collect_watched_harness(repo, task, pdirs)
+    pend_before = collect_pending_files(repo, pdirs) if not wsha else {}
     task["attempt"] = n = int(task.get("attempt") or 0) + 1
     adir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "attempts" / f"a{n}"
     prev_v = task.get("verification") or {}
@@ -3495,6 +3851,9 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
                 run_cmd(["git", "reset", "-q", "--mixed", "HEAD"], cwd=repo)
             else:
                 halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail="Real git index has staged changes that do not match candidate_tree.")
+        p_reason, p_detail, p_extra = inspect_pending_queue(repo, task["base_sha"], pdirs)
+        if p_reason:
+            halt(p_reason, detail=p_detail, **p_extra)
         cur_tree, err = snap_tree(repo, state)
         if err or cur_tree != cand:
             halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail=err or f"tree {cur_tree} != {cand}")
@@ -3502,6 +3861,10 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
         task["verification"] = {**base_v, "status": "in_progress", "checks": []}
         save_state(repo, state)
         results, problem = run_checks(repo, state, required, adir, cand, "candidate", acc.get("files"), watched=watched_before)
+        if post_conflicts := pending_check_conflicts(repo, state, required, acc, results):
+            task["verification"] = {**base_v, "status": "failed", "reason": "PENDING_QUEUE_CHECK_CONFLICT", "checks": results}
+            save_state(repo, state)
+            halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=post_conflicts)
         new_hsnap = harness_snapshot_files(repo, acc, results)
         new_ign = ignored_python_files(repo)
         new_har = harness_state(repo, state, cand, results)
@@ -3565,6 +3928,10 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
                 )
                 results, problem = run_checks(wt, state, required, adir, cand, "candidate", acc.get("files"),
                                               watched=wt_watched, expect_head=wsha, origin_repo=repo)
+                if post_conflicts := pending_check_conflicts(wt, state, required, acc, results):
+                    task["verification"] = {**base_v, "status": "failed", "reason": "PENDING_QUEUE_CHECK_CONFLICT", "checks": results}
+                    save_state(repo, state)
+                    halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=post_conflicts)
                 new_hsnap = harness_snapshot_files(wt, acc, results)
                 new_ign = mapped_ign
                 new_har = harness_state(wt, state, cand, results)
@@ -3580,8 +3947,13 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
         emit({"status": "OK", "action": "FIX_CHECKS", **(problem or {}), "reason": reason, "attempt": n, "dir": str(adir),
               "checks": [{k: r.get(k) for k in ("cmd", "sources", "rc", "outcome", "per_node", "log")} for r in results],
               "missing": [r["cmd"] for r in failed] + [r["cmd"] for r in required[len(results):]], "resume_stage": fin["stage"]})
+    pend_inputs = (
+        {"count": len(pend_before), "digest": sha256_hex(json.dumps(sorted(pend_before.items())).encode())[:12], "files": pend_before}
+        if pend_before else None
+    )
     task["verification"] = {**base_v, "status": "passed", "checks": results,
-                            "harness_snapshot": new_hsnap, "ignored_files": new_ign}
+                            "harness_snapshot": new_hsnap, "ignored_files": new_ign,
+                            **({"pending_inputs": pend_inputs} if pend_inputs else {})}
     task["harness"] = new_har
     fin.pop("legacy_probe_reverify", None)
     state["code_author_families"] = new_authors
@@ -3610,6 +3982,8 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             halt("FINISH_ALREADY_IN_PROGRESS")
         if task.get("terminal_state"):
             halt("TASK_TERMINAL", terminal_state=task["terminal_state"])
+        if is_v4(state) and (cerrs := validate_contract_files(repo, task["task_dir"])):
+            halt("INVALID_CONTRACT_FILE", task_dir=task["task_dir"], errors=cerrs)
         if is_v4(state) and not task["needs_p2"] and (repo / task["task_dir"] / "design.md").is_file():
             halt("DESIGN_ADDED_REQUIRES_P2", recovery=(
                 "design.md was added after start. Before the first snapshot: run `loop.py next` to run the P2 risk gate. "
@@ -3633,8 +4007,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             halt("PLAN_CONTRACT_CHANGED_AFTER_P2", credential=cred, plan_fp=state_plan_fp(repo, state),
                  recovery="Revert prd.md/design.md/check.jsonl to the P2-approved version; record doc follow-ups with `loop.py ledger add`.")
         if rev2(state) and contract_mode(task) != "dir" and not task.get("p2_credential") and (exp_fp := frozen_contract_fp(task)) and state_plan_fp(repo, state) != exp_fp:
+            c_snap = rt_dir(repo) / state["run_id"] / task["task_uid"] / "contract"
             halt("CONTRACT_CHANGED_AFTER_FREEZE", expected=exp_fp, current=state_plan_fp(repo, state),
-                 recovery="Off-tree contract docs changed after kickoff: restore them, or `finish-run --abort` and restart.")
+                 recovery=f"Off-tree contract docs changed after kickoff: restore them from {c_snap}, or `finish-run --abort` and restart.")
         gated = ("disputed", "recheck_failed", "council_pending", "ledger_reopened") if is_v4(state) else ("disputed", "recheck_failed")
         if blocking_disp := [f["id"] for f in task["findings"] if f["status"] in gated or (
                 rev2(state) and f["status"] == "open" and f.get("needs_decision") == "council_split")]:
@@ -3648,6 +4023,9 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         if errs := check_heterogeneity(new_authors, {s: state["roles"][s] for s in state["reviewer_names"]}):
             halt("HETEROGENEITY_VIOLATION", errors=errs)
 
+        p_reason, p_detail, p_extra = inspect_pending_queue(repo, task["base_sha"], pending_dirs(state))
+        if p_reason:
+            halt(p_reason, detail=p_detail, **p_extra)
         tree_before, err = snap_tree(repo, state)
         if err or not tree_before:
             halt("SNAPSHOT_FAILED", EXIT_TAMPERED, detail=err)
@@ -3752,6 +4130,8 @@ def verify_tamper(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> str
         return "Branch changed during review"
     if git_out(repo, "rev-parse", "HEAD") != task["base_sha"]:
         return "HEAD moved during review"
+    if is_v4(state) and (cerrs := validate_contract_files(repo, task["task_dir"], policy.P2_CONTRACT_DOCS)):
+        return f"Invalid contract files during review: {cerrs}"
     if job["mode"] == "plan" or (job["mode"] == "council" and not task["candidate_tree"]):
         cur_fp = state_plan_fp(repo, state)
         if not matches_plan_fp(repo, task["task_dir"], job["fingerprint"], cur_fp):
@@ -3772,27 +4152,42 @@ def cmd_ingest(args: argparse.Namespace) -> None:
             halt("RUN_IS_PAUSED")
         task = state["task"]
         assert_not_terminal(task)
-        targets: list[tuple[dict[str, Any], Path]] = []
+        shared_jdir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "jobs"
+        # Read reply bytes & mtime ONCE so parsed text, reply_sha256, and SHARED archive are guaranteed identical (B4).
+        prepared: list[tuple[dict[str, Any], Path, bytes, float]] = []
+
+        def locate_reply(j: dict[str, Any], explicit: str | None = None) -> Path | None:
+            if explicit:
+                p = Path(explicit)
+                return p if p.is_file() else None
+            rp = Path(j["reply_path"])
+            if rp.is_file():
+                return rp
+            sp = shared_jdir / f"{j['job_id']}.reply.md"
+            return sp if sp.is_file() else None
+
         if args.job:
             job = task["jobs"].get(args.job)
             if not job or job["status"] != "pending":
                 halt("STALE_OR_UNKNOWN_REVIEW_JOB", job_id=args.job)
-            rp = Path(args.file) if args.file else Path(job["reply_path"])
-            if not rp.is_file():
-                halt("REPLY_FILE_MISSING", path=str(rp))
-            targets.append((job, rp))
+            rp = locate_reply(job, args.file)
+            if rp is None:
+                halt("REPLY_FILE_MISSING", path=args.file or job["reply_path"])
+            prepared.append((job, rp, rp.read_bytes(), rp.stat().st_mtime))
         else:
             pending = sorted((x for x in task["jobs"].values() if x["status"] == "pending"), key=lambda x: x["slot"])
             if not pending:
                 halt("NO_PENDING_REVIEW_JOBS")
             for j in pending:
-                rp = Path(j["reply_path"])
-                if rp.is_file() and rp.read_text(encoding="utf-8").strip():
-                    targets.append((j, rp))
-            if not targets:
+                rp = locate_reply(j)
+                if rp is not None:
+                    raw_b = rp.read_bytes()
+                    if raw_b.decode("utf-8", errors="replace").strip():
+                        prepared.append((j, rp, raw_b, rp.stat().st_mtime))
+            if not prepared:
                 emit(*route(repo, state, peek=True))
 
-        for job, _ in targets:
+        for job, _, _, _ in prepared:
             if err := verify_tamper(repo, state, job):
                 for j in task["jobs"].values():
                     if j["status"] == "pending":
@@ -3804,9 +4199,12 @@ def cmd_ingest(args: argparse.Namespace) -> None:
 
         ingested, rejected = [], []
         max_rej = int(state["review_policy"].get("max_hard_rejects", 2))
-        for job, rp in targets:
-            res, err = parse_and_apply_reply(repo, state, job, rp.read_text(encoding="utf-8"), rp)
-            log_event(repo, state, "ingest", job_id=job["job_id"], error=err, verdict=(res or {}).get("verdict"), added=(res or {}).get("added_findings"))
+        for job, rp, raw_bytes, mtime in prepared:
+            rsha = sha256_hex(raw_bytes)
+            job["reply_sha256"] = rsha
+            res, err = parse_and_apply_reply(repo, state, job, raw_bytes.decode("utf-8", errors="replace"), rp, reply_mtime=mtime)
+            log_event(repo, state, "ingest", job_id=job["job_id"], reply_sha256=rsha, error=err,
+                      verdict=(res or {}).get("verdict"), added=(res or {}).get("added_findings"))
             if err:
                 job["status"] = "rejected"
                 task["slots"][job["slot"]]["active_job_id"] = None
@@ -3820,15 +4218,23 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         exceeded = [r for r in rejected if r["rejects"] >= max_rej]
         if exceeded:
             task["schema_halted"] = (task["schema_halted"] or []) + exceeded
-        save_state(repo, state)
-        shared_jdir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "jobs"
-        for job, rp in targets:  # copy all processed replies (ingested and rejected) into SHARED so replay survives VIEW cleanup
+        # Pre-check invariants before writing archives, then archive exact parsed bytes to SHARED BEFORE publishing state.
+        if rev2(state) and (errs := kernel.check_invariants(task)):
+            _EVENTS.clear()
+            halt("KERNEL_INVARIANT_VIOLATED", violations=errs)
+        for job, rp, raw_bytes, _ in prepared:
             dst = shared_jdir / f"{job['job_id']}.reply.md"
             if rp.resolve() != dst.resolve():
-                atomic_write_bytes(dst, rp.read_bytes())
-        for res in ingested:  # replay meta in SHARED follows the saved state, never ahead of it
-            if (mp := shared_jdir / f"{res['job_id']}.meta.json").is_file():
-                atomic_json(mp, {**json.loads(mp.read_text(encoding="utf-8")), "status": "ingested"})
+                atomic_write_bytes(dst, raw_bytes)
+        save_state(repo, state)
+        # Update SHARED meta for both ingested and rejected replies (with reply_sha256) after state is durable.
+        for job, _, _, _ in prepared:
+            mp = shared_jdir / f"{job['job_id']}.meta.json"
+            if mp.is_file():
+                meta_obj = json.loads(mp.read_text(encoding="utf-8"))
+                meta_obj["status"] = job["status"]
+                meta_obj["reply_sha256"] = job.get("reply_sha256")
+                atomic_json(mp, meta_obj)
         if rejected:
             if exceeded:
                 emit({"status": "HALT", "action": "TIER2_SCHEMA_HALT", "ingested": ingested, "rejected": rejected}, EXIT_HALT)
@@ -3895,6 +4301,12 @@ def dispute_proof(repo: Path, state: dict[str, Any], f: dict[str, Any], args: ar
     if args.check:
         if not cand:
             halt("DISPUTE_CHECK_NEEDS_CANDIDATE", id=f["id"])
+        p_reason, p_detail, p_extra = inspect_pending_queue(repo, task["base_sha"], pending_dirs(state))
+        if p_reason:
+            halt(p_reason, detail=p_detail, **p_extra)
+        items = [{"cmd": c, "kind": "sh", "sources": [f"dispute:{f['id']}"]} for c in dict.fromkeys(args.check)]
+        if conflicts := pending_check_conflicts(repo, state, items):
+            halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=conflicts)
         tree, err = snap_tree(repo, state)
         if err or tree != cand:
             halt("DISPUTE_WORKTREE_NOT_CANDIDATE", id=f["id"], detail=err or f"tree {tree} != candidate {cand}")
@@ -3902,7 +4314,6 @@ def dispute_proof(repo: Path, state: dict[str, Any], f: dict[str, Any], args: ar
         task["attempt"] = n = int(task.get("attempt") or 0) + 1
         save_state(repo, state)  # the attempt dir is claimed on disk first: never reused, even after a crash
         adir = rt_dir(repo) / state["run_id"] / task["task_uid"] / "attempts" / f"a{n}"
-        items = [{"cmd": c, "kind": "sh", "sources": [f"dispute:{f['id']}"]} for c in dict.fromkeys(args.check)]
         results, problem = run_checks(repo, state, items, adir, cand, "candidate")
         if problem:  # a check rewrote the candidate or dynamic/ignored/external harness: void the credential immediately
             task["verification"] = {**(task.get("verification") or {}), "status": "failed", "reason": "CHECK_MUTATED_WORKTREE"}
@@ -3927,17 +4338,25 @@ def dispute_proof(repo: Path, state: dict[str, Any], f: dict[str, Any], args: ar
             text = next(((git_text(repo, rv, path), kind, rv) for rv, kind in revs if git_has(repo, rv, path)), None)
             if text is None and contract_mode(task) != "dir":
                 plan_p = policy.resolve_plan_path(path, task["task_dir"])
-                disk = repo / plan_p
                 exp_fp, cur_fp = frozen_contract_fp(task), state_plan_fp(repo, state)
-                if policy.classify_plan_artifact(plan_p, task["task_dir"]) == "contract" and disk.is_file() and (not exp_fp or cur_fp == exp_fp):
-                    text = (disk.read_text(encoding="utf-8", errors="replace"), "contract", cur_fp)
-                    path = plan_p
+                if policy.classify_plan_artifact(plan_p, task["task_dir"]) == "contract":
+                    disk, derr = safe_task_file(repo, task["task_dir"], Path(plan_p).name)
+                    if derr:
+                        halt("INVALID_CONTRACT_FILE", task_dir=task["task_dir"], errors=[derr])
+                    if disk is not None and (not exp_fp or cur_fp == exp_fp):
+                        text = (disk.read_text(encoding="utf-8", errors="replace"), "contract", cur_fp)
+                        path = plan_p
         else:
             plan_p = policy.resolve_plan_path(path, task["task_dir"])
-            disk = repo / plan_p
-            if policy.classify_plan_artifact(plan_p, task["task_dir"]) == "contract" and disk.is_file():  # disk fallback: contract docs only
-                text = (disk.read_text(encoding="utf-8", errors="replace"), "plan", state_plan_fp(repo, state))
-                path = plan_p
+            if policy.classify_plan_artifact(plan_p, task["task_dir"]) == "contract":  # disk fallback: contract docs only
+                disk, derr = safe_task_file(repo, task["task_dir"], Path(plan_p).name)
+                if derr:
+                    halt("INVALID_CONTRACT_FILE", task_dir=task["task_dir"], errors=[derr])
+                if disk is not None:
+                    text = (disk.read_text(encoding="utf-8", errors="replace"), "plan", state_plan_fp(repo, state))
+                    path = plan_p
+                else:
+                    text = None
             else:
                 text = (git_text(repo, task["base_sha"], path), "base", task["base_sha"]) if git_has(repo, task["base_sha"], path) else None
         lines = text[0].splitlines() if text else []
@@ -4194,6 +4613,9 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                     else:
                         halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail="Real git index has staged changes that do not match candidate_tree.")
                 if not reuse_index:
+                    p_reason, p_detail, p_extra = inspect_pending_queue(repo, task["base_sha"], pending_dirs(state))
+                    if p_reason:
+                        halt(p_reason, detail=p_detail, **p_extra)
                     cur_tree, err = snap_tree(repo, state)
                     if err or cur_tree != task["candidate_tree"]:
                         halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail=err or f"tree {cur_tree} != {task['candidate_tree']}")
@@ -4246,10 +4668,11 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                     halt("CLOSE_GUARD_FAILED", problems=probs, work_sha=work_sha)
                 if contract_mode(task) != "dir":
                     snapshot_contract_to_shared(repo, state["run_id"], task["task_uid"], task["task_dir"])
+                # B3: keep `stage="commit"` on disk until evidence, counts, stats & PASS save atomically at the end.
                 fin["stage"] = "done"
             else:
                 fin["stage"] = "archive"
-            save_state(repo, state)
+                save_state(repo, state)
 
         work_sha = fin["work_sha"]
         if fin["stage"] in ("archive", "journal"):
@@ -4321,6 +4744,7 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             if run_cmd(["git", "merge-base", "--is-ancestor", work_sha, "HEAD"], cwd=repo).returncode != 0:
                 halt("WORK_COMMIT_NOT_ANCESTOR")
             arch_rel = str(matches[0].relative_to(repo)).replace("\\", "/")
+            pending = pending_dirs(state)
             child_files: list[str] = []
             tj_res = run_cmd(["git", "show", f"{work_sha}:{task['task_dir']}/task.json"], cwd=repo)
             if tj_res.returncode == 0:
@@ -4328,7 +4752,10 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                     tj = json.loads(tj_res.stdout)
                     for ch in (tj.get("children") or []) if isinstance(tj, dict) else []:
                         if isinstance(ch, str) and ch.strip():
-                            child_files.append(f".trellis/tasks/{Path(ch.strip()).name}/task.json")
+                            cf = f".trellis/tasks/{Path(ch.strip()).name}/task.json"
+                            # B2 + A1: permit tracked bookkeeping updates under pending dirs; never stage untracked pending files.
+                            if not is_under_any(cf, pending) or git_has(repo, work_sha, cf):
+                                child_files.append(cf)
                 except json.JSONDecodeError:
                     pass
             archive_scope = [task["task_dir"], arch_rel] + child_files
@@ -4338,9 +4765,23 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
             if auto_on:
                 dirty = dirty_paths(repo, state)
                 if dirty and all(is_under_any(p, [task["task_dir"], arch_rel]) or p in child_files for p in dirty):
-                    run_cmd(["git", "add", "-A", "--", *archive_scope], cwd=repo)
+                    add_r = run_cmd(["git", "add", "-A", "--", *archive_scope], cwd=repo)
+                    if add_r.returncode != 0:
+                        run_cmd(["git", "reset", "-q", "HEAD", "--", *archive_scope], cwd=repo)
+                        halt("ARCHIVE_COMMIT_RECOVERY_FAILED", stderr=add_r.stderr.strip())
+                    allowed_child = set(child_files)
+                    bad_staged = [
+                        p for p in staged_paths(repo)
+                        if (not is_under_any(p, [task["task_dir"], arch_rel]) and p not in allowed_child)
+                        or (is_under_any(p, pending) and (p not in allowed_child or not git_has(repo, work_sha, p)))
+                        or is_under_any(p, [VIEW_REL, *ledger.LEDGER_RELS])
+                    ]
+                    if bad_staged:
+                        run_cmd(["git", "reset", "-q", "HEAD", "--", *archive_scope], cwd=repo)
+                        halt("ARCHIVE_SCOPE_VIOLATION", files=bad_staged)
                     cr = run_cmd(["git", "commit", "-m", f"chore(trellis): archive {task_name}"], cwd=repo)
                     if cr.returncode != 0:
+                        run_cmd(["git", "reset", "-q", "HEAD", "--", *archive_scope], cwd=repo)
                         halt("ARCHIVE_COMMIT_RECOVERY_FAILED", stderr=cr.stderr.strip())
                     dirty = dirty_paths(repo, state)
                 if dirty:
@@ -4375,9 +4816,23 @@ def cmd_finish_task(args: argparse.Namespace) -> None:
                         dirty = dirty_paths(repo, state)
                         matched = set(jst["matched_files"])
                         if dirty and matched and all(p in matched for p in dirty):
-                            run_cmd(["git", "add", "--", *sorted(matched)], cwd=repo)
+                            j_scope = sorted(p for p in matched if not is_under_any(p, [*pending, VIEW_REL, *ledger.LEDGER_RELS]))
+                            if not j_scope or set(j_scope) != matched:
+                                halt("JOURNAL_SCOPE_VIOLATION", files=sorted(matched - set(j_scope)))
+                            add_r = run_cmd(["git", "add", "--", *j_scope], cwd=repo)
+                            if add_r.returncode != 0:
+                                run_cmd(["git", "reset", "-q", "HEAD", "--", *j_scope], cwd=repo)
+                                halt("JOURNAL_COMMIT_RECOVERY_FAILED", stderr=add_r.stderr.strip())
+                            bad_staged = [
+                                p for p in staged_paths(repo)
+                                if p not in matched or is_under_any(p, [*pending, VIEW_REL, *ledger.LEDGER_RELS])
+                            ]
+                            if bad_staged:
+                                run_cmd(["git", "reset", "-q", "HEAD", "--", *j_scope], cwd=repo)
+                                halt("JOURNAL_SCOPE_VIOLATION", files=bad_staged)
                             cr = run_cmd(["git", "commit", "-m", f"chore(trellis): session {fin['title']}"], cwd=repo)
                             if cr.returncode != 0:
+                                run_cmd(["git", "reset", "-q", "HEAD", "--", *j_scope], cwd=repo)
                                 halt("JOURNAL_COMMIT_RECOVERY_FAILED", stderr=cr.stderr.strip())
                 elif jst["in_journal"] and not jst["in_index"]:
                     halt("JOURNAL_HALF_WRITTEN_REPAIR_NEEDED", short_sha=work_sha[:7])
@@ -4484,18 +4939,77 @@ def is_worktree_live_for_run(repo: Path, state: dict[str, Any]) -> bool:
         finish_stanza(stanza)
     return target_gdir in live_gdirs
 
+def reconcile_shared_meta(repo: Path, state: dict[str, Any]) -> None:
+    """Reconcile any SHARED `pending` meta.json files against authoritative `state['task']['jobs']` (B4)."""
+    task = state.get("task") or {}
+    tuid = task.get("task_uid")
+    if not tuid:
+        return
+    sjdir = rt_dir(repo) / state["run_id"] / tuid / "jobs"
+    if not sjdir.is_dir():
+        return
+    for jid, job in (task.get("jobs") or {}).items():
+        if job.get("status") not in ("ingested", "rejected"):
+            continue
+        mp = sjdir / f"{jid}.meta.json"
+        if mp.is_file():
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            if m.get("status") == "pending":
+                m["status"] = job["status"]
+                if job.get("reply_sha256"):
+                    m["reply_sha256"] = job["reply_sha256"]
+                atomic_json(mp, m)
+
+def sync_view_replies_to_shared(repo: Path, state: dict[str, Any]) -> None:
+    """Before deleting VIEW/<run_id>/, archive any unarchived VIEW replies into SHARED marked `uningested` (B4)."""
+    reconcile_shared_meta(repo, state)
+    vrun = view_dir(repo) / state["run_id"]
+    if not vrun.is_dir():
+        return
+    for tdir in sorted(vrun.glob("t*")):
+        vjdir = tdir / "jobs"
+        if not vjdir.is_dir():
+            continue
+        sjdir = rt_dir(repo) / state["run_id"] / tdir.name / "jobs"
+        for vrp in sorted(vjdir.glob("*.reply.md")):
+            if not vrp.is_file() or vrp.is_symlink():
+                continue
+            jid = vrp.name[:-len(".reply.md")]
+            srp = sjdir / vrp.name
+            if srp.exists():
+                continue
+            raw = vrp.read_bytes()
+            atomic_write_bytes(srp, raw)
+            mp = sjdir / f"{jid}.meta.json"
+            if mp.is_file():
+                try:
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    continue
+                if m.get("status") == "pending":
+                    m["status"] = "uningested"
+                    m["reply_sha256"] = sha256_hex(raw)
+                    atomic_json(mp, m)
+
 def cmd_finish_run(args: argparse.Namespace) -> None:
+    if args.orphan and args.abort:
+        halt("CONFLICTING_FLAGS", flags=["--orphan", "--abort"], detail="--orphan and --abort are mutually exclusive.")
     repo = git_root()
     with RepoLock(repo):
-        state = load_state(repo, args.run, allow_old_rev=True)
-        if is_v4(state) and not rev2(state) and state["status"] == "active" and not args.abort and not args.orphan:
-            halt("POLICY_REV_UNSUPPORTED", policy_rev=state.get("policy_rev"), recovery=f"loop.py finish-run --run {args.run} --abort")
+        # I4: acquire SharedLock BEFORE load_state for `--orphan` so concurrent reclaims serialize cleanly.
         lock_ctx = SharedLock(repo) if args.orphan else None
         if lock_ctx is not None:
             lock_ctx.__enter__()
         try:
+            state = load_state(repo, args.run, allow_old_rev=True)
+            if is_v4(state) and not rev2(state) and state["status"] == "active" and not args.abort and not args.orphan:
+                halt("POLICY_REV_UNSUPPORTED", policy_rev=state.get("policy_rev"), recovery=f"loop.py finish-run --run {args.run} --abort")
+            was_active = state["status"] == "active"
             if args.orphan:
-                if state["status"] == "active":
+                if was_active:
                     if not is_native_layout(state) or not isinstance(state.get("repo"), dict):
                         halt("RUN_NOT_ORPHANED", detail="Legacy run resides in this worktree; use `finish-run --abort` instead.")
                     if Path(state["repo"]["common_dir"]).resolve() != layout(repo)[0]:
@@ -4517,8 +5031,10 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                     state["finished_at"] = iso_now()
                     if is_v4(state) and task["finish"]["stage"] != "done" and task.get("terminal_state") != "STOPPED_WITH_EVIDENCE":
                         append_stats(repo, [task_stats_row(state, "ORPHANED")])
-                    log_event(repo, state, "orphan_reclaimed", git_dir=state["repo"].get("git_dir"), toplevel=state["repo"].get("toplevel"))
-            elif state["status"] == "active":
+                    gdir_hash = sha256_hex(str((state.get("repo") or {}).get("git_dir") or "").encode())[:12]
+                    log_event(repo, state, "orphan_reclaimed", task_ref=task_ref(task), git_dir_hash=gdir_hash)
+                    reconcile_shared_meta(repo, state)
+            elif was_active:
                 assert_lease(repo, args.run)
                 stopped = state["task"].get("terminal_state") == "STOPPED_WITH_EVIDENCE"
                 if not args.abort and state["task"]["finish"]["stage"] != "done" and not stopped:
@@ -4530,6 +5046,7 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
 
             cleaned = cleanup_refs(repo, state["run_id"])
             rows: list[dict[str, Any]] = []
+            wrote_stats = False
             if not state.get("stats_written"):
                 rounds = state["stats"].get("task_rounds") or []
                 avg_r = round(sum(rounds) / len(rounds), 2) if rounds else 0.0
@@ -4554,8 +5071,10 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                             row["council_dismiss_rate"] = round(c["dismiss"] / c["votes"], 2)
                 append_stats(repo, rows)
                 state["stats_written"] = True
+                wrote_stats = True
 
-            save_state(repo, state)
+            if was_active or wrote_stats:
+                save_state(repo, state)
             if args.orphan:
                 raw_gdir = (state.get("repo") or {}).get("git_dir")
                 if raw_gdir and Path(raw_gdir).resolve() != layout(repo)[1]:
@@ -4574,6 +5093,7 @@ def cmd_finish_run(args: argparse.Namespace) -> None:
                         pass
                 if (is_native_layout(state) and (state.get("repo") or {}).get("git_dir") == str(layout(repo)[1])
                         and (rt_dir(repo) / "runs" / f"{state['run_id']}.json").is_file()):
+                    sync_view_replies_to_shared(repo, state)
                     shutil.rmtree(view_dir(repo) / state["run_id"], ignore_errors=True)
             out = {"status": "OK", "action": "DONE", "run_id": state["run_id"], "run_status": state["status"], "refs_cleaned": cleaned, "stats_rows": rows}
             if state["task"].get("evidence_ref"):  # also on --abort / --orphan: the pinned evidence tree outlives the run
@@ -4617,6 +5137,8 @@ def cmd_defer(args: argparse.Namespace) -> None:
             halt("EMPTY_VERIFY_BY")
         if run_cmd(["sh", "-n", "-c", verify]).returncode != 0:
             halt("VERIFY_NOT_A_COMMAND", verify=verify, detail="--verify becomes a required check: it must be a shell command")
+        if conflicts := pending_check_conflicts(repo, state, [{"cmd": verify, "kind": "sh"}]):
+            halt("PENDING_QUEUE_CHECK_CONFLICT", conflicts=conflicts)
         kstep(repo, state, {"type": "defer", "id": f["id"], "verify_by": verify})
         srcs = task.setdefault("check_sources", {}).setdefault(verify, [])
         if f"obligation:{f['id']}" not in srcs:
@@ -4761,7 +5283,10 @@ def replay_prompt_meta(prompt: str) -> dict[str, Any]:
         "required": re.findall(r"^- \*\*([PF]\d+-\d+)\*\*", prompt, re.M),
     }
 
-def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]], sensitive_globs: list[str], threshold: int) -> dict[str, Any]:
+def replay_task(
+    repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]], sensitive_globs: list[str], threshold: int,
+    state_jobs: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Re-score one historical task's replies under v3 (as ingested) and v4 policy. Read-only."""
     v3_open: dict[str, dict[str, Any]] = {}
     v4_open: dict[str, dict[str, Any]] = {}
@@ -4771,24 +5296,38 @@ def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]]
     open_at_round: dict[int, list[str]] = {}
     res: dict[str, Any] = {"jobs": 0, "unparsable": 0, "plan_r2_jobs": 0, "max_code_round": 0}
     degraded: set[str] = set()
+    sjobs = state_jobs or {}
     has = lambda rev, p: git_ok and bool(rev) and git_has(repo, rev, p)  # noqa: E731
     for m, reply in jobs:
+        jid = m.group(0)
         _tuid, _seq, mode, rnd_s, slot, scope = m.groups()
         rnd = int(rnd_s)
-        text = reply.read_text(encoding="utf-8", errors="replace")
+        raw_bytes = reply.read_bytes()
+        text = raw_bytes.decode("utf-8", errors="replace")
         prompt_p = reply.with_name(reply.name.replace(".reply.md", ".prompt.md"))
         meta_p = reply.with_name(reply.name.replace(".reply.md", ".meta.json"))
         jm = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else None
-        if jm is not None and jm.get("status") != "ingested":
-            continue  # the run never acted on this reply
+        sj = sjobs.get(jid)
+        if jm is not None:
+            eff_status = jm.get("status")
+            # B4 read-only reconciliation: if crash happened after save_state and before meta.json update, honor state.
+            if eff_status == "pending" and sj and sj.get("status") in ("ingested", "rejected"):
+                eff_status = sj["status"]
+            if eff_status != "ingested":
+                continue  # the run never acted on this reply
+        exp_sha = (sj or {}).get("reply_sha256") or (jm or {}).get("reply_sha256")
+        if exp_sha and sha256_hex(raw_bytes) != exp_sha:
+            degraded.add("reply_digest_mismatch")
         if jm is None:
             degraded.add("prompt_parse")
             meta = replay_prompt_meta(prompt_p.read_text(encoding="utf-8", errors="replace") if prompt_p.is_file() else "")
-            tdirs = meta["task_dirs"] or [meta["task_dir"] or ""]
-        else:  # rev2 jobs carry their real filters: auth dirs (even an empty list), diffs and required checks
+            auth_tdirs = meta["task_dirs"] or [meta["task_dir"] or ""]
+            p4_tdirs = list(auth_tdirs)
+        else:  # rev2 jobs carry their real filters: auth dirs (even an empty list), p4_task_dirs, diffs and required checks
             meta = {"task_dir": jm["task_dir"], "base_sha": jm["base_sha"], "candidate": jm["fingerprint"], "from_tree": jm["from_tree"],
                     "checks": [c["cmd"] for c in jm.get("required_checks") or []], "required": jm.get("required_ids") or []}
-            tdirs = list(jm.get("auth_dirs") or [])
+            auth_tdirs = list(jm.get("auth_dirs") or [])
+            p4_tdirs = list(jm["p4_task_dirs"]) if "p4_task_dirs" in jm else list(auth_tdirs)
         res["jobs"] += 1
         obj, _ = extract_last_json(text, mode) if text.strip() else (None, False)
         if obj is None:
@@ -4819,7 +5358,7 @@ def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]]
                 degraded.add("missing_objects")
         if mode == "code" and git_ok and cand and base and product is None:
             files, _e = diff_files(repo, f"{base}^{{tree}}", cand)
-            product = {p for p in files if not is_under_any(p, tdirs)} if files is not None else None
+            product = {p for p in files if not is_under_any(p, auth_tdirs)} if files is not None else None
             rfiles, _e = diff_files(repo, meta["from_tree"] or f"{base}^{{tree}}", cand)
             rework = set(rfiles) if rfiles is not None else None
             if files is None or rfiles is None:
@@ -4860,15 +5399,15 @@ def replay_task(repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]]
                 decision, reason = "blocking", "git_unavailable_fail_closed"
             else:
                 decision, rec["severity"], reason = policy.p4_decide(
-                    rec, rnd=rnd, scope=scope, product_diff=product, rework_changed=rework, task_dirs=tdirs,
+                    rec, rnd=rnd, scope=scope, product_diff=product, rework_changed=rework, task_dirs=p4_tdirs,
                     registered_checks=meta["checks"], cand_has=lambda p: has(cand, p))
             rows.append({k: rec[k] for k in ("id", "mode", "round", "scope", "slot", "severity", "file", "summary")} | {"v4": decision, "reason": reason})
             if decision == "blocking":
                 v4_open[fid] = rec
         if mode == "code" and scope == "regression_only":
             files, err = diff_files(repo, meta["from_tree"], cand) if git_ok else (None, "git unavailable")
-            files = product_files(files, tdirs, meta["checks"])
-            delta, err2 = diff_line_delta(repo, meta["from_tree"], cand, tdirs) if files is not None else (None, err)
+            files = product_files(files, auth_tdirs, meta["checks"])
+            delta, err2 = diff_line_delta(repo, meta["from_tree"], cand, auth_tdirs) if files is not None else (None, err)
             if git_ok and (err or err2):
                 degraded.add("missing_objects")
             trig = policy.impact_triggers(files, delta, open_at_round.get(rnd, []), sensitive_globs, threshold, err or err2)
@@ -4896,6 +5435,7 @@ def cmd_replay(args: argparse.Namespace) -> None:
     threshold = int(cfg["review_policy"].get("regression_recheck_line_threshold", 120))
     tasks: list[dict[str, Any]] = []
     skipped: list[str] = []
+    skipped_seen: set[tuple[str, str]] = set()
     for rd in args.runtime_dir:
         rdir = Path(rd).expanduser().resolve()
         if not (rdir / "runs").is_dir():
@@ -4907,15 +5447,37 @@ def cmd_replay(args: argparse.Namespace) -> None:
                 continue
             state = json.loads(state_p.read_text(encoding="utf-8"))
             run_id = state.get("run_id") or state_p.stem
-            # Replies the run state knows were never ingested (stale/rejected) never influenced a decision.
-            dead = {j: x.get("status") for j, x in ((state.get("task") or {}).get("jobs") or {}).items() if x.get("status") != "ingested"}
-            skipped += [f"{run_id}/{j} ({st})" for j, st in dead.items() if (rdir / run_id / (state.get("task") or {}).get("task_uid", "") / "jobs" / f"{j}.reply.md").is_file()]
+            cur_task = state.get("task") or {}
+            cur_uid = cur_task.get("task_uid", "")
+            cur_jobs = cur_task.get("jobs") or {}
+            # Replies the run state knows were never ingested (stale/rejected/pending) never influenced a decision.
+            dead = {j: x.get("status") for j, x in cur_jobs.items() if x.get("status") != "ingested"}
+            for j, st in dead.items():
+                if (rdir / run_id / cur_uid / "jobs" / f"{j}.reply.md").is_file() and (run_id, j) not in skipped_seen:
+                    skipped_seen.add((run_id, j))
+                    skipped.append(f"{run_id}/{j} ({st})")
             for tdir in sorted(p for p in (rdir / run_id).glob("t*") if (p / "jobs").is_dir()):
+                t_sjobs = cur_jobs if tdir.name == cur_uid else {}
+                for rp in sorted((tdir / "jobs").glob("*.reply.md")):
+                    jid = rp.name[:-len(".reply.md")]
+                    if (run_id, jid) in skipped_seen:
+                        continue
+                    mp = rp.with_name(f"{jid}.meta.json")
+                    if mp.is_file():
+                        try:
+                            mst = json.loads(mp.read_text(encoding="utf-8")).get("status")
+                        except json.JSONDecodeError:
+                            mst = None
+                        if mst == "pending" and t_sjobs.get(jid, {}).get("status") in ("ingested", "rejected"):
+                            mst = t_sjobs[jid]["status"]
+                        if mst and mst != "ingested":
+                            skipped_seen.add((run_id, jid))
+                            skipped.append(f"{run_id}/{jid} ({mst})")
                 jobs = sorted(((m, rp) for rp in (tdir / "jobs").glob("*.reply.md")
-                               if (m := _JOB_RE.match(rp.name[:-len(".reply.md")])) and not (tdir.name == (state.get("task") or {}).get("task_uid") and m.group(0) in dead)),
+                               if (m := _JOB_RE.match(rp.name[:-len(".reply.md")])) and not (tdir.name == cur_uid and m.group(0) in dead)),
                               key=lambda x: int(x[0].group(2)))
                 if jobs:
-                    t = replay_task(repo, git_ok, jobs, state.get("sensitive_globs") or cfg["sensitive_globs"], threshold)
+                    t = replay_task(repo, git_ok, jobs, state.get("sensitive_globs") or cfg["sensitive_globs"], threshold, state_jobs=t_sjobs)
                     tasks.append({"runtime_dir": str(rdir), "run_id": run_id, "task_uid": tdir.name, "git": git_ok, **t})
     findings = [f | {"run_id": t["run_id"], "task_uid": t["task_uid"]} for t in tasks for f in t["findings"]]
     p4_early = [f for f in findings if f["mode"] == "code" and f["round"] <= 2]
