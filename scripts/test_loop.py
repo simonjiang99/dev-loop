@@ -5230,6 +5230,56 @@ class PhaseA2NativeTests(_V4Harness):
         )
         lp.unlink()
 
+    def test_a2_r4_long_shell_token_and_case_glob_reentry(self) -> None:
+        loop_mod = load_loop_module()
+        r = self.make_bare_repo("r4case")
+        (r / ".devloop/tasks/d1").mkdir(parents=True)
+        (r / ".devloop/tasks/d1/prd.md").write_text("# D1\n")
+        (r / ".devloop/tasks/d2").mkdir(parents=True)
+        (r / ".devloop/tasks/d2/prd.md").write_text("# D2\n")
+        (r / ".devloop/decisions.jsonl").write_text("")
+        run_id = self.loop_in(r, "start", "--task-dir", ".devloop/tasks/d1", "--queue", ".devloop/tasks/d2", "--max-tasks", "2",
+                              "--goal", "r4", "--owner-thread", "th1", "--orchestrator-family", "gemini", expected_rc=0)[1]["run_id"]
+        (r / "app.py").write_text("v = 1\n")
+        # I-1 unit check: >255-byte shell word must never raise OSError(ENAMETOOLONG).
+        self.assertEqual(loop_mod._to_repo_rels(r, "pytest -q && echo " + ("y" * 300)), ["pytest -q && echo " + ("y" * 300)])
+        # I-2: parent-level globs (../r4case*/, ../*/, /abs/*/...) AND symlinked sibling globs -> PENDING_QUEUE_CHECK_CONFLICT!
+        r_real = r.resolve()
+        wt_name = r_real.name
+        parent_parts = list(r_real.parts)
+        abs_glob_parent = "/".join(parent_parts[:-2] + ["*", wt_name, ".devloop", "tasks", "d2", "prd.md"]).replace("//", "/")
+        sym_sib = r_real.parent / f"zsym-{wt_name}"
+        os.symlink(r_real, sym_sib)
+        try:
+            bad_cmds = [
+                f"cat ../{wt_name[:4]}*/.devloop/tasks/d2/prd.md",
+                "cat ../*/.devloop/tasks/d2/prd.md",
+                f"cat ../{wt_name[:4]}*/.devloop/tasks/d2/*.md",
+                "cat ../**/.devloop/tasks/d2/prd.md",
+                f"cat {abs_glob_parent}",
+                "cat ../zsym-*/.devloop/tasks/d2/prd.md",
+            ]
+            # On case-insensitive filesystems (e.g. macOS APFS), case-variant re-entry & absolute paths must also conflict.
+            if loop_mod._is_case_insensitive_dir(str(r_real)):
+                bad_cmds.extend([
+                    f"cat ../{wt_name.upper()}/.devloop/tasks/d2/prd.md",
+                    f"cat {str(r_real).lower()}/.devloop/tasks/d2/prd.md",
+                    f"cat ../{wt_name[:4].upper()}*/.devloop/tasks/d2/prd.md",
+                    f"cat ../{wt_name.upper()}/.devloop/decisions.jsonl",
+                ])
+            for bad_cmd in bad_cmds:
+                self.assertEqual(
+                    self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", bad_cmd, expected_rc=20)[1]["reason"],
+                    "PENDING_QUEUE_CHECK_CONFLICT", bad_cmd,
+                )
+        finally:
+            sym_sib.unlink()
+        # I-1 end-to-end: >255-byte shell word in `sh -c` succeeds cleanly without ENAMETOOLONG crash!
+        long_cmd = "sh -c 'python3 -c \"import app\" && echo " + ("x" * 280) + "'"
+        sn_ok = self.loop_in(r, "snapshot", "--run", run_id, "--actor-family", "gemini", "--check", long_cmd, expected_rc=0)[1]
+        self.assertEqual(sn_ok["action"], "REVIEW")
+        self.loop_in(r, "finish-run", "--run", run_id, "--abort", expected_rc=0)
+
 
 if __name__ == "__main__":
     unittest.main()

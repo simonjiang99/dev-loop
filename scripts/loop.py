@@ -10,8 +10,11 @@ import argparse
 import datetime as dt
 import difflib
 import fcntl
+import fnmatch
 import functools
+import glob
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -296,13 +299,43 @@ def any_existing_lease(repo: Path) -> dict[str, Any] | None:
 
 _RUN_ID_DIR_RE = re.compile(r"^dl-[A-Za-z0-9._-]+$")
 
-def _cleanup_dangling_run_artifacts(repo: Path, rid: str, *, is_local: bool) -> None:
-    if not _RUN_ID_DIR_RE.fullmatch(rid):
+def safe_remove_rt_run(repo: Path, run_id: str, *, is_legacy: bool) -> None:
+    """Safely remove `<rt_root>/<run_id>` without traversing symlinked `.trellis`/`.runtime` ancestors or escaping root."""
+    if not _RUN_ID_DIR_RE.fullmatch(run_id):
         return
-    root = shared_dir(repo) if is_local else legacy_dir(repo)
-    rdir = root / rid
-    if not rdir.is_symlink() and rdir.exists():
-        shutil.rmtree(rdir, ignore_errors=True)
+    top = layout(repo)[2]
+    if is_legacy:
+        cur = top
+        for seg in Path(_LEGACY_RT_REL).parts:
+            cur = cur / seg
+            if cur.is_symlink() or not cur.is_dir():
+                return
+        root = cur
+        root_real = root.resolve()
+        if not root_real.is_relative_to(top):
+            return
+    else:
+        root = shared_dir(repo)
+        if root.is_symlink() or not root.is_dir():
+            return
+        root_real = root.resolve()
+        if not root_real.is_relative_to(layout(repo)[0]):
+            return
+    rdir = root / run_id
+    if rdir.is_symlink():
+        try:
+            rdir.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    if not rdir.exists():
+        return
+    if not rdir.resolve().is_relative_to(root_real):
+        return
+    shutil.rmtree(rdir, ignore_errors=True)
+
+def _cleanup_dangling_run_artifacts(repo: Path, rid: str, *, is_local: bool) -> None:
+    safe_remove_rt_run(repo, rid, is_legacy=not is_local)
     if is_local:
         safe_remove_view_run(repo, rid)
 
@@ -697,21 +730,99 @@ def make_pending_inputs(pend_files: dict[str, str | None]) -> dict[str, Any] | N
     digest = sha256_hex(json.dumps(sorted(pend_files.items())).encode())[:12]
     return {"count": len(pend_files), "digest": digest, "files": pend_files}
 
-def _resolve_with_ancestor(p: Path) -> Path:
-    """Resolve the deepest existing ancestor of `p` (canonicalizing symlinks & macOS case) while preserving non-existent tail/globs."""
+def _path_exists_or_symlink(p: Path) -> bool:
+    try:
+        return p.exists() or p.is_symlink()
+    except OSError:
+        return False
+
+def _resolve_with_ancestor(p: Path) -> Path | None:
+    """Resolve the deepest existing ancestor of `p` while preserving non-existent tail/globs. Never raises OSError."""
     cur = p
     tail: list[str] = []
-    while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+    while not _path_exists_or_symlink(cur) and cur != cur.parent:
         tail.append(cur.name)
         cur = cur.parent
     try:
         base = cur.resolve()
     except OSError:
-        base = cur
+        return None
     return base.joinpath(*reversed(tail)) if tail else base
 
+@functools.lru_cache(maxsize=None)
+def _is_case_insensitive_dir(dir_key: str) -> bool:
+    p = Path(dir_key)
+    swapped = p.name.swapcase()
+    if swapped == p.name:
+        return sys.platform in ("darwin", "win32")
+    try:
+        return os.path.samefile(p, p.with_name(swapped))
+    except OSError:
+        return False
+
+def _rel_via_samefile(cand_p: Path, repo_real: Path) -> str | None:
+    """If any existing ancestor of `cand_p` is the same inode as `repo_real` (handles macOS case-insensitivity & links), return the remaining subpath."""
+    cur = cand_p
+    tail: list[str] = []
+    while True:
+        try:
+            if os.path.samefile(cur, repo_real):
+                return "/".join(reversed(tail)) if tail else None
+        except OSError:
+            pass
+        if cur == cur.parent:
+            return None
+        tail.append(cur.name)
+        cur = cur.parent
+
+def _seg_match(name: str, pat: str, ci: bool) -> bool:
+    return fnmatch.fnmatchcase(name.lower(), pat.lower()) if ci else fnmatch.fnmatchcase(name, pat)
+
+def _glob_prefix_suffixes(pat_parts: tuple[str, ...], repo_parts: tuple[str, ...], *, ci: bool) -> list[str]:
+    """Return repo-relative suffixes for every split where `pat_parts[:k]` can match `repo_parts` (supports `*`, `?`, `[...]`, `**`, and case-insensitivity)."""
+    n_p, n_r = len(pat_parts), len(repo_parts)
+    if n_p == 0 or n_r == 0 or pat_parts[0] != repo_parts[0]:
+        return []
+    reach: set[int] = {1}
+    for i in range(1, n_r):
+        rp = repo_parts[i]
+        nxt: set[int] = set()
+        seen_zero: set[int] = set(reach)
+        stack = list(reach)
+        while stack:
+            j = stack.pop()
+            if j < n_p and pat_parts[j] == "**" and (j + 1) not in seen_zero:
+                seen_zero.add(j + 1)
+                stack.append(j + 1)
+        for j in seen_zero:
+            if j >= n_p:
+                continue
+            pp = pat_parts[j]
+            if pp == "**":
+                nxt.add(j)
+                nxt.add(j + 1)
+            elif _seg_match(rp, pp, ci):
+                nxt.add(j + 1)
+        reach = nxt
+        if not reach:
+            return []
+    final_j: set[int] = set(reach)
+    stack = list(reach)
+    while stack:
+        j = stack.pop()
+        if j < n_p and pat_parts[j] == "**" and (j + 1) not in final_j:
+            final_j.add(j + 1)
+            stack.append(j + 1)
+    out: list[str] = []
+    for j in sorted(final_j):
+        if j < n_p:
+            rel = "/".join(pat_parts[j:])
+            if rel and rel not in out:
+                out.append(rel)
+    return out
+
 def _to_repo_rels(repo: Path, raw: str) -> list[str]:
-    """Return distinct repo-relative representations for `raw` (collapsing `.`/`..`, `../<wt>/...` re-entry, symlinks, and absolute paths)."""
+    """Return distinct repo-relative representations for `raw` (handles `.`/`..`, `../<wt>/...` re-entry, case variants, parent globs, symlinks, and absolute paths)."""
     s = str(raw or "").strip().strip("`\"'").replace("\\", "/")
     if not s:
         return []
@@ -721,6 +832,8 @@ def _to_repo_rels(repo: Path, raw: str) -> list[str]:
         return []
     repo_real = repo.resolve()
     bases = (repo, repo_real) if repo != repo_real else (repo,)
+    ci = _is_case_insensitive_dir(str(repo_real))
+    has_glob = any(ch in s for ch in "*?[")
     out: list[str] = []
 
     def add_rel(rel: str | None) -> None:
@@ -730,20 +843,44 @@ def _to_repo_rels(repo: Path, raw: str) -> list[str]:
     cands: list[Path] = []
     if s.startswith("/"):
         p_norm = Path(os.path.normpath(s))
-        cands.extend([p_norm, _resolve_with_ancestor(p_norm)])
+        cands.append(p_norm)
+        if (rp := _resolve_with_ancestor(p_norm)) is not None:
+            cands.append(rp)
     else:
         norm = posixpath.normpath(s)
         if norm not in ("", ".") and not norm.startswith("/") and norm != ".." and not norm.startswith("../"):
             add_rel(norm)
         for base_p in bases:
             joined = Path(os.path.normpath(os.path.join(str(base_p), s)))
-            cands.extend([joined, _resolve_with_ancestor(joined)])
+            cands.append(joined)
+            if (rp := _resolve_with_ancestor(joined)) is not None:
+                cands.append(rp)
+            # Bounded sibling glob expansion catches symlinked sibling re-entry like `../sym*/.devloop/tasks/d2/prd.md`.
+            if (has_glob and "**" not in s and len(s) < 256
+                    and (s.count("*") + s.count("?") + s.count("[")) <= 4
+                    and str(joined).startswith(str(base_p.parent) + "/")):
+                try:
+                    for match_s in itertools.islice(glob.iglob(str(joined)), 64):
+                        mp = Path(match_s)
+                        cands.append(mp)
+                        if (rmp := _resolve_with_ancestor(mp)) is not None:
+                            cands.append(rmp)
+                except OSError:
+                    pass
     for cand_p in cands:
+        matched_exact = False
         for base_p in bases:
             try:
                 add_rel(cand_p.relative_to(base_p).as_posix())
+                matched_exact = True
             except ValueError:
                 pass
+        if not matched_exact:
+            add_rel(_rel_via_samefile(cand_p, repo_real))
+            if has_glob or ci:
+                for base_p in bases:
+                    for rel in _glob_prefix_suffixes(cand_p.parts, base_p.parts, ci=ci):
+                        add_rel(rel)
     return out
 
 def _to_repo_rel(repo: Path, raw: str) -> str | None:
@@ -3865,9 +4002,12 @@ def cmd_start(args: argparse.Namespace) -> None:
                 freeze_or_halt(repo, {**state, "queue": new_queue, "task": new_task})
             # B4 + B3: finalize previous task's SHARED meta & PASS/pending stats rows before replacing `state['task']`.
             reconcile_shared_meta(repo, state)
-            flush_pending_stats(repo, state)
+            pend_stats = list(state.get("pending_stats") or [])
             if is_v4(state) and state["task"].get("terminal_state") == "PASS":
-                append_stats(repo, [task_stats_row(state, "PASS")])
+                pend_stats.append(task_stats_row(state, "PASS"))
+            if pend_stats:
+                append_stats(repo, pend_stats)
+                state["pending_stats"] = []
             state["queue"] = new_queue
             state["task_seq"] = int(state.get("task_seq", 1)) + 1
             state["code_author_families"] = [state["roles"]["implementer"]["family"]]
@@ -4039,7 +4179,7 @@ def cmd_start(args: argparse.Namespace) -> None:
                     active_lease_path(repo).unlink()
                 except FileNotFoundError:
                     pass
-            shutil.rmtree(rt_dir(repo) / run_id, ignore_errors=True)
+            safe_remove_rt_run(repo, run_id, is_legacy=not v4cfg)
             if v4cfg:
                 safe_remove_view_run(repo, run_id)
             raise
