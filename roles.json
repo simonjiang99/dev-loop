@@ -5,21 +5,21 @@
     "gemini": {
       "family": "gemini",
       "t3_target": {
-        "providerInstanceId": "antigravity",
+        "providerInstanceId": "antigravity_florette_ultra",
         "model": "gemini-4-neon",
         "options": {
           "thought_level": "medium"
         }
       },
       "t3_high_target": {
-        "providerInstanceId": "antigravity",
+        "providerInstanceId": "antigravity_florette_ultra",
         "model": "gemini-4-neon",
         "options": {
           "thought_level": "high"
         }
       },
       "t3_orchestrator_target": {
-        "providerInstanceId": "antigravity",
+        "providerInstanceId": "antigravity_florette_ultra",
         "model": "gemini-4-neon",
         "options": {
           "thought_level": "xhigh"
