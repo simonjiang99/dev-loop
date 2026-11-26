@@ -506,20 +506,33 @@ def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
     return re.compile("".join(out))
 
 
-def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[tuple[tuple[str, bool], ...], str], tuple[str, re.Pattern[str], str]]]:
-    exact: set[str] = set()
-    globs: dict[tuple[tuple[tuple[str, bool], ...], str], tuple[str, re.Pattern[str], str]] = {}
-    harness_or_test = HARNESS_GLOBS + TEST_GLOBS
+def _is_excluded_test_path(p: str) -> bool:
+    return bool(match_globs([p], TEST_GLOBS)) and not bool(match_globs([p], HARNESS_GLOBS))
 
-    def add_tok(tok: list[tuple[str, bool]], cwd: str) -> None:
+
+def _collect_harness_specs(
+    checks: Iterable[str], *, include_tests: bool = True,
+) -> tuple[set[str], dict[tuple[tuple[tuple[str, bool], ...], str, bool, bool], tuple[str, re.Pattern[str], str, bool, bool]]]:
+    exact: set[str] = set()
+    globs: dict[tuple[tuple[tuple[str, bool], ...], str, bool, bool], tuple[str, re.Pattern[str], str, bool, bool]] = {}
+    arg_globs = (HARNESS_GLOBS + TEST_GLOBS) if include_tests else HARNESS_GLOBS
+
+    def add_tok(
+        tok: list[tuple[str, bool]], cwd: str, *, allow_test_exclusion: bool = True, filter_expanded: bool = False,
+    ) -> None:
         raw = _tok_str(tok)
         btok = _tok_base(tok)
         if _tok_has_unquoted_glob(btok):
             # Outer shell expands unquoted globs in the caller directory BEFORE `env -C` chdirs;
             # dedupe key keeps per-char quoting so `[a"-"z]` and `[a-z]` never collide.
             if caller_p := _repo_rel(raw, ""):
-                globs.setdefault((tuple(btok), cwd), (caller_p, _shell_glob_to_rx(btok), cwd))
+                globs.setdefault(
+                    (tuple(btok), cwd, allow_test_exclusion, filter_expanded),
+                    (caller_p, _shell_glob_to_rx(btok), cwd, allow_test_exclusion, filter_expanded),
+                )
         elif p := _repo_rel(raw, cwd):
+            if not include_tests and allow_test_exclusion and _is_excluded_test_path(p):
+                return
             exact.add(p)
 
     for cmd in checks:
@@ -533,12 +546,13 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[
                 continue  # command runs outside repo
             # (1) Executable script itself (repo-relative path)
             if "/" in exe and not exe.startswith("/"):
-                add_tok(exe_tok, cwd)
-            # (2) First non-flag positional script arg to an interpreter (when not running -c/-m/-e)
+                add_tok(exe_tok, cwd, allow_test_exclusion=True)
+            # (2) Positional script arg(s) to an interpreter (when not running -c/-m/-e)
             interp = _interpreter_kind(exe)
             py_mod_idx: int | None = None
             py_mod_name: str | None = None
             script_arg_start: int | None = None
+            saw_test_runner = False
             if interp:
                 j = 0
                 while j < len(args):
@@ -546,8 +560,13 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[
                     if a == "--":
                         j += 1
                         if j < len(args):
-                            add_tok(args[j], cwd)
-                            script_arg_start = j + 1
+                            if saw_test_runner:
+                                script_arg_start = j
+                                for k in range(j, len(args)):
+                                    add_tok(args[k], cwd, allow_test_exclusion=True)
+                            else:
+                                add_tok(args[j], cwd, allow_test_exclusion=True)
+                                script_arg_start = j + 1
                         break
                     if interp == "python":
                         if a == "-m" or (a.startswith("-") and not a.startswith("--") and "m" in a[1:]):
@@ -578,10 +597,32 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[
                         if a in ("-r", "--require", "--loader", "--import", "-I"):
                             j += 2
                             continue
+                        if a == "--test" and interp in ("node", "bun", "deno", "tsx"):
+                            saw_test_runner = True
+                            j += 1
+                            continue
                         if a.startswith("-"):
                             j += 1
                             continue
-                    add_tok(args[j], cwd)
+                    if saw_test_runner:
+                        script_arg_start = j
+                        k = j
+                        while k < len(args):
+                            ak = _tok_str(args[k])
+                            if ak == "--":
+                                for m in range(k + 1, len(args)):
+                                    add_tok(args[m], cwd, allow_test_exclusion=True)
+                                break
+                            if ak in ("-r", "--require", "--loader", "--import", "-I", "-c", "-f") or ak in _LONG_CONFIG_FLAGS:
+                                k += 2
+                                continue
+                            if ak.startswith("-"):
+                                k += 1
+                                continue
+                            add_tok(args[k], cwd, allow_test_exclusion=True)
+                            k += 1
+                        break
+                    add_tok(args[j], cwd, allow_test_exclusion=True)
                     script_arg_start = j + 1
                     break
             # (3) Explicit config flag values (-c/--config/--config-file/-f/--file/--settings)
@@ -593,13 +634,13 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[
                 if "=" in a:
                     eq_i = a.index("=")
                     if a[:eq_i] in _LONG_CONFIG_FLAGS:
-                        add_tok(args[j][eq_i + 1:], cwd)
+                        add_tok(args[j][eq_i + 1:], cwd, allow_test_exclusion=False)
                 elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in ("-c", "-f")):
                     if j + 1 < len(args) and not _tok_str(args[j + 1]).startswith("-"):
-                        add_tok(args[j + 1], cwd)
+                        add_tok(args[j + 1], cwd, allow_test_exclusion=False)
                         j += 1
                 j += 1
-            # (4) File arguments matching HARNESS_GLOBS + TEST_GLOBS (skip pytest `-k`/`-m` filter expressions)
+            # (4) File arguments matching HARNESS_GLOBS (+ TEST_GLOBS for repo-level gates; skip pytest `-k`/`-m` filter expressions)
             skip_next = False
             for j, tok in enumerate(args):
                 a = _tok_str(tok)
@@ -609,35 +650,46 @@ def _collect_harness_specs(checks: Iterable[str]) -> tuple[set[str], dict[tuple[
                 if a in ("-k", "-m") and (not interp or (py_mod_idx is not None and j >= py_mod_idx)):
                     skip_next = True
                     continue
-                if not a.startswith("-") and (p := _repo_rel(a, cwd)) and match_globs([p], harness_or_test):
-                    add_tok(tok, cwd)
+                if not a.startswith("-") and (p := _repo_rel(a, cwd)):
+                    if _tok_has_unquoted_glob(_tok_base(tok)):
+                        add_tok(
+                            tok, cwd, allow_test_exclusion=True,
+                            filter_expanded=not (include_tests and bool(match_globs([p], HARNESS_GLOBS + TEST_GLOBS))),
+                        )
+                    elif match_globs([p], arg_globs):
+                        add_tok(tok, cwd, allow_test_exclusion=True)
     return exact, globs
 
 
-def harness_command_specs(checks: Iterable[str]) -> tuple[set[str], set[str]]:
-    """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by gate commands."""
-    exact, globs = _collect_harness_specs(checks)
-    return exact, {_repo_rel(cp, cwd) or cp for cp, _, cwd in globs.values()}
+def harness_command_specs(checks: Iterable[str], *, include_tests: bool = True) -> tuple[set[str], set[str]]:
+    """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by check commands."""
+    exact, globs = _collect_harness_specs(checks, include_tests=include_tests)
+    return exact, {_repo_rel(cp, cwd) or cp for cp, _, cwd, _, _ in globs.values()}
 
 
-def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str]) -> set[str]:
+def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str], *, include_tests: bool = True) -> set[str]:
     """Expand outer-shell unquoted globs (including `[a-z]` ranges and partial quotes) at caller dir,
     then resolve each expanded relative path against any `env -C` execution directory."""
-    _, globs = _collect_harness_specs(checks)
+    _, globs = _collect_harness_specs(checks, include_tests=include_tests)
     if not globs:
         return set()
+    arg_globs = (HARNESS_GLOBS + TEST_GLOBS) if include_tests else HARNESS_GLOBS
     blobs = list(base_blobs)
     out: set[str] = set()
-    for _, rx, cwd in globs.values():
+    for _, rx, cwd, allow_excl, filter_exp in globs.values():
         for p in blobs:
             if rx.match(p):
                 if resolved := _repo_rel(p, cwd):
+                    if filter_exp and not match_globs([resolved], arg_globs):
+                        continue
+                    if not include_tests and allow_excl and _is_excluded_test_path(resolved):
+                        continue
                     out.add(resolved)
     return out
 
 
-def harness_command_paths(checks: Iterable[str]) -> set[str]:
-    exact, globs = harness_command_specs(checks)
+def harness_command_paths(checks: Iterable[str], *, include_tests: bool = True) -> set[str]:
+    exact, globs = harness_command_specs(checks, include_tests=include_tests)
     return exact | globs
 
 

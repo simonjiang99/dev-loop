@@ -374,6 +374,44 @@ def assert_lease(repo: Path, run_id: str) -> None:
     if not lease or lease.get("run_id") != run_id:
         halt("ACTIVE_RUN_LEASE_MISMATCH", run_id=run_id, lease=lease)
 
+def harness_item_key(item: dict[str, Any]) -> str:
+    return "harness-item:" + hashlib.sha256(json.dumps([item["path"], item["candidate"]]).encode()).hexdigest()[:12]
+
+def backfill_harness_item_approvals(task: dict[str, Any]) -> None:
+    """Inherit per-item harness approvals from a persisted whole-set `harness:<digest>` approval before upgrade recomputation."""
+    old_har = task.get("harness")
+    ap = task.get("approvals")
+    if not isinstance(old_har, dict) or not isinstance(ap, dict):
+        return
+    old_d = old_har.get("digest")
+    old_rec = ap.get(f"harness:{old_d}") if old_d else None
+    if not isinstance(old_rec, dict):
+        return
+    for it in old_har.get("drift") or []:
+        if isinstance(it, dict) and "path" in it and "candidate" in it:
+            ap.setdefault(harness_item_key(it), old_rec)
+
+def unapproved_harness_items(har: dict[str, Any] | None, approvals: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(har, dict) or not har.get("digest"):
+        return []
+    ap = approvals or {}
+    if f"harness:{har['digest']}" in ap:
+        return []
+    return [it for it in (har.get("drift") or []) if harness_item_key(it) not in ap]
+
+def harness_approval_quotes(har: dict[str, Any] | None, approvals: dict[str, Any] | None) -> str | None:
+    if not isinstance(har, dict) or not har.get("digest"):
+        return None
+    ap = approvals or {}
+    direct = (ap.get(f"harness:{har['digest']}") or {}).get("user_said")
+    if direct:
+        return str(direct)
+    quotes = list(dict.fromkeys(
+        str(q) for it in (har.get("drift") or [])
+        if (q := (ap.get(harness_item_key(it)) or {}).get("user_said"))
+    ))
+    return "; ".join(quotes) if quotes else None
+
 def load_state(repo: Path, run_id: str, allow_old_rev: bool = False) -> dict[str, Any]:
     bind_run(repo, run_id)
     p = rt_dir(repo) / "runs" / f"{run_id}.json"
@@ -409,6 +447,7 @@ def load_state(repo: Path, run_id: str, allow_old_rev: bool = False) -> dict[str
         if is_v4(state):
             for k, v in V4_TASK_DEFAULTS.items():
                 task.setdefault(k, json.loads(json.dumps(v)))
+            backfill_harness_item_approvals(task)
     if is_v4(state) and not rev2(state) and not allow_old_rev:
         # v4 rev1 was an unreleased phase-1 build: read-only peek and abort are the only supported operations.
         halt("POLICY_REV_UNSUPPORTED", policy_rev=state.get("policy_rev"), recovery=f"loop.py finish-run --run {run_id} --abort")
@@ -542,14 +581,21 @@ def snapshot_contract_to_shared(repo: Path, run_id: str, task_uid: str, task_dir
             (dst / name).unlink()
 
 def save_state(repo: Path, state: dict[str, Any]) -> None:
+    if _ACTIVE_WAIVE_GUARD is not None and not _ACTIVE_WAIVE_GUARD.get("saved"):
+        if not _ACTIVE_WAIVE_GUARD.get("final_verified"):
+            _verify_waive_plan_fp(repo, state, state_plan_fp(repo, state), _ACTIVE_WAIVE_GUARD)
+            _ACTIVE_WAIVE_GUARD["final_verified"] = True
     if rev2(state) and isinstance(state.get("task"), dict) and (errs := kernel.check_invariants(state["task"])):
         _EVENTS.clear()  # nothing from this command may reach the state file or the event log
         halt("KERNEL_INVARIANT_VIOLATED", violations=errs)
     state["updated_at"] = iso_now()
     atomic_json(rt_dir(repo) / "runs" / f"{state['run_id']}.json", state)
     flush_events()
+    if _ACTIVE_WAIVE_GUARD is not None:
+        _ACTIVE_WAIVE_GUARD["saved"] = True
 
 _EVENTS: list[tuple[Path, dict[str, Any]]] = []
+_ACTIVE_WAIVE_GUARD: dict[str, Any] | None = None
 
 def log_event(repo: Path, state: dict[str, Any], kind: str, **data: Any) -> None:
     """Append-only audit trail: runs/<run_id>.events.jsonl. Buffered until the state that produced it is saved,
@@ -1754,7 +1800,9 @@ def harness_state(repo: Path, state: dict[str, Any], cand: str, results: list[di
     base_tree = git_out(repo, "rev-parse", f"{task['base_sha']}^{{tree}}")
     changed = diff_files(repo, base_tree, cand)[0] or []
     auth = auth_dirs(state)
-    cmds = [g["cmd"] for g in man.get("gate") or []] + [it["cmd"] for it in acc.get("items") or [] if it["kind"] == "pass"]
+    gate_cmds = [g["cmd"] for g in man.get("gate") or []]
+    pass_cmds = [it["cmd"] for it in acc.get("items") or [] if it["kind"] == "pass"]
+    cmds = gate_cmds + pass_cmds
     exes = policy.command_executables(cmds)
     globs = list(policy.HARNESS_GLOBS)
     indirect: list[str] = []
@@ -1765,13 +1813,18 @@ def harness_state(repo: Path, state: dict[str, Any], cand: str, results: list[di
     frozen = acc.get("harness") or {}
     # Gate indirect configs (package.json/Makefile) match the full candidate diff so auth_dirs never masks them (F7).
     paths = {p for p in match_globs(changed, globs) if not is_under_any(p, auth)} | set(match_globs(changed, indirect))
-    cmd_exact, cmd_globs = policy.harness_command_specs(cmds)
+    gate_exact, gate_globs = policy.harness_command_specs(gate_cmds, include_tests=True)
+    pass_exact, pass_globs = policy.harness_command_specs(pass_cmds, include_tests=False)
+    cmd_exact, cmd_globs = gate_exact | pass_exact, gate_globs | pass_globs
     paths |= {p for p, (t, _) in tree_entries(repo, task["base_sha"], sorted(cmd_exact)).items() if t == "blob"}
     if cmd_globs:
         ls = run_cmd(["git", "ls-tree", "-r", "--name-only", "-z", task["base_sha"]], cwd=repo)
         if ls.returncode == 0:
             base_blobs = [p for p in ls.stdout.split("\0") if p]
-            paths |= policy.expand_harness_globs(cmds, base_blobs)
+            if gate_globs:
+                paths |= policy.expand_harness_globs(gate_cmds, base_blobs, include_tests=True)
+            if pass_globs:
+                paths |= policy.expand_harness_globs(pass_cmds, base_blobs, include_tests=False)
     paths -= set(frozen)
     base_ids, cand_ids = tree_entries(repo, task["base_sha"], sorted(paths)), tree_entries(repo, cand, sorted(paths))
     drift: dict[str, dict[str, Any]] = {}
@@ -1956,9 +2009,10 @@ def close_guard(repo: Path, state: dict[str, Any], *, work_sha: str | None = Non
     hits, _ = unauthorized_hits(repo, state)
     if hits and f"sensitive:{cand}" not in ap:
         probs.append(f"sensitive/protected paths not approved: {hits}")
-    for key, kind in (("harness", "harness"), ("suppression", "suppress")):
-        if (d := (task.get(key) or {}).get("digest")) and f"{kind}:{d}" not in ap:
-            probs.append(f"{kind}:{d} not approved")
+    if (har_cg := task.get("harness") or {}).get("digest") and unapproved_harness_items(har_cg, ap):
+        probs.append(f"harness:{har_cg['digest']} not approved")
+    if (sup_d := (task.get("suppression") or {}).get("digest")) and f"suppress:{sup_d}" not in ap:
+        probs.append(f"suppress:{sup_d} not approved")
     return probs
 
 def acceptance_tally(task: dict[str, Any]) -> str:
@@ -1972,8 +2026,14 @@ def acceptance_tally(task: dict[str, Any]) -> str:
     return f"{passed}/{len(items)}(red@base={reds})"
 
 def approved_gates(task: dict[str, Any]) -> list[str]:
-    return [f"{kind}:{d}" for key, kind in (("suppression", "suppress"), ("harness", "harness"))
-            if (d := (task.get(key) or {}).get("digest")) and f"{kind}:{d}" in task["approvals"]]
+    ap = task["approvals"]
+    out: list[str] = []
+    if (sd := (task.get("suppression") or {}).get("digest")) and f"suppress:{sd}" in ap:
+        out.append(f"suppress:{sd}")
+    har = task.get("harness") or {}
+    if har.get("digest") and not unapproved_harness_items(har, ap):
+        out.append(f"harness:{har['digest']}")
+    return out
 
 def format_reviewer_stamp(role: dict[str, Any]) -> str:
     if role.get("same_family_distinct_model"):
@@ -2076,7 +2136,7 @@ def write_evidence(repo: Path, state: dict[str, Any], verdict: str, residual: li
     if task.get("sensitive_hits"):
         md.append(f"- Sensitive/protected: {task['sensitive_hits']} approved by: {cell((ap.get('sensitive:' + str(task.get('candidate_tree'))) or {}).get('user_said'))}")
     if har.get("digest"):
-        md.append(f"- Harness drift {[d['path'] for d in har['drift']]} approval harness:{har['digest']}: {cell((ap.get('harness:' + har['digest']) or {}).get('user_said'))}")
+        md.append(f"- Harness drift {[d['path'] for d in har['drift']]} approval harness:{har['digest']}: {cell(harness_approval_quotes(har, ap))}")
     if sup.get("digest"):
         md.append(f"- Suppressions {[(h['file'], h['token'], h['net']) for h in sup['hits']]} approval suppress:{sup['digest']}: {cell((ap.get('suppress:' + sup['digest']) or {}).get('user_said'))}")
     md += [f"- Allow-listed suppression: {h['file']} {h['token']} +{h['net']}" for h in sup.get("allowed") or []]
@@ -2346,12 +2406,140 @@ def parse_magpie_quota(raw: str) -> tuple[list[Any] | None, str | None]:
             continue
     return None, "Could not locate JSON array in magpie quota output"
 
-def fetch_quota() -> tuple[list[Any] | None, str | None]:
+_QUOTA_RETRY_SLEEP_S = 0.5
+
+def collect_slot_sources(slots: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
+        rtype = str(slot.get("role_type") or "reviewer")
+        insts = slot.get("instances")
+        if isinstance(insts, list) and insts:
+            for inst in insts:
+                if isinstance(inst, dict):
+                    out.extend({**s, "_role_type": rtype} for s in (inst.get("quota_sources") or []) if isinstance(s, dict))
+        else:
+            out.extend({**s, "_role_type": rtype} for s in (slot.get("quota_sources") or []) if isinstance(s, dict))
+    return out
+
+def _quota_source_matches_entry(src: dict[str, Any], entry: dict[str, Any], qpol: dict[str, Any]) -> bool:
+    prov = src.get("provider")
+    if not prov or entry.get("provider") != prov:
+        return False
+    merged = {**src, **(qpol.get("provider_overrides") or {}).get(prov, {})}
+    exp_kind, user_filter = merged.get("kind"), merged.get("user")
+    if exp_kind == "balance":
+        return False
+    if user_filter and entry.get("user") != user_filter:
+        return False
+    if exp_kind:
+        allowed_kinds = {"subscription", "plan"} if exp_kind == "subscription" else {exp_kind}
+        if entry.get("kind") not in allowed_kinds:
+            return False
+    return True
+
+def _entry_usable_for_source(src: dict[str, Any], entry: dict[str, Any], qpol: dict[str, Any], now: dt.datetime) -> bool:
+    rtype = str(src.get("_role_type") or "reviewer")
+    return eval_quota_source(src, [entry], rtype, qpol, now)["state"] in ("OK", "WAIT")
+
+def quota_source_missing_provider(
+    src: dict[str, Any], raw_entries: list[Any], qpol: dict[str, Any], now: dt.datetime | None = None,
+) -> str | None:
+    prov = src.get("provider")
+    if not prov:
+        return None
+    merged = {**src, **(qpol.get("provider_overrides") or {}).get(prov, {})}
+    if merged.get("kind") == "balance":
+        return None
+    ts = now or now_utc()
+    rtype = str(src.get("_role_type") or "reviewer")
+    if eval_quota_source(src, raw_entries, rtype, qpol, ts)["state"] in ("OK", "WAIT"):
+        return None
+    return str(prov)
+
+def _merge_quota_entries(
+    base: list[Any], extra: list[Any], required_sources: list[dict[str, Any]], qpol: dict[str, Any], now: dt.datetime,
+) -> list[Any]:
+    """Merge usable subscription/plan dict entries keyed by `(provider, kind, user, name)` while preserving balance entries."""
+    out = list(base)
+    for ne in extra:
+        if not (
+            isinstance(ne, dict) and ne.get("provider") and ne.get("kind") != "balance"
+            and not ne.get("error") and isinstance(ne.get("windows"), list)
+        ):
+            continue
+        matched_srcs = [s for s in required_sources if _quota_source_matches_entry(s, ne, qpol)]
+        check_srcs = matched_srcs or [{"provider": ne["provider"], "kind": ne.get("kind") or "subscription", "user": ne.get("user")}]
+        if not any(_entry_usable_for_source(s, ne, qpol, now) for s in check_srcs):
+            continue
+        nkey = (ne.get("provider"), ne.get("kind"), ne.get("user"), ne.get("name"))
+        match_idx: int | None = None
+        for idx, oe in enumerate(out):
+            if not (isinstance(oe, dict) and oe.get("kind") != "balance"):
+                continue
+            okey = (oe.get("provider"), oe.get("kind"), oe.get("user"), oe.get("name"))
+            if okey == nkey:
+                match_idx = idx
+                oe_usable = any(_entry_usable_for_source(s, oe, qpol, now) for s in check_srcs)
+                if ne.get("user") is not None or ne.get("name") is not None or not oe_usable:
+                    break
+        if match_idx is not None:
+            oe = out[match_idx]
+            if any(
+                _entry_usable_for_source(s, oe, qpol, now) and not _entry_usable_for_source(s, ne, qpol, now)
+                for s in check_srcs
+            ):
+                continue
+            out[match_idx] = ne
+        elif ne not in out:
+            out.append(ne)
+    return out
+
+def _safe_quota_cmd(argv: list[str]) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    try:
+        return run_cmd(argv, timeout=30), None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+
+def fetch_quota(
+    required_sources: list[dict[str, Any]] | None = None, qpol: dict[str, Any] | None = None,
+) -> tuple[list[Any] | None, str | None]:
     if qfile := os.environ.get("DEV_LOOP_QUOTA_FILE"):
         p = Path(qfile)
         return parse_magpie_quota(p.read_text(encoding="utf-8")) if p.exists() else (None, f"Missing {p}")
-    r = run_cmd(["magpie", "quota", "--json"], timeout=30)
-    return parse_magpie_quota(r.stdout) if r.returncode == 0 else (None, f"magpie quota failed (rc={r.returncode}): {r.stderr.strip()}")
+    r, qerr = _safe_quota_cmd(["magpie", "quota", "--json"])
+    if r is None:
+        return None, f"magpie quota failed: {qerr}"
+    if r.returncode != 0:
+        return None, f"magpie quota failed (rc={r.returncode}): {r.stderr.strip()}"
+    entries, err = parse_magpie_quota(r.stdout)
+    if err or entries is None or not required_sources:
+        return entries, err
+    pol = qpol or {}
+    now = now_utc()
+    missing_srcs = [s for s in required_sources if quota_source_missing_provider(s, entries, pol, now)]
+    missing_provs = list(dict.fromkeys(str(s["provider"]) for s in missing_srcs if s.get("provider")))
+    if not missing_provs:
+        return entries, None
+    if _QUOTA_RETRY_SLEEP_S > 0:
+        time.sleep(_QUOTA_RETRY_SLEEP_S)
+    r2, _ = _safe_quota_cmd(["magpie", "quota", "--json"])
+    now = now_utc()
+    if r2 is not None and r2.returncode == 0:
+        retry_entries, err2 = parse_magpie_quota(r2.stdout)
+        if not err2 and retry_entries is not None:
+            entries = _merge_quota_entries(entries, retry_entries, required_sources, pol, now)
+    missing_srcs = [s for s in required_sources if quota_source_missing_provider(s, entries, pol, now)]
+    missing_provs = list(dict.fromkeys(str(s["provider"]) for s in missing_srcs if s.get("provider")))
+    if missing_provs:
+        r3, _ = _safe_quota_cmd(["magpie", "quota", *missing_provs, "--json"])
+        now = now_utc()
+        if r3 is not None and r3.returncode == 0:
+            targeted_entries, err3 = parse_magpie_quota(r3.stdout)
+            if not err3 and targeted_entries is not None:
+                entries = _merge_quota_entries(entries, targeted_entries, required_sources, pol, now)
+    return entries, None
 
 _BAL_PRE = re.compile(r"^([\$¥€£])\s*(-?\d+(?:\.\d+)?)([kKmM])?")
 _BAL_SUF = re.compile(r"^(-?\d+(?:\.\d+)?)([kKmM])?\s*(credits?|点|USD|CNY)\b", re.I)
@@ -2542,7 +2730,9 @@ def select_task_roster(
     allow_single_fb = bool(rpol.get("allow_normal_single_reviewer_fallback", False))
     if not (allow_sf_fb or allow_single_fb) or len(default_fams) < 2:
         return primary, {"mode": "primary", "reason": "fallback_disabled"}
-    entries, err = fetch_quota()
+    probe_fams = list(dict.fromkeys([*default_fams, *([imp_fam] if imp_fam in cfg.get("families", {}) else [])]))
+    probe_slots = [make_slot(f, cfg, "reviewer_probe", use_high=(risk == "high")) for f in probe_fams]
+    entries, err = fetch_quota(collect_slot_sources(probe_slots), qpol)
     if err or entries is None:
         return primary, {"mode": "primary", "reason": "quota_fetch_error_deferred"}
     now = now_utc()
@@ -2599,7 +2789,8 @@ def select_task_roster(
     return primary, {"mode": "primary_unmet", "blocked": blocked_cross, "same_family_probe": same_why, "threshold_seconds": threshold_s}
 
 def eval_quota_gate(state: dict[str, Any], needed_slots: list[str]) -> dict[str, Any]:
-    entries, err = fetch_quota()
+    slot_objs = [state["roles"].get(sname) for sname in dict.fromkeys(needed_slots)]
+    entries, err = fetch_quota(collect_slot_sources(slot_objs), state["quota_policy"])
     if err or entries is None:
         return {"decision": "HALT", "reason": "QUOTA_FETCH_FAILED", "detail": err}
     now, policy, roles = now_utc(), state["quota_policy"], state["roles"]
@@ -3505,6 +3696,12 @@ def vote_pattern(f: dict[str, Any]) -> str:
     votes = sorted(v["vote"] for v in f["council_votes"].values())
     return "+".join(f"{v}×{votes.count(v)}" if votes.count(v) > 1 else v for v in dict.fromkeys(votes))
 
+def _has_uphold_vote(f: dict[str, Any]) -> bool:
+    return any((v or {}).get("vote") == "uphold" for v in (f.get("council_votes") or {}).values())
+
+def _can_p2_defer(f: dict[str, Any]) -> bool:
+    return policy.is_deferrable(f) and bool(str(f.get("verify_by") or "").strip())
+
 def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]) -> None:
     """Settle every finding whose votes completed in this batch. The single council_rework round of a max_rounds
     council is granted per batch from all outcomes at once, so settlement order can never starve a sibling."""
@@ -3527,6 +3724,34 @@ def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]
                     grants[b] = True
                 else:
                     grants[b] = False
+    plan_res_fs = [f for f in fs if f.get("council_phase") == "plan" and f.get("council_trigger") == "p2_residual"]
+    if plan_res_fs:
+        other_stuck = any(
+            x["mode"] == "plan" and x["status"] != "council_pending"
+            and (x["status"] == "ledger_reopened" or (x["status"] == "open" and x.get("needs_decision")))
+            for x in task["findings"]
+        )
+        by_batch: dict[str, list[dict[str, Any]]] = {}
+        for f in plan_res_fs:
+            by_batch.setdefault(f"plan:{f.get('council_batch')}", []).append(f)
+        for bkey, bfs in by_batch.items():
+            if bkey in grants:
+                continue
+            has_aff_uphold = any(
+                not _can_p2_defer(x) and outcomes[x["id"]] in ("upheld", "blocking") and _has_uphold_vote(x)
+                for x in bfs
+            )
+            has_unreworkable = other_stuck or any(
+                outcomes[x["id"]] == "split"
+                or (outcomes[x["id"]] == "deferred" and not _can_p2_defer(x))
+                or (outcomes[x["id"]] == "blocking" and not _has_uphold_vote(x))
+                for x in bfs
+            )
+            if has_aff_uphold and not has_unreworkable and int(task.get("p2_split_rework_used") or 0) < 1:
+                task["p2_split_rework_used"] = int(task.get("p2_split_rework_used") or 0) + 1
+                grants[bkey] = True
+            else:
+                grants[bkey] = False
     for f in fs:
         o, src = outcomes[f["id"]], f"council:{vote_pattern(f)}"
         granted = grants.get(str(f.get("council_batch")), True)
@@ -3537,7 +3762,11 @@ def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]
             kstep(repo, state, {**uphold, "type": "council_withdraw", "close_source": src, "close_evidence": "Council unanimous dismiss"})
         elif f.get("council_phase") == "plan":
             r = int(task["slots"][f["slot"]]["p2_round"])
-            can_defer = policy.is_deferrable(f) and str(f.get("verify_by") or "").strip()
+            can_defer = _can_p2_defer(f)
+            p2_granted = bool(
+                f.get("council_trigger") == "p2_residual"
+                and grants.get(f"plan:{f.get('council_batch')}", False)
+            )
             if o in ("deferred", "upheld", "blocking") and can_defer and (o == "deferred" or r >= 2):
                 kstep(repo, state, {**uphold, "type": "council_defer", "verify_by": f["verify_by"]})
                 metric(task, "obligations_deferred")
@@ -3547,9 +3776,12 @@ def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]
                     f["needs_decision"] = "council_split"
                 elif o == "deferred":
                     f["needs_decision"] = "plan_residual"
+                elif p2_granted and o in ("upheld", "blocking"):
+                    st = task["slots"][f["slot"]]
+                    st["p2_round_cap"] = max(int(st.get("p2_round_cap", 2)), r + 1)
                 elif r >= 2:
                     f["needs_decision"] = "plan_risk_upheld"
-                # upheld/blocking inside the R1 window: back to open, the plan gets its REVISE_PLAN round
+                # upheld/blocking inside the R1 window (or granted R3): back to open, the plan gets its REVISE_PLAN round
         elif o == "deferred":
             kstep(repo, state, {**uphold, "type": "council_settle", "close_source": src,
                                 "close_evidence": "Council: no juror upheld it as blocking; non-binding follow-up recorded"})
@@ -3853,11 +4085,12 @@ def unapproved_gate_items(task: dict[str, Any]) -> tuple[str | None, list[dict[s
     ap = task.get("approvals") or {}
     hd = har.get("digest")
     sd = sup.get("digest")
-    need_har = bool(hd) and f"harness:{hd}" not in ap
+    unapproved_har = unapproved_harness_items(har, ap)
+    need_har = bool(hd) and bool(unapproved_har)
     need_sup = bool(sd) and f"suppress:{sd}" not in ap
     return (
         hd if need_har else None,
-        list(har.get("drift") or []) if need_har else [],
+        unapproved_har if need_har else [],
         sd if need_sup else None,
         list(sup.get("hits") or []) if need_sup else [],
     )
@@ -3882,7 +4115,7 @@ def gate_drift_decision(state: dict[str, Any]) -> tuple[dict[str, Any], int] | N
         approve_ts.append(f"harness:{hd}")
         what_h = [x["path"] for x in har_drift]
         reasons.append(f"Lint/test harness differs from base (config, gate scripts, red-test harness or pytest environment): {what_h}")
-        extra["harness"] = har
+        extra["harness"] = {**har, "unapproved": what_h}
     if need_sup:
         approve_ts.append(f"suppress:{sd}")
         what_s = [f"{h['file']}: +{h['net']} {h['token']}" for h in sup_hits]
@@ -3948,6 +4181,12 @@ def p2_split_rework_ok(task: dict[str, Any], f: dict[str, Any]) -> bool:
     """D1 for P2: a split vote may always be revised inside the slot's cap; past R2 only one bounded extra revision per task."""
     slot = task["slots"][f["slot"]]
     return int(slot["p2_round"]) < int(slot.get("p2_round_cap", 2)) or int(task.get("p2_split_rework_used") or 0) < 1
+
+def p2_rework_eligible(task: dict[str, Any], f: dict[str, Any]) -> bool:
+    if f.get("mode") != "plan" or f.get("status") != "open" or not p2_split_rework_ok(task, f):
+        return False
+    nd = f.get("needs_decision")
+    return nd == "council_split" or (nd == "plan_risk_upheld" and _has_uphold_vote(f))
 
 def council_specs(state: dict[str, Any], fingerprint: str, rnd: int) -> list[dict[str, Any]]:
     pend = [f for f in state["task"]["findings"] if f["status"] == "council_pending"]
@@ -4143,11 +4382,38 @@ def dispatch_review_specs(repo: Path, state: dict[str, Any], mode: str, specs: l
         return stop, code or EXIT_HALT
     return {"status": "OK", "action": "REVIEW", "run_id": state["run_id"], "mode": mode, "jobs": mint_jobs(repo, state, specs), "quota_warnings": warns, **extra}, EXIT_OK
 
-def route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[str, Any], int]:
+def _verify_waive_plan_fp(repo: Path, state: dict[str, Any], cur_fp: str, waive_guard: dict[str, Any]) -> None:
+    task = state["task"]
+    drifted_slots = [
+        s for s in task["p2_slots"]
+        if task["slots"][s].get("p2_fp") and not matches_plan_fp(repo, task["task_dir"], task["slots"][s]["p2_fp"], cur_fp)
+    ]
+    if drifted_slots or cur_fp != waive_guard["expected_fp"]:
+        _EVENTS.clear()
+        halt(
+            "PLAN_MODIFIED_DURING_WAIVE",
+            ids=waive_guard["ids"], drifted_slots=drifted_slots, plan_fp=cur_fp,
+            recovery="Plan contract docs were edited since P2 review. Revert prd.md/design.md/check.jsonl before waiving with dispute:<ID>, or use rework:<ID> where available so reviewers verify the edited plan.",
+        )
+
+def route(
+    repo: Path, state: dict[str, Any], peek: bool = False, *, waive_guard: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], int]:
+    global _ACTIVE_WAIVE_GUARD
     was_stopped = state["task"].get("terminal_state") == "STOPPED_WITH_EVIDENCE"
+    prev_guard = _ACTIVE_WAIVE_GUARD
+    if waive_guard is not None and not peek:
+        _ACTIVE_WAIVE_GUARD = waive_guard
     try:
-        payload, code = _route(repo, state, peek)
+        payload, code = _route(repo, state, peek, waive_guard=waive_guard)
+        if waive_guard is not None and not peek and not waive_guard.get("saved"):
+            if not waive_guard.get("final_verified"):
+                _verify_waive_plan_fp(repo, state, state_plan_fp(repo, state), waive_guard)
+                waive_guard["final_verified"] = True
+            save_state(repo, state)
+            waive_guard["saved"] = True
     finally:
+        _ACTIVE_WAIVE_GUARD = prev_guard
         _EVENTS.clear()  # mutations route did not save (e.g. a skip before FIX_PREFLIGHT) must not reach the log
     act = str(payload.get("action") or "")
     if not peek and not (act == "STOPPED_WITH_EVIDENCE" and was_stopped) and (
@@ -4158,8 +4424,19 @@ def route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[s
                        "action": act, "gate": payload.get("gate"), "reason": payload.get("reason")})
     return payload, code
 
-def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[str, Any], int]:
+def _route(
+    repo: Path, state: dict[str, Any], peek: bool = False, *, waive_guard: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], int]:
     run_id, task, v4 = state["run_id"], state["task"], is_v4(state)
+    cached_plan_fp: str | None = None
+
+    def current_plan_fp() -> str:
+        nonlocal cached_plan_fp
+        if cached_plan_fp is None:
+            cached_plan_fp = state_plan_fp(repo, state)
+            if waive_guard is not None and not waive_guard.get("saved"):
+                _verify_waive_plan_fp(repo, state, cached_plan_fp, waive_guard)
+        return cached_plan_fp
     if state.get("status") != "active":
         return {"status": "OK", "action": "DONE", "run_id": run_id, "run_status": state.get("status")}, EXIT_OK
     if state["pause"].get("active"):
@@ -4239,7 +4516,7 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                 "message": "Create 2-3 child task dirs (prd.md + task.json with \"parent\": \"<this task dir>\"), then run "
                            "`loop.py split --run <id> --children <d1,d2>`; or `loop.py split --run <id> --decline --reason <why>`.",
             }, EXIT_OK
-        cur_fp = state_plan_fp(repo, state)
+        cur_fp = current_plan_fp()
         p2_slots = task["p2_slots"]
         initial = [
             {"mode": "plan", "scope": "plan", "slot": s, "round": 1, "fingerprint": cur_fp, "required_ids": []}
@@ -4263,7 +4540,7 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                 return dispatch_review_specs(repo, state, "council", specs, peek, {})
             if decide := [f for f in task["findings"] if f["mode"] == "plan" and (f["status"] == "ledger_reopened" or (f["status"] == "open" and f.get("needs_decision")))]:
                 waive = [f"dispute:{f['id']}" for f in decide]
-                rework = [f"rework:{f['id']}" for f in decide if f.get("needs_decision") == "council_split" and p2_split_rework_ok(task, f)]
+                rework = [f"rework:{f['id']}" for f in decide if p2_rework_eligible(task, f)]
                 reasons = [f"{f['id']}: {f.get('needs_decision') or f['status']}" + (f" ({f['residual_error']})" if f.get("residual_error") else "") for f in decide]
                 return needs_decision(state, "PLAN_RISK_UNRESOLVED", decide, waive + rework,
                                       ["Plan risk needs a human call (waive with dispute:<ID>, revise the plan where offered, or abort).", *reasons],
@@ -4307,7 +4584,9 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                 save_state(repo, state)
                 return needs_decision(state, "PLAN_RISK_UNRESOLVED", stuck, [f"dispute:{f['id']}" for f in stuck], [f"Locked plan risk open after P2 R2; council unavailable ({err})."])
             save_state(repo, state)
-            return _route(repo, state, peek)
+            if waive_guard is not None:
+                waive_guard["saved"] = True
+            return _route(repo, state, peek, waive_guard=waive_guard)
 
     # P3 Implement (v4: bound to the P2 pass credential)
     if not task["candidate_tree"]:
@@ -4329,9 +4608,11 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
             task["needs_p2"] = True
             log_event(repo, state, "p2_activated", reason="design.md added after start", p2_slots=task["p2_slots"])
             save_state(repo, state)
-            return _route(repo, state, peek)
+            if waive_guard is not None:
+                waive_guard["saved"] = True
+            return _route(repo, state, peek, waive_guard=waive_guard)
         if v4 and task["needs_p2"]:
-            cur_fp, cred = state_plan_fp(repo, state), task.get("p2_credential")
+            cur_fp, cred = current_plan_fp(), task.get("p2_credential")
             valid = bool(cred) and cred["plan_fp"] == cur_fp and cred["base_sha"] == task["base_sha"]
             covered = all(task["slots"][s]["p2_fp"] == cur_fp for s in task["p2_slots"])
             if not valid and not cred and covered:
@@ -4345,8 +4626,14 @@ def _route(repo: Path, state: dict[str, Any], peek: bool = False) -> tuple[dict[
                             return {"status": "OK", "action": "FIX_PREFLIGHT", "run_id": run_id, "mode": "plan",
                                     "problems": problems or [f"{reason}: {json.dumps(detail, ensure_ascii=False)[:400]}"],
                                     "message": "The acceptance must be red at base before the P2 credential is issued; fix it, then `loop.py next`."}, EXIT_OK
+                    if waive_guard is not None and not waive_guard.get("saved"):
+                        cur_fp = state_plan_fp(repo, state)
+                        _verify_waive_plan_fp(repo, state, cur_fp, waive_guard)
+                        waive_guard["final_verified"] = True
                     issue_p2_credential(repo, state, cur_fp)
                     save_state(repo, state)
+                    if waive_guard is not None:
+                        waive_guard["saved"] = True
             elif not valid:
                 if peek:
                     return {"status": "OK", "action": "P2_REENTRY_REQUIRED", "run_id": run_id, "plan_fp": cur_fp, "credential": cred}, EXIT_OK
@@ -5240,6 +5527,7 @@ def reverify_finish_legacy_probe(repo: Path, state: dict[str, Any], args: argpar
     task["verification"] = {**base_v, "status": "passed", "checks": results,
                             "harness_snapshot": new_hsnap, "ignored_files": new_ign,
                             **({"pending_inputs": pend_inputs} if pend_inputs else {})}
+    backfill_harness_item_approvals(task)
     task["harness"] = new_har
     fin.pop("legacy_probe_reverify", None)
     state["code_author_families"] = new_authors
@@ -5344,7 +5632,8 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         if rev2(state) and new_cred is not None:
             new_har = harness_state(repo, state, tree_before, new_cred["checks"])
             new_sup, new_sc = scan_suppressions(repo, state, tree_before, product_diff=sorted(changed))
-            unapproved_har = bool(new_har.get("digest")) and f"harness:{new_har['digest']}" not in task["approvals"]
+            unapproved_har_items = unapproved_harness_items(new_har, task["approvals"])
+            unapproved_har = bool(unapproved_har_items)
             unapproved_sup = bool(new_sup.get("digest")) and f"suppress:{new_sup['digest']}" not in task["approvals"]
             if (unapproved_har or unapproved_sup) and not args.request_approval and not hook_recovery:
                 task["verification"] = {**new_cred, "status": "failed", "reason": "UNAPPROVED_SUPPRESSION_OR_HARNESS"}
@@ -5352,7 +5641,7 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
                 emit({
                     "status": "OK", "action": "FIX_CHECKS", "reason": "UNAPPROVED_SUPPRESSION_OR_HARNESS",
                     "attempt": new_cred["attempt"], "dir": new_cred["dir"],
-                    **({"harness": new_har} if unapproved_har else {}),
+                    **({"harness": {**new_har, "unapproved": [it["path"] for it in unapproved_har_items]}} if unapproved_har else {}),
                     **({"suppression": new_sup} if unapproved_sup else {}),
                     "warnings": warnings,
                     "message": (
@@ -5426,6 +5715,7 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             log_event(repo, state, "snapshot", candidate_tree=tree_before, round=task["round"], files=len(changed))
         if new_cred is not None:
             task["verification"] = new_cred
+            backfill_harness_item_approvals(task)
             task["harness"] = new_har if new_har is not None else harness_state(repo, state, tree_before, new_cred["checks"])
             if new_sup is not None:
                 task["suppression"], task["shortcuts"] = new_sup, new_sc
@@ -5735,18 +6025,22 @@ def apply_approval(repo: Path, state: dict[str, Any], t: str, rec: dict[str, Any
         fid = t.split(":", 1)[1]
         f = next((x for x in task["findings"] if x["id"] == fid), None)
         split = bool(f) and rev2(state) and f["status"] == "open" and f.get("needs_decision") == "council_split"
+        p2_upheld_rw = (
+            bool(f) and rev2(state) and f["mode"] == "plan" and not task["candidate_tree"]
+            and f["status"] == "open" and f.get("needs_decision") == "plan_risk_upheld" and _has_uphold_vote(f)
+        )
         catch_all = bool(f) and rev2(state) and f["status"] == "deferred_to_p4" and bool(task["candidate_tree"])
-        if not f or not (f["status"] in ("recheck_failed", "ledger_reopened") or split or catch_all):
+        if not f or not (f["status"] in ("recheck_failed", "ledger_reopened") or split or p2_upheld_rw or catch_all):
             halt("FINDING_NOT_RECHECK_FAILED", id=fid)
         plan_phase = f["mode"] == "plan" and not task["candidate_tree"]
-        if split and plan_phase:
+        if (split or p2_upheld_rw) and plan_phase:
             if int(task["slots"][f["slot"]]["p2_round"]) >= int(task["slots"][f["slot"]].get("p2_round_cap", 2)):
                 halt("PLAN_REWORK_LIMIT_REACHED", id=fid)
         elif split and task["round"] >= max_rounds_for(state):
             halt("REWORK_AT_ROUND_CAP", id=fid, recovery=f"At the round cap a split is decided on the cap card: waive (dispute:{fid}) or extend:<tree>.")
         elif f["mode"] == "plan" and f["status"] == "recheck_failed" and plan_phase and int(task["slots"][f["slot"]]["p2_round"]) >= 2:
             halt("PLAN_REWORK_LIMIT_REACHED", id=fid)  # only a P2-phase limit; deferred obligations are reworked in code
-        if split:
+        if split or p2_upheld_rw:
             f["needs_decision"] = None
         elif catch_all:
             kstep(repo, state, {"type": "p4_still_open", "id": fid})
@@ -5759,6 +6053,10 @@ def apply_approval(repo: Path, state: dict[str, Any], t: str, rec: dict[str, Any
         info = task.get("suppression" if kind == "suppress" else "harness") or {}
         if not rev2(state) or not info.get("digest") or d != info["digest"]:
             halt("APPROVAL_TARGET_MISMATCH", target=t, current=info.get("digest"))
+        if kind == "harness":
+            for it in info.get("drift") or []:
+                if isinstance(it, dict) and "path" in it and "candidate" in it:
+                    task["approvals"][harness_item_key(it)] = rec
     elif t.startswith("drop-check:"):
         h, _, src = t.split(":", 1)[1].partition("/")
         if src.startswith(("gate:", "acceptance:")):
@@ -5836,15 +6134,31 @@ def cmd_approve(args: argparse.Namespace) -> None:
             open_ids = {f["id"] for f in task["findings"] if f["status"] == "open"}
             if open_ids and open_ids <= {t.split(":", 1)[1] for t in targets if t.startswith("dispute:")}:
                 halt("CONTRADICTORY_APPROVAL", detail="extend:<tree> with every open finding waived leaves nothing to rework", targets=targets)
-        # F5: P2 R2+ split rework is budgeted once per task (not per finding); keep p2_round monotonic and raise each slot's cap.
+        # F5: P2 R2+ extra rework is budgeted once per task (not per finding); keep p2_round monotonic and raise each slot's cap.
+        waive_guard: dict[str, Any] | None = None
         if rev2(state) and not task["candidate_tree"]:
             by_id = {x["id"]: x for x in task["findings"]}
+            has_plan_rework = any(
+                t.startswith("rework:") and (fx := by_id.get(t.split(":", 1)[1])) and fx["mode"] == "plan"
+                for t in targets
+            )
+            plan_waives = [
+                fid for t in targets if t.startswith("dispute:")
+                and (fid := t.split(":", 1)[1]) and (fx := by_id.get(fid)) and fx["mode"] == "plan"
+            ]
+            if plan_waives and not has_plan_rework and task["needs_p2"] and not task.get("p2_credential"):
+                cur_fp = state_plan_fp(repo, state)
+                waive_guard = {"ids": plan_waives, "expected_fp": cur_fp, "final_verified": False, "saved": False}
+                _verify_waive_plan_fp(repo, state, cur_fp, waive_guard)
             split_slots: list[tuple[str, str]] = []
             for t in targets:
                 if t.startswith("rework:"):
                     fid = t.split(":", 1)[1]
                     f = by_id.get(fid)
-                    if f and f["mode"] == "plan" and f["status"] == "open" and f.get("needs_decision") == "council_split":
+                    if f and f["mode"] == "plan" and f["status"] == "open" and (
+                        f.get("needs_decision") == "council_split"
+                        or (f.get("needs_decision") == "plan_risk_upheld" and _has_uphold_vote(f))
+                    ):
                         st = task["slots"][f["slot"]]
                         if int(st["p2_round"]) >= int(st.get("p2_round_cap", 2)):
                             split_slots.append((fid, f["slot"]))
@@ -5863,8 +6177,11 @@ def cmd_approve(args: argparse.Namespace) -> None:
         if is_v4(state):
             metric(task, "human_interrupts")
             log_event(repo, state, "approve", targets=targets, user_said=rec["user_said"])
-        save_state(repo, state)
-        emit(*route(repo, state))
+        if waive_guard is not None:
+            emit(*route(repo, state, waive_guard=waive_guard))
+        else:
+            save_state(repo, state)
+            emit(*route(repo, state))
 
 def cmd_wake(args: argparse.Namespace) -> None:
     repo = git_root()
