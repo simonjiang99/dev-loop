@@ -572,7 +572,7 @@ def _is_excluded_test_path(p: str) -> bool:
 
 
 def _collect_harness_specs(
-    checks: Iterable[str], *, include_tests: bool = True,
+    checks: Iterable[str], *, include_tests: bool = True, package_script: bool = False,
 ) -> tuple[set[str], dict[tuple[tuple[tuple[str, bool], ...], str, str, bool, bool], tuple[str, re.Pattern[str], str, str, bool, bool]]]:
     exact: set[str] = set()
     globs: dict[tuple[tuple[tuple[str, bool], ...], str, str, bool, bool], tuple[str, re.Pattern[str], str, str, bool, bool]] = {}
@@ -694,16 +694,21 @@ def _collect_harness_specs(
                     script_arg_start = j + 1
                     break
             # (3) Explicit config flag values (-c/--config/--config-file/-f/--file/--settings)
+            package_tool = package_script and exe.rsplit("/", 1)[-1].lower() in _BENIGN_PATH_ARG_TOOLS
+            # The package script classifier handles -f as a path or builtin for these tools.
+            short_config_flags = ("-c",) if package_tool else ("-c", "-f")
             short_ok = (not interp) or (script_arg_start is not None) or (py_mod_idx is not None and py_mod_name not in ("compileall", "py_compile"))
             short_start = 0 if not interp else (script_arg_start if script_arg_start is not None else (py_mod_idx if py_mod_idx is not None else len(args)))
             j = 0
             while j < len(args):
                 a = _tok_str(args[j])
+                if package_tool and a == "--":
+                    break
                 if "=" in a:
                     eq_i = a.index("=")
                     if a[:eq_i] in _LONG_CONFIG_FLAGS:
                         add_tok(args[j][eq_i + 1:], sh_cwd, env_cwd, allow_test_exclusion=False)
-                elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in ("-c", "-f")):
+                elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in short_config_flags):
                     if j + 1 < len(args) and not _tok_str(args[j + 1]).startswith("-"):
                         add_tok(args[j + 1], sh_cwd, env_cwd, allow_test_exclusion=False)
                         j += 1
@@ -792,6 +797,15 @@ _SETUP_HOOK_FLAGS = {
     "--preload", "--file", "--setupfiles", "--setupfilesafterenv",
     "--globalsetup", "--globalteardown", "--testsequencer", "--sequencer",
     "--resolver", "--transform", "--reporters",
+}
+_PKG_CODE_PATH_FLAGS = {
+    "--rulesdir", "--rules-dir", "--resolve-plugins-relative-to", "--plugin", "--plugins",
+    "-c", "--config", "--config-file", "--config-basedir", "--hooks", "--compiler",
+    "--compilers", "--runner", "--testrunner", "--moduleloader", "--watchplugins",
+    "--snapshotresolver", "--prettierpath", "--custom-syntax", "--custom-formatter",
+}
+_PKG_PATH_OR_BUILTIN_FLAGS = {
+    "-f", "--format", "--formatter", "--reporter", "--parser", "--environment", "--testenvironment",
 }
 _BENIGN_PATH_ARG_TOOLS = {
     "vitest", "jest", "mocha", "ava", "uvu", "tap", "playwright", "cypress",
@@ -1100,7 +1114,7 @@ def _cmd_word_tokens(cmd: str) -> list[str]:
 
 
 def _pkg_script_executes_repo_file(body: str) -> bool:
-    if shell_script_paths([body]) or any(harness_command_specs([body], include_tests=False)):
+    if shell_script_paths([body]) or any(_collect_harness_specs([body], include_tests=False, package_script=True)):
         return True
     for seg, sh_cwd in _flatten_segments_with_cwd(body):
         unwrapped = _unwrap_segment(seg)
@@ -1134,36 +1148,49 @@ def _pkg_script_executes_repo_file(body: str) -> bool:
             if rp_exe and not _is_excluded_test_path(rp_exe):
                 return True
         allow_dir_args = exe_base in _BENIGN_PATH_ARG_TOOLS
+        code_path_flags = _PKG_CODE_PATH_FLAGS if allow_dir_args else set()
+        path_or_builtin_flags = _PKG_PATH_OR_BUILTIN_FLAGS if allow_dir_args else set()
+        value_flags = _SETUP_HOOK_FLAGS | code_path_flags | path_or_builtin_flags
+        attached_flags = ("-r", "-c", "-f") if allow_dir_args else ("-r",)
+        parse_options = True
         idx = 0
         while idx < len(arg_strs):
             raw_w = arg_strs[idx]
-            raw_low = raw_w.lower()
-            if raw_low in _SETUP_HOOK_FLAGS:
-                if idx + 1 < len(arg_strs):
-                    rp_ldr = _repo_rel(arg_strs[idx + 1], eff_cwd)
-                    if rp_ldr and not _is_excluded_test_path(rp_ldr):
-                        return True
-                idx += 2
+            idx += 1
+            if allow_dir_args and raw_w == "--":
+                parse_options = False
                 continue
-            if raw_w.startswith("-r") and len(raw_w) > 2 and not raw_w.startswith("--"):
-                rp_att = _repo_rel(raw_w[2:], eff_cwd)
-                if rp_att and not _is_excluded_test_path(rp_att):
-                    return True
-                idx += 1
-                continue
+            flag = ""
+            cand_w = raw_w
             is_opt_val = False
-            if raw_w.startswith("-") and "=" in raw_w:
-                opt_k, val_w = raw_w.split("=", 1)
-                if opt_k.lower() in _SETUP_HOOK_FLAGS:
-                    rp_eq = _repo_rel(val_w, eff_cwd)
-                    if rp_eq and not _is_excluded_test_path(rp_eq):
+            if parse_options and raw_w.startswith("-"):
+                option, equals, value = raw_w.partition("=")
+                flag = option.lower()
+                if len(option) > 2 and option[:2] in attached_flags:
+                    flag, cand_w = option[:2], raw_w[2:]
+                elif equals:
+                    cand_w = value
+                    is_opt_val = True
+                elif flag in value_flags:
+                    cand_w = ""
+                    if idx < len(arg_strs) and not arg_strs[idx].startswith("-"):
+                        cand_w = arg_strs[idx]
+                        idx += 1
+            if flag in _SETUP_HOOK_FLAGS:
+                rp = _repo_rel(cand_w, eff_cwd)
+                if rp and not _is_excluded_test_path(rp):
+                    return True
+                continue
+            if flag in code_path_flags or flag in path_or_builtin_flags:
+                path_like = (
+                    "/" in cand_w or "\\" in cand_w or cand_w in (".", "..")
+                    or cand_w.lower().endswith(_SCRIPT_FILE_EXTS)
+                )
+                if cand_w and (flag in code_path_flags or path_like):
+                    path = posixpath.normpath(posixpath.join(eff_cwd, cand_w))
+                    if _repo_rel(path):
                         return True
-                    idx += 1
-                    continue
-                cand_w = val_w
-                is_opt_val = True
-            else:
-                cand_w = raw_w
+                continue
             if cand_w and not cand_w.startswith("-"):
                 rp = _repo_rel(cand_w, eff_cwd)
                 if rp and not _is_excluded_test_path(rp):
@@ -1171,7 +1198,6 @@ def _pkg_script_executes_repo_file(body: str) -> bool:
                         return True
                     if "/" in cand_w and (not allow_dir_args or is_opt_val):
                         return True
-            idx += 1
     return False
 
 
