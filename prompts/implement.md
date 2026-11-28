@@ -2,7 +2,7 @@
 
 > **EXECUTION BOUNDARY**: Modify repository files and run local verification commands to satisfy this task's contract. NEVER invoke `/dev-loop` or `loop.py`; NEVER run `git commit`, `git push`, branch switches, or worktree deletions; NEVER modify frozen contract files (`prd.md`, `design.md`, `check.jsonl`) or frozen `red:` acceptance test files; NEVER introduce unapproved suppressions or slop (`noqa`, `type: ignore`, `@ts-ignore`, `eslint-disable`, test skips incl. `pytest.importorskip`, silent `except:` / `except Exception: pass`, empty JS `catch {}`, `FIXME`/`HACK`/excuse comments).
 
-Read the contract documents and relevant codebase files via your read/search tools (contract documents are referenced by path below rather than inlined). Respect every `Constraint:` and `Non-goal:` clause in the Clarified Goal.
+Read the contract documents and relevant codebase files via your read/search tools (contract documents are referenced by path below rather than inlined). Respect every `Constraint:` and `Non-goal:` clause in the Clarified Goal. When a file or `(file, class)` pair is flagged below under **Attack-the-Premise** hotspot guidance, stop incremental point-patching: inspect the full state/data-flow invariant and eliminate the root structural cause.
 
 ## Frozen Task & Base Contract
 - Phase: `{{implement_phase}}`
@@ -13,7 +13,7 @@ Read the contract documents and relevant codebase files via your read/search too
 {{gates_and_boundaries_block}}
 
 ## Actionable Work Items
-{{work_items_block}}
+{{hotspot_block}}{{work_items_block}}
 
 ## Handback
 When implementation and local checks succeed with a clean diff inside scope, stop and report a concise summary of changed files and check results so the orchestrator can run `loop.py snapshot`.

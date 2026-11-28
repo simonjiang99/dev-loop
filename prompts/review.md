@@ -28,7 +28,7 @@
 {{contract_drift_notice}}{{suppression_block}}{{shortcut_block}}{{rework_context_block}}{{checklist_block}}{{acceptance_tests_block}}{{inline_diff_block}}
 ## Required Finding Dispositions
 {{required_findings_block}}
-Items marked **Verify by** are plan obligations deferred from P2: verify each against the real code and dispose it (`fixed` / `still_open` / `withdrawn`).
+Items marked **Verify by** or **Carried P2 Obligation** are plan obligations from P2: verify each against the real code and dispose it (`fixed` / `still_open` / `withdrawn`).
 
 ## Output Format
 Start with a brief plain-language judgment (issue count + what you verified), then end with one fenced `json` block. Fill in this skeleton (keep every required ID key):

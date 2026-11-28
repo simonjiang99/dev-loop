@@ -171,7 +171,8 @@ def _shell_tokens_scoped(cmd: str) -> list[tuple[str, Any]]:
             if ch == "#" and not in_word:
                 nl = cmd.find("\n", i)
                 _flush_seg()
-                tokens.append(("seq", "\n"))
+                if nl != -1:
+                    tokens.append(("nl", "\n"))
                 i = n if nl == -1 else nl + 1
             elif ch == "\\" and i + 1 < n:
                 if cmd[i + 1] != "\n":
@@ -203,12 +204,19 @@ def _shell_tokens_scoped(cmd: str) -> list[tuple[str, Any]]:
                 if i + 1 < n and cmd[i + 1] == ch:
                     tokens.append(("and_or", ch * 2))
                     i += 2
+                elif ch == "|" and i + 1 < n and cmd[i + 1] == "&":
+                    tokens.append(("pipe", "|&"))
+                    i += 2
                 else:
                     tokens.append(("pipe" if ch == "|" else "bg", ch))
                     i += 1
-            elif ch in ("\n", ";"):
+            elif ch == "\n":
                 _flush_seg()
-                tokens.append(("seq", ch))
+                tokens.append(("nl", "\n"))
+                i += 1
+            elif ch == ";":
+                _flush_seg()
+                tokens.append(("seq", ";"))
                 i += 1
             else:
                 buf.append((ch, False))
@@ -773,6 +781,23 @@ _SCRIPT_FILE_EXTS = (
     ".py", ".sh", ".bash", ".zsh", ".rb", ".pl",
 )
 _PKG_EXEC_RUNNERS = {"npx", "pnpx", "bunx", "ts-node", "vite-node", "jiti"}
+_PKG_VAL_FLAGS = {
+    "--cwd", "--dir", "-C", "--prefix", "--package", "-p", "--rcfile",
+    "--mutex", "--modules-folder", "--cache-folder", "--registry",
+    "--loglevel", "--reporter", "--network-timeout", "--workspace", "-w", "--filter",
+}
+_NODE_LOADER_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
+_SETUP_HOOK_FLAGS = {
+    *_NODE_LOADER_FLAGS,
+    "--preload", "--file", "--setupfiles", "--setupfilesafterenv",
+    "--globalsetup", "--globalteardown", "--testsequencer", "--sequencer",
+    "--resolver", "--transform", "--reporters",
+}
+_BENIGN_PATH_ARG_TOOLS = {
+    "vitest", "jest", "mocha", "ava", "uvu", "tap", "playwright", "cypress",
+    "eslint", "biome", "oxlint", "prettier", "stylelint",
+    "tsc", "vue-tsc", "svelte-check", "pyright", "mypy", "ruff", "flake8", "black", "isort", "pytest",
+}
 
 
 def _flatten_segments_with_cwd(
@@ -792,7 +817,7 @@ def _flatten_segments_with_cwd(
                 break
             if k == "close_group" and close_kw is not None and v == close_kw:
                 break
-            if k in ("seq", "and_or", "pipe", "bg") or (k == "rparen" and paren_depth == 0) or k == "close_group":
+            if k in ("seq", "nl", "and_or", "pipe", "bg") or (k == "rparen" and paren_depth == 0) or k == "close_group":
                 pos += 1
                 continue
             before = pos
@@ -801,7 +826,7 @@ def _flatten_segments_with_cwd(
             if pos < ntok and tokens[pos][0] == "bg":
                 is_bg = True
                 pos += 1
-            elif pos < ntok and tokens[pos][0] == "seq":
+            elif pos < ntok and tokens[pos][0] in ("seq", "nl"):
                 pos += 1
             if ao is not None:
                 items.append(("bg" if is_bg else "fg", ao))
@@ -817,6 +842,8 @@ def _flatten_segments_with_cwd(
         pipes = [first]
         while pos < ntok and tokens[pos][0] == "and_or":
             pos += 1
+            while pos < ntok and tokens[pos][0] == "nl":
+                pos += 1
             nxt = _parse_pipeline(paren_depth, close_kw, nest)
             if nxt is not None:
                 pipes.append(nxt)
@@ -830,6 +857,8 @@ def _flatten_segments_with_cwd(
         stages = [first]
         while pos < ntok and tokens[pos][0] == "pipe":
             pos += 1
+            while pos < ntok and tokens[pos][0] == "nl":
+                pos += 1
             nxt = _parse_atom(paren_depth, close_kw, nest)
             if nxt is not None:
                 stages.append(nxt)
@@ -1082,16 +1111,67 @@ def _pkg_script_executes_repo_file(body: str) -> bool:
         exe_str = _tok_str(exe_tok)
         exe_base = exe_str.rsplit("/", 1)[-1].lower()
         arg_strs = [_tok_str(a) for a in arg_toks]
-        if exe_base in _PKG_EXEC_RUNNERS or (exe_base in ("pnpm", "yarn") and bool(arg_strs) and arg_strs[0] == "dlx"):
+        if exe_base in _PKG_EXEC_RUNNERS:
             return True
-        for raw_w in (exe_str, *arg_strs):
-            candidates = (raw_w.split("=", 1)[1],) if raw_w.startswith("-") and "=" in raw_w else (raw_w,)
-            for cand_w in candidates:
-                if not cand_w or cand_w.startswith("-"):
+        if exe_base in ("npm", "pnpm", "yarn"):
+            k = 0
+            while k < len(arg_strs):
+                aw = arg_strs[k]
+                if aw == "--":
+                    k += 1
+                    break
+                if aw in _PKG_VAL_FLAGS:
+                    k += 2
                     continue
-                rp = _repo_rel(cand_w, eff_cwd)
-                if rp and not _is_excluded_test_path(rp) and ("/" in cand_w or rp.lower().endswith(_SCRIPT_FILE_EXTS)):
+                if aw.startswith("-"):
+                    k += 1
+                    continue
+                break
+            if k < len(arg_strs) and arg_strs[k] in ("dlx", "exec"):
+                return True
+        if "/" in exe_str and not exe_str.startswith("/"):
+            rp_exe = _repo_rel(exe_str, eff_cwd)
+            if rp_exe and not _is_excluded_test_path(rp_exe):
+                return True
+        allow_dir_args = exe_base in _BENIGN_PATH_ARG_TOOLS
+        idx = 0
+        while idx < len(arg_strs):
+            raw_w = arg_strs[idx]
+            raw_low = raw_w.lower()
+            if raw_low in _SETUP_HOOK_FLAGS:
+                if idx + 1 < len(arg_strs):
+                    rp_ldr = _repo_rel(arg_strs[idx + 1], eff_cwd)
+                    if rp_ldr and not _is_excluded_test_path(rp_ldr):
+                        return True
+                idx += 2
+                continue
+            if raw_w.startswith("-r") and len(raw_w) > 2 and not raw_w.startswith("--"):
+                rp_att = _repo_rel(raw_w[2:], eff_cwd)
+                if rp_att and not _is_excluded_test_path(rp_att):
                     return True
+                idx += 1
+                continue
+            is_opt_val = False
+            if raw_w.startswith("-") and "=" in raw_w:
+                opt_k, val_w = raw_w.split("=", 1)
+                if opt_k.lower() in _SETUP_HOOK_FLAGS:
+                    rp_eq = _repo_rel(val_w, eff_cwd)
+                    if rp_eq and not _is_excluded_test_path(rp_eq):
+                        return True
+                    idx += 1
+                    continue
+                cand_w = val_w
+                is_opt_val = True
+            else:
+                cand_w = raw_w
+            if cand_w and not cand_w.startswith("-"):
+                rp = _repo_rel(cand_w, eff_cwd)
+                if rp and not _is_excluded_test_path(rp):
+                    if rp.lower().endswith(_SCRIPT_FILE_EXTS):
+                        return True
+                    if "/" in cand_w and (not allow_dir_args or is_opt_val):
+                        return True
+            idx += 1
     return False
 
 
@@ -1251,6 +1331,52 @@ def p2_residual(f: dict[str, Any]) -> str:
     return "council" if is_locked(f) and not f.get("council_ran") else "decide"
 
 
+def p2_can_carry_to_p4(
+    f: dict[str, Any],
+    *,
+    task_dir: str,
+    request_lines: int = 0,
+    risk: str = "normal",
+    split_recommended: bool = False,
+) -> tuple[bool, str]:
+    """True iff a post-cap open P2 finding is a consensus technical obligation safe to carry into P3/P4."""
+    _ = request_lines
+    if split_recommended:
+        return False, "split_recommended"
+    if f.get("mode") != "plan" or f.get("status") != "open":
+        return False, "not_open_plan_finding"
+    if f.get("council_split") or f.get("needs_decision") == "council_split":
+        return False, "council_split"
+    cls = f.get("class")
+    if cls in ("irreversible", "untestable_acceptance"):
+        return False, f"excluded_class:{cls}"
+    for raw_anchor in (f.get("file"), f.get("evidence_ref")):
+        if not raw_anchor:
+            continue
+        raw_s = str(raw_anchor).strip().strip("`")
+        resolved_p = resolve_plan_path(raw_anchor, task_dir)
+        if raw_s == "user_request" or raw_s.startswith("user_request:") or classify_plan_artifact(resolved_p, task_dir) == "request":
+            return False, "user_request_conflict"
+    if f.get("council_ran"):
+        raw_votes = list((f.get("council_votes") or {}).values())
+        if not raw_votes:
+            return False, "empty_council_votes"
+        norm_votes: list[str] = []
+        for rv in raw_votes:
+            nv = normalize_vote(rv.get("vote") if isinstance(rv, dict) else rv)
+            if nv is None:
+                return False, "invalid_council_vote"
+            if nv == "defer" and cls == "contract_conflict":
+                nv = "uphold"
+            norm_votes.append(nv)
+        if all(v == "uphold" for v in norm_votes):
+            return True, "consensus_technical_obligation"
+        return False, "non_unanimous_council"
+    if risk != "high" and f.get("residual_error") == "INSUFFICIENT_COUNCIL_QUORUM":
+        return True, "single_reviewer_quorum_carry"
+    return False, "not_consensus_upheld"
+
+
 def changed_lines(old: str, new: str) -> set[int]:
     """1-based line numbers in `new` touched by the edit (a pure deletion marks the line now at that spot)."""
     a, b = old.splitlines(), new.splitlines()
@@ -1354,13 +1480,15 @@ def normalize_vote(raw: Any) -> str | None:
     return VOTES.get(str(raw or "").strip().lower().replace("-", "_"))
 
 
-def council_decide(severity: str, cls: str | None, votes: list[str], phase: str = "code") -> str:
+def council_decide(
+    severity: str, cls: str | None, votes: list[str], phase: str = "code", *, carried: bool = False,
+) -> str:
     """blocking | upheld | split | withdrawn | deferred. A Blocker can never be dismissed by council;
     a mixed vote with any uphold is its own `split` outcome (a human call, never settled or stopped)."""
     if not votes:
         return "blocking"  # no jurors is never consensus
-    if cls == "irreversible" or (phase == "plan" and cls == "contract_conflict"):
-        votes = ["uphold" if v == "defer" else v for v in votes]  # non-deferrable class: "defer" means "real"
+    if carried or cls == "irreversible" or (phase == "plan" and cls == "contract_conflict"):
+        votes = ["uphold" if v == "defer" else v for v in votes]  # non-deferrable class / carried obligation: "defer" means "real"
     ups = votes.count("uphold")
     if severity == "blocker" or (cls == "irreversible" and ups):
         return "blocking"
@@ -1371,6 +1499,125 @@ def council_decide(severity: str, cls: str | None, votes: list[str], phase: str 
     if ups:
         return "split"
     return "deferred"
+
+
+def p4_auto_round_ok(
+    findings: list[dict[str, Any]],
+    rnd: int,
+    round_open_counts: dict[str, int] | None = None,
+    *,
+    candidate_tree: str | None = None,
+    base_rounds: int = 3,
+    max_auto_rounds: int = 6,
+    auto_rounds_used: int = 0,
+) -> tuple[bool, str]:
+    """True iff P4 at `rnd` made strict, non-churning reviewer-verified progress warranting an autonomous round."""
+    if rnd < base_rounds:
+        return False, "below_base_rounds"
+    if auto_rounds_used >= max(0, max_auto_rounds - base_rounds):
+        return False, "auto_round_cap_reached"
+    open_f = [f for f in findings if f.get("status") == "open"]
+    if not open_f:
+        return False, "no_open_findings"
+    if not any(f.get("severity") == "blocker" or bool(f.get("carry_to_p4")) for f in open_f):
+        return False, "no_blocker_or_carried_obligation"
+    if any(f.get("status") in ("recheck_failed", "ledger_reopened") for f in findings):
+        return False, "pending_dispute_or_reopen"
+    if any(f.get("needs_decision") or f.get("council_split") or f.get("needs_stop") for f in open_f):
+        return False, "human_gated_open_finding"
+
+    # Spin Guard 1: reject if any open finding stayed `still_open` across two consecutive P4 rounds.
+    for f in open_f:
+        sor = sorted({int(x) for x in (f.get("still_open_rounds") or [])})
+        if any(b - a == 1 for a, b in zip(sor, sor[1:])):
+            return False, "finding_still_open_consecutive"
+
+    # Spin Guard 2: require at least one explicit non-recheck P4 closure in `rnd` and strict open-count reduction.
+    def _closed_by_p4_round(f: dict[str, Any]) -> bool:
+        if f.get("status") not in ("closed", "withdrawn"):
+            return False
+        if f.get("mode") == "code" and int(f.get("round") or 0) >= rnd:
+            return False
+        if f.get("closed_in_code_round") != rnd:
+            return False
+        if candidate_tree and f.get("closed_on_tree") != candidate_tree:
+            return False
+        return True
+
+    closed_prior = [f for f in findings if _closed_by_p4_round(f)]
+    if not closed_prior:
+        return False, "no_p4_reviewer_closure"
+    waived_in_rnd = sum(
+        1 for f in findings
+        if f.get("status") == "accepted_dispute" and f.get("waived_in_code_round") == rnd
+    )
+    eff_open_now = len(open_f) + waived_in_rnd
+    if round_open_counts and str(rnd - 1) in round_open_counts:
+        prev_cnt = int(round_open_counts[str(rnd - 1)])
+    else:
+        open_prior = sum(1 for f in open_f if f.get("mode") != "code" or int(f.get("round") or 0) < rnd)
+        waived_prior = sum(
+            1 for f in findings
+            if f.get("status") == "accepted_dispute"
+            and f.get("waived_in_code_round") == rnd
+            and (f.get("mode") != "code" or int(f.get("round") or 0) < rnd)
+        )
+        prev_cnt = len(closed_prior) + open_prior + waived_prior
+    if eff_open_now >= prev_cnt:
+        return False, "non_decreasing_open_count"
+
+    # Spin Guard 3: reject 3-round whack-a-mole churn on the same `(file, class)` pair.
+    if rnd >= 3:
+        by_fc: dict[tuple[str, str | None], set[int]] = {}
+        for f in findings:
+            if f.get("mode") == "code":
+                fp = norm_path(f.get("file"))
+                if fp:
+                    by_fc.setdefault((fp, f.get("class")), set()).add(int(f.get("round") or 0))
+        target_seq = {rnd - 2, rnd - 1, rnd}
+        if any(target_seq <= rnds for rnds in by_fc.values()):
+            return False, "hotspot_churn"
+
+    return True, "monotonic_progress"
+
+
+def p4_hotspots(findings: list[dict[str, Any]], rnd: int) -> list[dict[str, Any]]:
+    """Flag recurring `(file, class)` or multi-round file hotspots that still have an `open` finding."""
+    by_fc: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+    by_file: dict[str, list[dict[str, Any]]] = {}
+    for f in findings:
+        if f.get("mode") != "code":
+            continue
+        fr = int(f.get("round") or 0)
+        if fr <= 0 or fr > rnd:
+            continue
+        fp = norm_path(f.get("file"))
+        if not fp:
+            continue
+        by_fc.setdefault((fp, f.get("class")), []).append(f)
+        by_file.setdefault(fp, []).append(f)
+    out: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    for (fp, cls), fs in sorted(by_fc.items(), key=lambda x: (x[0][0], str(x[0][1] or ""))):
+        rnds = sorted({int(x.get("round") or 0) for x in fs})
+        open_ids = [x["id"] for x in fs if x.get("status") == "open" and x.get("id")]
+        if len(rnds) >= 2 and open_ids:
+            out.append({
+                "file": fp, "class": cls, "rounds": rnds,
+                "total_findings": len(fs), "open_ids": open_ids,
+            })
+            seen_files.add(fp)
+    for fp, fs in sorted(by_file.items()):
+        if fp in seen_files:
+            continue
+        rnds = sorted({int(x.get("round") or 0) for x in fs})
+        open_ids = [x["id"] for x in fs if x.get("status") == "open" and x.get("id")]
+        if len(fs) >= 3 and len(rnds) >= 2 and open_ids:
+            out.append({
+                "file": fp, "class": None, "rounds": rnds,
+                "total_findings": len(fs), "open_ids": open_ids,
+            })
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -68,6 +68,14 @@ is_under_any = policy.is_under_any
 LIVE_P2 = ("open", "disputed", "recheck_failed", "council_pending", "ledger_reopened")
 
 
+def is_live_p2_blocker(f: dict[str, Any]) -> bool:
+    return (
+        f.get("mode") == "plan"
+        and f.get("status") in LIVE_P2
+        and not (f.get("status") == "open" and f.get("carry_to_p4"))
+    )
+
+
 # ---------------------------------------------------------------------------
 # Generic I/O, time, git, lock, lease
 # ---------------------------------------------------------------------------
@@ -462,7 +470,7 @@ V4_TASK_DEFAULTS: dict[str, Any] = {
     "acceptance": None, "acceptance_pre": None, "check_sources": {}, "attempt": 0, "suppression": None,
     "harness": None, "shortcuts": [], "followups": [], "p2_split_rework_used": 0, "batch_rework_granted": {}, "plan_snap_seq": 0,
     "task_ref": None, "contract_mode": "dir", "finish_mode": "trellis", "contract_fp": None, "free_rework_from": None, "roster_selection": None,
-    "verify_rev": 0, "active_verify": [],
+    "verify_rev": 0, "active_verify": [], "auto_rounds": 0, "p4_progress_rev": 0, "p4_round_open_counts": {},
 }
 
 def is_v4(state: dict[str, Any]) -> bool:
@@ -3285,6 +3293,11 @@ def finding_line(
         line += f"\n  - Preferred fix: {_indent_lines(f['fix'])}"
     if f.get("verify_by"):
         line += f"\n  - **Verify by**: {_indent_lines(f['verify_by'])}"
+    if f.get("carry_to_p4") and (job is None or job.get("mode") != "plan"):
+        line += (
+            "\n  - **Carried P2 Obligation**: consensus technical plan risk carried from P2; "
+            "verify against the candidate code and dispose (`fixed` / `still_open` / `withdrawn`)."
+        )
     if f.get("close_evidence"):
         line += f"\n  - Last still_open note: {_indent_lines(f['close_evidence'])}"
     if proof := f.get("dispute_proof"):
@@ -3405,6 +3418,13 @@ def rework_context_block(state: dict[str, Any], job: dict[str, Any]) -> str:
     ]
     if job.get("impact"):
         rows.append("- Regression-check triggers: " + "; ".join(_single_line(x) for x in job["impact"]))
+    if rev2(state) and int(task.get("p4_progress_rev") or 0) >= 1:
+        if hspots := policy.p4_hotspots(task["findings"], int(task.get("round") or 0)):
+            hs_str = ", ".join(
+                f"`{_single_line(h['file'])}` (`{_single_line(h.get('class') or 'any')}`, rounds {h['rounds']})"
+                for h in hspots
+            )
+            rows.append(f"- Recurring churn hotspots (`Attack-the-Premise` flagged): {hs_str}")
     req_set = set(job.get("required_ids") or [])
     peers = [
         f for f in task["findings"]
@@ -3527,10 +3547,15 @@ def render_implementer_prompt(
         gate_lines.append("- Sensitive globs (avoid touching outside declared scope): " + ", ".join(f"`{_single_line(g)}`" for g in sens))
 
     work_rows: list[str] = []
+    hotspot_rows: list[str] = []
     if action == "IMPLEMENT":
         phase_lbl = "IMPLEMENT (initial)"
         for it in plan_items or []:
-            tag = "OBLIGATION (P4 will verify)" if it.get("obligation") else "ADVICE"
+            tag = (
+                "CARRIED P2 OBLIGATION (P4 will verify)"
+                if it.get("carried_from_p2")
+                else ("OBLIGATION (P4 will verify)" if it.get("obligation") else "ADVICE")
+            )
             vby = f" | Verify by: `{_indent_lines(it['verify_by'])}`" if it.get("verify_by") else ""
             fix_s = f" | Fix: {_indent_lines(it['fix'])}" if it.get("fix") else ""
             work_rows.append(f"  - [{tag}] `{_single_line(it.get('id', ''))}` (`{_single_line(it.get('file', ''))}`): {_indent_lines(it.get('summary', ''))}{fix_s}{vby}")
@@ -3538,6 +3563,13 @@ def render_implementer_prompt(
             work_rows.append("- Implement all requirements in the Clarified Goal and Task docs above, and verify against required gates/acceptance.")
     else:
         phase_lbl = f"REWORK (round {task['round']}, reason={reason})" if reason else f"REWORK (round {task['round'] + 1})"
+        if rev2(state) and int(task.get("p4_progress_rev") or 0) >= 1:
+            for h in policy.p4_hotspots(task["findings"], int(task.get("round") or 0)):
+                hotspot_rows.append(
+                    f"- Hotspot `{_single_line(h['file'])}` (class `{_single_line(h.get('class') or 'any')}`, "
+                    f"rounds {h['rounds']}, {h['total_findings']} findings): **Attack-the-Premise** — stop incremental "
+                    "point-patching; inspect the full control/data-flow invariant and replace the brittle design at its root."
+                )
         if reason == "GATE_REJECTED_REWORK":
             _, har, _, sup = unapproved_gate_items(task)
             if har:
@@ -3551,6 +3583,10 @@ def render_implementer_prompt(
         if not work_rows:
             work_rows.append("- Resolve the rejected gate/check issues on the working tree and verify all required checks.")
 
+    hotspot_block = (
+        "\n### Hotspot Guidance (Attack-the-Premise)\n" + _guard_non_required_block("\n".join(hotspot_rows)) + "\n"
+        if hotspot_rows else ""
+    )
     for k, val in {
         "{{implement_phase}}": phase_lbl,
         "{{task_dir}}": task["task_dir"],
@@ -3560,6 +3596,7 @@ def render_implementer_prompt(
         "{{base_review_md_block}}": base_review,
         "{{decisions_block}}": v4_blocks["{{decisions_block}}"],
         "{{gates_and_boundaries_block}}": _guard_non_required_block("\n".join(gate_lines)),
+        "{{hotspot_block}}": hotspot_block,
         "{{work_items_block}}": _guard_non_required_block("\n".join(work_rows)),
     }.items():
         tmpl = tmpl.replace(k, val)
@@ -3943,8 +3980,11 @@ def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]
     task, rpol = state["task"], state["review_policy"]
     outcomes = {}
     for f in fs:
-        outcomes[f["id"]] = policy.council_decide(f["severity"], f.get("class"), [v["vote"] for v in f["council_votes"].values()],
-                                                  "plan" if f.get("council_phase") == "plan" else "code")
+        outcomes[f["id"]] = policy.council_decide(
+            f["severity"], f.get("class"), [v["vote"] for v in f["council_votes"].values()],
+            "plan" if f.get("council_phase") == "plan" else "code",
+            carried=bool(f.get("carry_to_p4")),
+        )
         f["council_ran"] = True
         log_event(repo, state, "council_decision", id=f["id"], votes=f["council_votes"], outcome=outcomes[f["id"]])
     grants = task.setdefault("batch_rework_granted", {})
@@ -4090,6 +4130,9 @@ def parse_and_apply_reply(
                 sstat["withdrawn_after_dispute" if recheck_win else "fixed_after_rework"] += 1
                 if rev2(state):  # D4: empty evidence is allowed but sourced and counted per slot
                     f["close_source"] = f"reviewer:{job['slot']}@{job['fingerprint'][:12]}/r{job['round']}"
+                    if job["mode"] == "code" and job["scope"] != "recheck":
+                        f["closed_in_code_round"] = int(job["round"])
+                        f["closed_on_tree"] = job["fingerprint"]
                     if not ev.strip():
                         k = "withdrawn_without_evidence" if recheck_win else "fixed_without_evidence"
                         sstat[k] = sstat.get(k, 0) + 1
@@ -4097,6 +4140,8 @@ def parse_and_apply_reply(
                 still_open.append(fid)
                 f["close_evidence"] = ev
                 f["reviewed_fp"] = job["fingerprint"]
+                if rev2(state) and job["mode"] == "code" and job["scope"] != "recheck":
+                    f["still_open_rounds"] = sorted({*(int(x) for x in (f.get("still_open_rounds") or [])), int(job["round"])})
                 if was_disp:
                     f["status"] = "recheck_failed"
                 elif f["status"] == "deferred_to_p4":
@@ -4169,9 +4214,15 @@ def parse_and_apply_reply(
 # ---------------------------------------------------------------------------
 
 def max_rounds_for(state: dict[str, Any]) -> int:
-    base = min(MAX_ROUNDS_HARD_CAP, max(1, int(state["review_policy"].get("max_code_review_rounds", MAX_ROUNDS_HARD_CAP))))
-    granted = min(1, int((state["task"].get("budgets") or {}).get("council_rework", 0))) if is_v4(state) else 0
-    return base + min(1, int(state["task"].get("round_extensions", 0))) + granted
+    rpol = state["review_policy"]
+    task = state["task"]
+    base = min(MAX_ROUNDS_HARD_CAP, max(1, int(rpol.get("max_code_review_rounds", MAX_ROUNDS_HARD_CAP))))
+    granted = min(1, int((task.get("budgets") or {}).get("council_rework", 0))) if is_v4(state) else 0
+    auto_r = 0
+    if rev2(state) and int(task.get("p4_progress_rev") or 0) >= 1:
+        auto_cap = max(base, min(6, int(rpol.get("max_auto_blocker_rounds", 6))))
+        auto_r = min(max(0, auto_cap - base), max(0, int(task.get("auto_rounds") or 0)))
+    return base + min(1, int(task.get("round_extensions", 0))) + granted + auto_r
 
 def run_deadline(state: dict[str, Any]) -> dt.datetime | None:
     return parse_iso(state.get("deadline_at"))
@@ -4433,8 +4484,12 @@ def council_specs(state: dict[str, Any], fingerprint: str, rnd: int) -> list[dic
 
 def issue_p2_credential(repo: Path, state: dict[str, Any], plan_fp: str) -> None:
     task = state["task"]
-    task["p2_credential"] = {"base_sha": task["base_sha"], "plan_fp": plan_fp, "slots": list(task["p2_slots"]),
-                             "slot_fps": {s: task["slots"][s]["p2_fp"] for s in task["p2_slots"]}, "issued_at": iso_now()}
+    carried_ids = [f["id"] for f in task["findings"] if f.get("mode") == "plan" and f.get("status") == "open" and f.get("carry_to_p4")]
+    task["p2_credential"] = {
+        "base_sha": task["base_sha"], "plan_fp": plan_fp, "slots": list(task["p2_slots"]),
+        "slot_fps": {s: task["slots"][s]["p2_fp"] for s in task["p2_slots"]}, "issued_at": iso_now(),
+        "carried_obligations": carried_ids,
+    }
     if not any(f["mode"] == "plan" for f in task["findings"]):
         metric(task, "p2_autopass")
     sc = refresh_sensitive_scope(repo, task)
@@ -4739,6 +4794,7 @@ def _route(
         return {"status": "OK", "action": "FINISH_TASK", "run_id": run_id, "resume_stage": fin["stage"]}, EXIT_OK
 
     # P2 Plan review (v4: Risk Gate)
+    p2_carried_in_route: list[tuple[dict[str, Any], Any]] = []
     if task["needs_p2"] and not task["candidate_tree"]:
         slots = task["slots"]
         if plan_fail := [f for f in task["findings"] if f["mode"] == "plan" and f["status"] == "recheck_failed"]:
@@ -4761,7 +4817,10 @@ def _route(
         cur_fp = current_plan_fp()
         p2_slots = task["p2_slots"]
         initial = [
-            {"mode": "plan", "scope": "plan", "slot": s, "round": 1, "fingerprint": cur_fp, "required_ids": []}
+            {
+                "mode": "plan", "scope": "plan", "slot": s, "round": 1, "fingerprint": cur_fp,
+                "required_ids": [f["id"] for f in task["findings"] if f["mode"] == "plan" and f["slot"] == s and f["status"] == "open"],
+            }
             for s in p2_slots if int(slots[s]["p2_round"]) < 1
         ]
         if initial:
@@ -4780,55 +4839,122 @@ def _route(
             p2_cr = max(2, max((int(slots[s]["p2_round"]) for s in p2_slots), default=2))
             if specs := council_specs(state, cur_fp, p2_cr):
                 return dispatch_review_specs(repo, state, "council", specs, peek, {})
-            if decide := [f for f in task["findings"] if f["mode"] == "plan" and (f["status"] == "ledger_reopened" or (f["status"] == "open" and f.get("needs_decision")))]:
-                waive = [f"dispute:{f['id']}" for f in decide]
-                rework = [f"rework:{f['id']}" for f in decide if p2_rework_eligible(task, f)]
-                reasons = [f"{f['id']}: {f.get('needs_decision') or f['status']}" + (f" ({f['residual_error']})" if f.get("residual_error") else "") for f in decide]
-                return needs_decision(state, "PLAN_RISK_UNRESOLVED", decide, waive + rework,
-                                      ["Plan risk needs a human call (waive with dispute:<ID>, revise the plan where offered, or abort).", *reasons],
-                                      [("waive", waive)] + ([("revise the plan", rework)] if rework else []))
+            urgent_decide = [
+                f for f in task["findings"]
+                if f["mode"] == "plan"
+                and (f["status"] == "ledger_reopened" or (f["status"] == "open" and f.get("needs_decision") == "council_split"))
+            ]
+        else:
+            urgent_decide = []
 
-        if open_plan := [f for f in task["findings"] if f["mode"] == "plan" and f["status"] == "open"]:
-            revisit = [s for s in p2_slots if int(slots[s]["p2_round"]) < int(slots[s].get("p2_round_cap", 2)) and any(f["slot"] == s for f in open_plan)]
+        open_plan_active = [
+            f for f in task["findings"]
+            if f["mode"] == "plan" and f["status"] == "open" and not f.get("carry_to_p4") and not f.get("needs_decision")
+        ]
+        if open_plan_active and not urgent_decide:
+            revisit = [s for s in p2_slots if int(slots[s]["p2_round"]) < int(slots[s].get("p2_round_cap", 2)) and any(f["slot"] == s for f in open_plan_active)]
             if any(matches_plan_fp(repo, task["task_dir"], slots[s]["p2_fp"], cur_fp) for s in revisit):
                 if stop := work_deadline_halt(state):
                     return stop
-                return {"status": "OK", "action": "REVISE_PLAN", "run_id": run_id, "task_dir": task["task_dir"], "open_findings": open_plan}, EXIT_OK
+                return {"status": "OK", "action": "REVISE_PLAN", "run_id": run_id, "task_dir": task["task_dir"], "open_findings": open_plan_active}, EXIT_OK
             if revisit:
                 # v4: a clean slot that only saw the old plan re-checks the revision too, without exceeding its round cap.
                 stale = [s for s in p2_slots if s not in revisit and slots[s]["p2_fp"] != cur_fp] if v4 else []
                 delta = [
                     {"mode": "plan", "scope": "delta", "slot": s,
                      "round": (int(slots[s]["p2_round"]) + 1 if s in revisit else min(int(slots[s]["p2_round"]) + 1, int(slots[s].get("p2_round_cap", 2)))),
-                     "fingerprint": cur_fp, "required_ids": [f["id"] for f in open_plan if f["slot"] == s]}
+                     "fingerprint": cur_fp, "required_ids": [f["id"] for f in open_plan_active if f["slot"] == s]}
                     for s in [*revisit, *stale]
                 ]
                 return dispatch_review_specs(repo, state, "plan", delta, peek, {})
             if not v4:
                 return {
                     "status": "HALT", "action": "TIER2_PLAN_UNRESOLVED", "run_id": run_id, "mode": "plan",
-                    "open_findings": open_plan, "approval_targets": [f"dispute:{f['id']}" for f in open_plan],
+                    "open_findings": open_plan_active, "approval_targets": [f"dispute:{f['id']}" for f in open_plan_active],
                 }, EXIT_HALT
-            # v4 end of P2 R2: every residual gets a transition or a decision card, so this re-route recurses at most once.
+            # v4 end of P2 R2+: every residual gets a transition, council, or unified decide evaluation.
             if peek:
-                return {"status": "OK", "action": "P2_RESIDUAL_PENDING", "run_id": run_id, "open_findings": open_plan}, EXIT_OK
-            to_council = [f["id"] for f in open_plan if policy.p2_residual(f) == "council"]
-            for f in open_plan:
+                return {"status": "OK", "action": "P2_RESIDUAL_PENDING", "run_id": run_id, "open_findings": open_plan_active}, EXIT_OK
+            to_council = [f["id"] for f in open_plan_active if policy.p2_residual(f) == "council"]
+            for f in open_plan_active:
                 if (disp := policy.p2_residual(f)) == "defer":
                     kstep(repo, state, {"type": "auto_defer", "id": f["id"], "verify_by": f["verify_by"]})  # reviewer prose: rendered, never executed
                     metric(task, "obligations_deferred")
                 elif disp == "decide":
                     f["needs_decision"] = "plan_residual"
             if to_council and (err := open_council(repo, state, to_council, "p2_residual")):
-                stuck = [f for f in task["findings"] if f["id"] in to_council]
-                for f in stuck:
-                    f.update(needs_decision="plan_residual", residual_error=err)
-                save_state(repo, state)
-                return needs_decision(state, "PLAN_RISK_UNRESOLVED", stuck, [f"dispute:{f['id']}" for f in stuck], [f"Locked plan risk open after P2 R2; council unavailable ({err})."])
+                for f in task["findings"]:
+                    if f["id"] in to_council:
+                        f.update(needs_decision="plan_residual", residual_error=err)
             save_state(repo, state)
             if waive_guard is not None:
                 waive_guard["saved"] = True
             return _route(repo, state, peek, waive_guard=waive_guard)
+
+        if v4 and (decide := [f for f in task["findings"] if f["mode"] == "plan" and (f["status"] == "ledger_reopened" or (f["status"] == "open" and f.get("needs_decision")))]):
+            ur = state.get("user_request") or {}
+            ur_lines = len(ur.get("text", "").splitlines()) if rev2(state) and ur.get("status") == "given" else 0
+            split_rec = bool((task.get("split") or {}).get("status") == "recommended" and contract_mode(task) != "goal")
+            all_p2_covered = all(slots[s]["p2_fp"] == cur_fp for s in p2_slots)
+            eligible_carry = [
+                f for f in decide
+                if rev2(state) and f["status"] == "open" and not p2_rework_eligible(task, f)
+                and policy.p2_can_carry_to_p4(
+                    f, task_dir=task["task_dir"], request_lines=ur_lines, risk=task["risk"], split_recommended=split_rec,
+                )[0]
+            ]
+            stuck = [f for f in decide if f not in eligible_carry]
+            if stuck:
+                waive = [f"dispute:{f['id']}" for f in decide]
+                rework = [f"rework:{f['id']}" for f in decide if p2_rework_eligible(task, f)]
+                reasons = [f"{f['id']}: {f.get('needs_decision') or f['status']}" + (f" ({f['residual_error']})" if f.get("residual_error") else "") for f in decide]
+                if (res_err := next((f["residual_error"] for f in stuck if f.get("residual_error")), None)) and all(f.get("residual_error") for f in stuck):
+                    hdr = f"Locked plan risk open after P2 R2; council unavailable ({res_err})."
+                else:
+                    hdr = "Plan risk needs a human call (waive with dispute:<ID>, revise the plan where offered, or abort)."
+                return needs_decision(
+                    state, "PLAN_RISK_UNRESOLVED", decide, waive + rework,
+                    [hdr, *reasons],
+                    [("waive", waive)] + ([("revise the plan", rework)] if rework else []),
+                )
+            if not all_p2_covered:
+                if waive_guard is not None and not peek:
+                    _verify_waive_plan_fp(repo, state, state_plan_fp(repo, state), waive_guard)
+                if peek:
+                    return {"status": "OK", "action": "P2_REENTRY_REQUIRED", "run_id": run_id, "plan_fp": cur_fp, "credential": task.get("p2_credential")}, EXIT_OK
+                if stop := work_deadline_halt(state):
+                    return stop
+                limit = state["review_policy"].get("max_p2_reentries")
+                if kernel.budget_left(task, "p2_reentry", limit) <= 0:
+                    return needs_decision(state, "PLAN_MODIFIED_AFTER_P2", [], [], [
+                        f"Plan contract docs changed after P2 review (plan_fp {cur_fp}) and the re-review budget is spent. "
+                        "Revert the plan edits or `finish-run --abort`."])
+                if problems := preflight(repo, state, "plan"):
+                    return {"status": "OK", "action": "FIX_PREFLIGHT", "run_id": run_id, "mode": "plan", "problems": problems,
+                            "message": "Plan changed after P2 review; fix these so it can be re-reviewed, then run `loop.py next`."}, EXIT_OK
+                kstep(repo, state, {"type": "consume", "budget": "p2_reentry", "limit": limit})
+                log_event(repo, state, "p2_reentry", previous=task.get("p2_credential"), plan_fp=cur_fp)
+                task["p2_credential"] = None
+                for fx in task["findings"]:
+                    if fx.get("mode") == "plan" and (fx.get("carry_to_p4") or fx in eligible_carry):
+                        fx["carry_to_p4"] = False
+                        fx["needs_decision"] = None
+                for s in p2_slots:
+                    slots[s]["p2_round"] = 0
+                    slots[s]["p2_round_cap"] = 2
+                    slots[s]["p2_snap"] = None
+                save_state(repo, state)
+                return _route(repo, state, peek)
+            if stop := work_deadline_halt(state):
+                return stop
+            if peek:
+                return {"status": "OK", "action": "P2_CARRY_PENDING", "run_id": run_id, "carried_ids": [f["id"] for f in eligible_carry]}, EXIT_OK
+            for f in eligible_carry:
+                p2_carried_in_route.append((f, f.get("needs_decision")))
+                f["carry_to_p4"] = True
+                f["needs_decision"] = None
+                metric(task, "obligations_carried")
+                log_event(repo, state, "p2_carried_to_p4", id=f["id"], slot=f["slot"])
 
     # P3 Implement (v4: bound to the P2 pass credential)
     if not task["candidate_tree"]:
@@ -4865,6 +4991,12 @@ def _route(
                         problems = preflight(repo, state, "plan") if changed else []
                         reason, detail = (None, None) if problems else freeze_acceptance(repo, state, "p2")
                         if problems or reason:
+                            if p2_carried_in_route:
+                                for fx_rb, prev_nd in p2_carried_in_route:
+                                    fx_rb["carry_to_p4"] = False
+                                    fx_rb["needs_decision"] = prev_nd
+                                    metric(task, "obligations_carried", -1)
+                                _EVENTS[:] = [(ep, er) for ep, er in _EVENTS if er.get("kind") != "p2_carried_to_p4"]
                             return {"status": "OK", "action": "FIX_PREFLIGHT", "run_id": run_id, "mode": "plan",
                                     "problems": problems or [f"{reason}: {json.dumps(detail, ensure_ascii=False)[:400]}"],
                                     "message": "The acceptance must be red at base before the P2 credential is issued; fix it, then `loop.py next`."}, EXIT_OK
@@ -4876,6 +5008,7 @@ def _route(
                     save_state(repo, state)
                     if waive_guard is not None:
                         waive_guard["saved"] = True
+                    p2_carried_in_route.clear()
             elif not valid:
                 if peek:
                     return {"status": "OK", "action": "P2_REENTRY_REQUIRED", "run_id": run_id, "plan_fp": cur_fp, "credential": cred}, EXIT_OK
@@ -4890,15 +5023,36 @@ def _route(
                 kstep(repo, state, {"type": "consume", "budget": "p2_reentry", "limit": limit})
                 log_event(repo, state, "p2_reentry", previous=cred, plan_fp=cur_fp)
                 task["p2_credential"] = None
+                for fx in task["findings"]:
+                    if fx.get("mode") == "plan" and fx.get("carry_to_p4"):
+                        fx["carry_to_p4"] = False
+                        fx["needs_decision"] = None
                 for s in task["p2_slots"]:
                     task["slots"][s]["p2_round"] = 0
                     task["slots"][s]["p2_round_cap"] = 2
                     task["slots"][s]["p2_snap"] = None
                 save_state(repo, state)
                 return _route(repo, state, peek)
+            elif p2_carried_in_route and not peek:
+                if waive_guard is not None and not waive_guard.get("saved"):
+                    cur_fp = state_plan_fp(repo, state)
+                    _verify_waive_plan_fp(repo, state, cur_fp, waive_guard)
+                    waive_guard["final_verified"] = True
+                save_state(repo, state)
+                if waive_guard is not None:
+                    waive_guard["saved"] = True
+                p2_carried_in_route.clear()
             plan_items = [{k: a.get(k) for k in ("id", "file", "summary", "fix", "reason")} for a in task.get("plan_advice") or []]
             plan_items += [{"id": f["id"], "file": f["file"], "summary": f["summary"], "verify_by": f.get("verify_by"), "obligation": True}
                            for f in task["findings"] if f["status"] == "deferred_to_p4"]
+            plan_items += [
+                {
+                    "id": f["id"], "file": f["file"], "summary": f["summary"],
+                    "fix": f.get("fix"), "evidence_ref": f.get("evidence_ref"),
+                    "obligation": True, "carried_from_p2": True,
+                }
+                for f in task["findings"] if f.get("mode") == "plan" and f.get("status") == "open" and f.get("carry_to_p4")
+            ]
         imp_extra: dict[str, str] = {}
         if state["implementer_mode"] == "delegate" and not peek:
             stop, code, _ = gate_or_sleep(repo, state, ["implementer", "orchestrator"], "Quota floor before delegated P3 implementation")
@@ -4991,17 +5145,61 @@ def _route(
         return needs_decision(state, "COUNCIL_SPLIT", split, waive + rework, ["The council split 1v1 on a disputed finding: a human decides (D1)."],
                               [("waive", waive), ("rework", rework)], rework_targets=rework)
     if open_f := [f for f in task["findings"] if f["status"] == "open"]:
+        if rev2(state) and int(task.get("p4_progress_rev") or 0) >= 1 and not peek:
+            rcnts = task.setdefault("p4_round_open_counts", {})
+            rk = str(task["round"])
+            if rcnts.get(rk) != len(open_f):
+                rcnts[rk] = len(open_f)
+                save_state(repo, state)
         max_r = max_rounds_for(state)
+        if task["round"] >= max_r and rev2(state) and int(task.get("p4_progress_rev") or 0) >= 1 and work_deadline_halt(state) is None:
+            rpol = state["review_policy"]
+            base_r = min(MAX_ROUNDS_HARD_CAP, max(1, int(rpol.get("max_code_review_rounds", MAX_ROUNDS_HARD_CAP))))
+            auto_cap = max(base_r, min(6, int(rpol.get("max_auto_blocker_rounds", 6))))
+            auto_ok, auto_why = policy.p4_auto_round_ok(
+                task["findings"],
+                int(task["round"]),
+                task.get("p4_round_open_counts"),
+                candidate_tree=cand,
+                base_rounds=base_r,
+                max_auto_rounds=auto_cap,
+                auto_rounds_used=int(task.get("auto_rounds") or 0),
+            )
+            if auto_ok:
+                if peek:
+                    hspots_pk = policy.p4_hotspots(task["findings"], int(task["round"]))
+                    return {
+                        "status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"],
+                        "auto_round_pending": True, "open_findings": open_f,
+                        **({"hotspots": hspots_pk} if hspots_pk else {}),
+                        "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"],
+                    }, EXIT_OK
+                task["auto_rounds"] = int(task.get("auto_rounds") or 0) + 1
+                metric(task, "auto_rounds_granted")
+                log_event(repo, state, "p4_auto_round", round=task["round"], auto_rounds=task["auto_rounds"], reason=auto_why)
+                max_r = max_rounds_for(state)
+                save_state(repo, state)
         if task["round"] >= max_r:
-            legacy = {"round": task["round"], "max_rounds": max_r, "open_findings": open_f, "waive_targets": [f"dispute:{f['id']}" for f in open_f],
-                      "extend_target": f"extend:{cand}" if int(task["round_extensions"]) < 1 else None}
+            stop_t = f"stop:{cand}" if (rev2(state) and int(task["round_extensions"]) >= 1) else None
+            legacy = {
+                "round": task["round"], "max_rounds": max_r, "open_findings": open_f,
+                "waive_targets": [f"dispute:{f['id']}" for f in open_f],
+                "extend_target": f"extend:{cand}" if int(task["round_extensions"]) < 1 else None,
+                **({"stop_target": stop_t} if stop_t else {}),
+            }
             if not v4:
                 return {"status": "HALT", "action": "TIER2_MAX_ROUNDS_EXCEEDED", "run_id": run_id, **legacy}, EXIT_HALT
             ext = [legacy["extend_target"]] if legacy["extend_target"] else []
-            cap_opts = [("waive all open findings", legacy["waive_targets"])] + ([("one more rework round", ext)] if ext else [])
-            critical = [f for f in open_f if f["severity"] == "blocker" or f.get("needs_decision") or (rev2(state) and f.get("council_split"))]
+            stop_opt = [("stop with evidence (record unfixed residuals without waiving)", [stop_t])] if stop_t else []
+            cap_opts = [("waive all open findings", legacy["waive_targets"])] + ([("one more rework round", ext)] if ext else stop_opt)
+            cap_targets = legacy["waive_targets"] + ext + ([stop_t] if stop_t else [])
+            critical = [
+                f for f in open_f
+                if f["severity"] == "blocker" or f.get("needs_decision")
+                or (rev2(state) and (f.get("council_split") or f.get("carry_to_p4")))
+            ]
             if critical:
-                return needs_decision(state, "TIER2_MAX_ROUNDS_EXCEEDED", critical, legacy["waive_targets"] + ext,
+                return needs_decision(state, "TIER2_MAX_ROUNDS_EXCEEDED", critical, cap_targets,
                                       ["Blocker-level, split or human-gated findings remain open at the round cap."], cap_opts, **legacy)
             fresh = [f["id"] for f in open_f if not f.get("council_ran")]
             if rev2(state) and fresh:
@@ -5013,7 +5211,7 @@ def _route(
                     open_council(repo, state, fresh, "max_rounds")
                     save_state(repo, state)
                     return _route(repo, state, peek)
-                return needs_decision(state, "TIER2_MAX_ROUNDS_EXCEEDED", [f for f in open_f if f["id"] in fresh], legacy["waive_targets"] + ext,
+                return needs_decision(state, "TIER2_MAX_ROUNDS_EXCEEDED", [f for f in open_f if f["id"] in fresh], cap_targets,
                                       [f"Findings at the round cap were never adjudicated: council unavailable ({err})."], cap_opts, **legacy)
             budget = kernel.budget_left(task, "council_runs", state["review_policy"].get("max_council_runs"))
             if not rev2(state) and fresh and budget > 0 and not any(f.get("needs_stop") for f in open_f):
@@ -5027,6 +5225,7 @@ def _route(
             return stop_with_evidence(repo, state, open_f, "max_rounds_with_non_blocker_residuals")
         if stop := work_deadline_halt(state):
             return stop
+        hspots = policy.p4_hotspots(task["findings"], int(task["round"])) if (rev2(state) and int(task.get("p4_progress_rev") or 0) >= 1) else []
         rw_extra: dict[str, str] = {}
         if state["implementer_mode"] == "delegate" and not peek:
             stop, code, _ = gate_or_sleep(repo, state, ["implementer", "orchestrator"], f"Quota floor before R{task['round'] + 1} rework")
@@ -5035,8 +5234,11 @@ def _route(
             if v4:
                 rw_extra = mint_implementer_prompt(repo, state, "REWORK", open_findings=open_f)
             save_state(repo, state)
-        return {"status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"], "open_findings": open_f,
-                "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"], **rw_extra}, EXIT_OK
+        return {
+            "status": "OK", "action": "REWORK", "run_id": run_id, "round": task["round"], "open_findings": open_f,
+            **({"hotspots": hspots} if hspots else {}),
+            "implementer": state["roles"]["implementer"], "implementer_mode": state["implementer_mode"], **rw_extra,
+        }, EXIT_OK
 
     if rev2(state):
         if live := [f for f in task["findings"] if f["status"] in kernel.LIVE]:  # catch-all: e.g. an undispatched deferred_to_p4
@@ -5124,6 +5326,7 @@ def init_task_state(
             halt("INVALID_SENSITIVE_SCOPE", errors=errs)
         extra = json.loads(json.dumps(V4_TASK_DEFAULTS))
         extra["verify_rev"] = 1
+        extra["p4_progress_rev"] = 1
         extra["task_ref"] = tref
         extra["contract_mode"] = cmode
         extra["finish_mode"] = fmode
@@ -5829,7 +6032,10 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             if (
                 any(int(task["slots"][s]["p2_round"]) < 1 for s in task["p2_slots"])
                 or any(j["mode"] in ("plan", "council") and j["status"] == "pending" for j in task["jobs"].values())
-                or any(f["mode"] == "plan" and f["status"] in (LIVE_P2 if is_v4(state) else ("open", "disputed", "recheck_failed")) for f in task["findings"])
+                or any(
+                    is_live_p2_blocker(f) if is_v4(state) else (f["mode"] == "plan" and f["status"] in ("open", "disputed", "recheck_failed"))
+                    for f in task["findings"]
+                )
             ):
                 halt("P2_PLAN_REVIEW_INCOMPLETE")
             if is_v4(state):
@@ -6145,6 +6351,9 @@ def cmd_dispute(args: argparse.Namespace) -> None:
         if not f or f["status"] != "open":
             halt("FINDING_NOT_OPEN", id=args.id)
         assert_no_pending_decision(state, f)
+        if rev2(state) and f.get("carry_to_p4") and not task["candidate_tree"]:
+            halt("CARRIED_OBLIGATION_NEEDS_CANDIDATE", id=f["id"],
+                 recovery="Implement the plan and run `loop.py snapshot` before disputing a carried P2 obligation.")
         if int(f.get("dispute_count", 0)) >= int(state["review_policy"].get("max_dispute_rechecks", 2)):
             halt("DISPUTE_RECHECK_LIMIT_REACHED", id=args.id)
         if rev2(state):
@@ -6153,7 +6362,7 @@ def cmd_dispute(args: argparse.Namespace) -> None:
             if stop := work_deadline_halt(state):
                 emit(*stop)
             f["dispute_proof"] = dispute_proof(repo, state, f, args)
-        if is_v4(state) and f["severity"] != "blocker" and not f.get("council_ran"):
+        if is_v4(state) and f["severity"] != "blocker" and not f.get("carry_to_p4") and not f.get("council_ran"):
             # v4: non-Blocker disputes go to the cross-model council, anchored to the current artifact.
             if stop := work_deadline_halt(state):
                 emit(*stop)
@@ -6274,6 +6483,8 @@ def apply_approval(repo: Path, state: dict[str, Any], t: str, rec: dict[str, Any
         f.update({"status": "accepted_dispute", "close_evidence": f"Human approved: {rec['user_said']}", "closed_at": iso_now()})
         if rev2(state):
             f.update(close_source=f"human:{rec['approved_at']}", waived_by=rec["user_said"])
+            if task.get("candidate_tree"):
+                f["waived_in_code_round"] = int(task.get("round") or 0)
         slot_stat(state, f["slot"])["human_waived"] += 1
         by_id = {x["id"]: x for x in task["findings"]}
         for j in task["jobs"].values():
@@ -6366,6 +6577,16 @@ def apply_approval(repo: Path, state: dict[str, Any], t: str, rec: dict[str, Any
         if outcome.get("gate") not in GATE_DRIFT_GATES:
             halt("REWORK_GATE_NOT_ELIGIBLE", gate=outcome.get("gate"), action=outcome.get("action"), candidate_tree=cand)
         task["free_rework_from"] = cand
+    elif t.startswith("stop:"):
+        cand = task["candidate_tree"]
+        if not rev2(state) or not cand or t != f"stop:{cand}":
+            halt("APPROVAL_TREE_MISMATCH", target=t, candidate_tree=cand)
+        outcome = pre_outcome or route(repo, state, peek=True)[0]
+        if outcome.get("gate", outcome["action"]) != "TIER2_MAX_ROUNDS_EXCEEDED":
+            halt("STOP_NOT_ELIGIBLE", gate=outcome.get("gate"), action=outcome["action"], candidate_tree=cand)
+        cur_tree, err = snap_tree(repo, state)
+        if err or cur_tree != cand:
+            halt("TAMPERED_WORKTREE", EXIT_TAMPERED, detail=err or f"tree {cur_tree} != {cand}")
     else:
         halt("UNKNOWN_APPROVAL_TARGET", target=t)
     task["approvals"][t] = rec
@@ -6384,13 +6605,15 @@ def cmd_approve(args: argparse.Namespace) -> None:
         assert_not_terminal(task)
         rec = {"user_said": args.user_said.strip(), "approved_at": iso_now()}
         ids = lambda kind: {t.split(":", 1)[1] for t in targets if t.startswith(kind + ":")}  # noqa: E731
+        if any(t.startswith("stop:") for t in targets) and len(targets) > 1:
+            halt("CONTRADICTORY_APPROVAL", detail="stop:<tree> must be approved standalone without waiving or extending", targets=targets)
         if both := sorted(ids("dispute") & ids("rework")):
             halt("CONTRADICTORY_APPROVAL", detail=f"cannot both waive and rework {both}", targets=targets)
         if any(t.startswith("rework-gate:") for t in targets) and any(
             t.startswith(("harness:", "suppress:", "sensitive:")) for t in targets
         ):
             halt("CONTRADICTORY_APPROVAL", detail="cannot both approve gate content and reject via rework-gate", targets=targets)
-        pre = route(repo, state, peek=True)[0] if any(t.startswith(("extend:", "rework-gate:")) for t in targets) else None
+        pre = route(repo, state, peek=True)[0] if any(t.startswith(("extend:", "rework-gate:", "stop:")) for t in targets) else None
         if any(t.startswith("extend:") for t in targets) and pre is not None:
             open_ids = {f["id"] for f in task["findings"] if f["status"] == "open"}
             if open_ids and open_ids <= {t.split(":", 1)[1] for t in targets if t.startswith("dispute:")}:
@@ -6438,6 +6661,9 @@ def cmd_approve(args: argparse.Namespace) -> None:
         if is_v4(state):
             metric(task, "human_interrupts")
             log_event(repo, state, "approve", targets=targets, user_said=rec["user_said"])
+        if any(t.startswith("stop:") for t in targets):
+            residual = [f for f in task["findings"] if f["status"] in kernel.LIVE]
+            emit(*stop_with_evidence(repo, state, residual, "human_stopped_at_max_rounds"))
         if waive_guard is not None:
             emit(*route(repo, state, waive_guard=waive_guard))
         else:
@@ -7369,10 +7595,20 @@ def replay_prompt_meta(prompt: str) -> dict[str, Any]:
 def replay_task(
     repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]], sensitive_globs: list[str], threshold: int,
     state_jobs: dict[str, dict[str, Any]] | None = None,
+    *,
+    task_events: list[dict[str, Any]] | None = None,
+    task_state: dict[str, Any] | None = None,
+    user_request: dict[str, Any] | None = None,
+    non_author_reviewers: int = 2,
+    review_policy: dict[str, Any] | None = None,
+    is_active_task: bool = False,
+    is_v4_rev2: bool = True,
 ) -> dict[str, Any]:
     """Re-score one historical task's replies under v3 (as ingested) and v4 policy. Read-only."""
     v3_open: dict[str, dict[str, Any]] = {}
     v4_open: dict[str, dict[str, Any]] = {}
+    v4_all: dict[str, dict[str, Any]] = {}
+    v4_round_open_counts: dict[str, int] = {}
     nums: dict[str, int] = {}
     rows: list[dict[str, Any]] = []
     regress: list[dict[str, Any]] = []
@@ -7380,6 +7616,9 @@ def replay_task(
     res: dict[str, Any] = {"jobs": 0, "unparsable": 0, "plan_r2_jobs": 0, "max_code_round": 0}
     degraded: set[str] = set()
     sjobs = state_jobs or {}
+    tstate = task_state or {}
+    if task_events is None and any(f.get("status") == "accepted_dispute" for f in (tstate.get("findings") or [])):
+        degraded.add("missing_event_log")
     has = lambda rev, p: git_ok and bool(rev) and git_has(repo, rev, p)  # noqa: E731
     verified_jobs: list[tuple[re.Match[str], Path, bytes, dict[str, Any] | None]] = []
     for m, reply in jobs:
@@ -7405,12 +7644,256 @@ def replay_task(
         return {
             **res, "findings": [], "regression_only": [], "degraded": sorted(degraded),
             "p2_halt_before": False, "p2_open_before": [], "p2_halt_after": False,
-            "p2_council_after": [], "p2_decide_after": [], "p2_deferred_after": [],
-            "p4_halt_before": False, "p4_open_before": [], "p4_halt_after": False, "p4_council_after": [],
+            "p2_council_after": [], "p2_decide_after": [], "p2_deferred_after": [], "p2_carried_after": [],
+            "p4_halt_before": False, "p4_open_before": [], "p4_halt_after": False,
+            "p4_council_after": [], "p4_auto_extended_after": False,
         }
+
+    ur_obj = user_request or {}
+    ur_lines = len(str(ur_obj.get("text") or "").splitlines()) if ur_obj.get("status") == "given" else 0
+    task_risk = str(tstate.get("risk") or "normal")
+    split_rec = bool((tstate.get("split") or {}).get("status") == "recommended" and (tstate.get("contract_mode") or "dir") != "goal")
+    quorum_err = "INSUFFICIENT_COUNCIL_QUORUM" if non_author_reviewers < 2 else None
+    need_council_votes = max(2, non_author_reviewers)
+    rpol = review_policy or {}
+    base_r = min(MAX_ROUNDS_HARD_CAP, max(1, int(rpol.get("max_code_review_rounds", MAX_ROUNDS_HARD_CAP))))
+    auto_cap = max(base_r, min(6, int(rpol.get("max_auto_blocker_rounds", 6))))
+    has_code_jobs = any(m.groups()[2] == "code" for m, _, _, _ in verified_jobs)
+    state_expected_council_slots: dict[str, set[str]] = {
+        str(fx["id"]): set(fx["council_slots"])
+        for fx in (tstate.get("findings") or [])
+        if isinstance(fx, dict) and fx.get("id") and fx.get("council_slots")
+    }
+
+    ev_list = list(task_events or [])
+    ingest_idx: dict[str, int] = {}
+    for idx_e, ev in enumerate(ev_list):
+        if ev.get("kind") == "ingest" and ev.get("job_id") and ev["job_id"] not in ingest_idx:
+            ingest_idx[str(ev["job_id"])] = idx_e
+    ev_cursor = 0
+    cur_phase = "plan"
+    cur_code_round = 0
+    last_task_dir = str(tstate.get("task_dir") or "")
+    cand_by_round: dict[int, str] = {}
+    p2_snap: dict[str, Any] | None = None
+    p4_auto_extended_any = False
+    last_round_auto_extended = False
+    replay_auto_rounds = 0
+    replay_extensions = 0
+    replay_council_rw = 0
+    code_open_v3_at_cap: list[str] | None = None
+    max_plan_round_by_slot: dict[str, int] = {}
+    council_round_by_fid: dict[str, int] = {}
+
+    def _eff_max_rounds() -> int:
+        return base_r + replay_extensions + replay_council_rw + min(max(0, auto_cap - base_r), replay_auto_rounds)
+
+    def _council_complete(f_rec: dict[str, Any]) -> bool:
+        cv = f_rec.get("council_votes") or {}
+        if not cv:
+            return False
+        exp = state_expected_council_slots.get(str(f_rec.get("id") or ""))
+        if exp:
+            return exp <= set(cv)
+        return len(cv) >= need_council_votes
+
+    def _settle_councils(target_phase: str | None = None) -> None:
+        nonlocal replay_council_rw
+        code_upheld_at_cap = False
+        for f_rec in list(v4_all.values()):
+            cv = f_rec.get("council_votes")
+            if not cv or f_rec.get("_council_settled_in_replay"):
+                continue
+            cph = f_rec.get("council_phase", "code")
+            if target_phase and cph != target_phase:
+                continue
+            if not _council_complete(f_rec):
+                continue
+            f_rec["council_ran"] = True
+            o = policy.council_decide(
+                f_rec.get("severity") or "important",
+                f_rec.get("class"),
+                [v["vote"] for v in cv.values()],
+                cph,
+                carried=bool(f_rec.get("carry_to_p4")),
+            )
+            f_rec["council_outcome"] = o
+            f_rec["_council_settled_in_replay"] = True
+            if o == "withdrawn":
+                f_rec["status"] = "withdrawn"
+                v4_open.pop(f_rec["id"], None)
+            elif o == "deferred" and cph != "plan":
+                f_rec["status"] = "council_settled"
+                v4_open.pop(f_rec["id"], None)
+            elif o == "split":
+                f_rec["council_split"] = True
+                f_rec["needs_decision"] = "council_split"
+            if cph != "plan" and o in ("upheld", "split", "blocking") and cur_code_round >= _eff_max_rounds():
+                code_upheld_at_cap = True
+        if (
+            not ev_list
+            and code_upheld_at_cap
+            and replay_council_rw < 1
+            and not any(x.get("severity") == "blocker" for x in v4_open.values() if x["mode"] == "code")
+            and kernel.budget_left({"budgets": {"council_rework": replay_council_rw}}, "council_rework", rpol.get("council_rework_budget")) > 0
+        ):
+            replay_council_rw = 1
+
+    def _apply_approvals_until(limit_idx: int) -> None:
+        nonlocal ev_cursor, replay_extensions, replay_council_rw
+        while ev_cursor < limit_idx and ev_cursor < len(ev_list):
+            ev = ev_list[ev_cursor]
+            ev_cursor += 1
+            if ev.get("kind") == "kernel" and ev.get("event") == "budget_consumed" and ev.get("budget") == "council_rework":
+                replay_council_rw = max(replay_council_rw, min(1, int(ev.get("used") or 1)))
+                continue
+            if ev.get("kind") != "approve":
+                continue
+            for t in ev.get("targets") or []:
+                if not isinstance(t, str):
+                    continue
+                if t.startswith("dispute:"):
+                    fid = t.split(":", 1)[1]
+                    v3_open.pop(fid, None)
+                    v4_open.pop(fid, None)
+                    if fid in v4_all:
+                        v4_all[fid]["status"] = "accepted_dispute"
+                        if cur_phase == "code" and cur_code_round >= 1:
+                            v4_all[fid]["waived_in_code_round"] = cur_code_round
+                elif t.startswith("rework:"):
+                    fid = t.split(":", 1)[1]
+                    if fid in v4_all:
+                        if v4_all[fid].get("status") in ("recheck_failed", "ledger_reopened"):
+                            v4_all[fid]["status"] = "open"
+                            v4_all[fid]["needs_decision"] = None
+                            v4_open[fid] = v4_all[fid]
+                        elif v4_all[fid].get("needs_decision") in ("council_split", "plan_risk_upheld"):
+                            v4_all[fid]["needs_decision"] = None
+                elif t.startswith("extend:"):
+                    replay_extensions = 1
+                    for fx in v4_open.values():
+                        if fx.get("needs_decision") == "council_split":
+                            fx["needs_decision"] = None
+
+    def _is_p2_job(j: dict[str, Any]) -> bool:
+        m_j = j.get("mode")
+        if m_j == "plan":
+            return True
+        if m_j == "council":
+            return j.get("council_phase") == "plan" or str(j.get("fingerprint") or "").startswith("plan")
+        return False
+
+    def _p2_rework_still_open(non_def: list[dict[str, Any]]) -> bool:
+        if is_active_task and not has_code_jobs and not tstate.get("p2_credential") and not tstate.get("candidate_tree"):
+            if any(_is_p2_job(j) and j.get("status") == "pending" for j in sjobs.values()):
+                return True
+            tslots = tstate.get("slots") or {}
+            for f in non_def:
+                st_s = tslots.get(f.get("slot") or "") or {}
+                if int(st_s.get("p2_round", 0)) < int(st_s.get("p2_round_cap", 2)):
+                    return True
+                if tslots and p2_rework_eligible(tstate, f):
+                    return True
+        if not has_code_jobs and not tstate.get("p2_credential") and is_v4_rev2:
+            for f in non_def:
+                if f.get("council_ran") and not f.get("council_split"):
+                    c_rnd = council_round_by_fid.get(f["id"], 2)
+                    if max_plan_round_by_slot.get(str(f.get("slot") or ""), 0) <= c_rnd:
+                        return True
+        return False
+
+    def _snapshot_p2() -> None:
+        nonlocal p2_snap
+        if p2_snap is not None:
+            return
+        _settle_councils("plan")
+        p_v3 = [f["id"] for f in v3_open.values() if f["mode"] == "plan"]
+        p_v4 = [f for f in v4_open.values() if f["mode"] == "plan"]
+        p2_deferred = [f["id"] for f in p_v4 if policy.p2_residual(f) == "defer"]
+        non_def = [f for f in p_v4 if policy.p2_residual(f) != "defer"]
+        p2_carried: list[str] = []
+        p2_council: list[str] = []
+        p2_decide: list[str] = []
+        if res["plan_r2_jobs"] > 0 and non_def and not _p2_rework_still_open(non_def):
+            cand_carry: list[dict[str, Any]] = []
+            for f in non_def:
+                if policy.p2_residual(f) == "council" and not f.get("council_ran") and not f.get("council_votes") and quorum_err:
+                    f["residual_error"] = quorum_err
+                if policy.p2_can_carry_to_p4(
+                    f, task_dir=last_task_dir, request_lines=ur_lines, risk=task_risk, split_recommended=split_rec,
+                )[0]:
+                    cand_carry.append(f)
+            if len(cand_carry) == len(non_def):
+                for f in cand_carry:
+                    f["carry_to_p4"] = True
+                    p2_carried.append(f["id"])
+            else:
+                p2_council = [f["id"] for f in non_def if policy.p2_residual(f) == "council" and not f.get("residual_error")]
+                p2_decide = [f["id"] for f in non_def if f["id"] not in p2_council]
+        else:
+            p2_council = [f["id"] for f in non_def if policy.p2_residual(f) == "council"]
+            p2_decide = [f["id"] for f in non_def if f["id"] not in p2_council]
+        p2_snap = {
+            "p2_halt_before": bool(res["plan_r2_jobs"] and p_v3),
+            "p2_open_before": p_v3,
+            "p2_halt_after": bool(p2_council or p2_decide),
+            "p2_council_after": p2_council,
+            "p2_decide_after": p2_decide,
+            "p2_deferred_after": p2_deferred,
+            "p2_carried_after": p2_carried,
+        }
+
+    def _finalize_code_round(r_done: int) -> None:
+        nonlocal p4_auto_extended_any, last_round_auto_extended, replay_auto_rounds, code_open_v3_at_cap
+        if r_done <= 0:
+            return
+        _settle_councils("code")
+        open_cnt = sum(1 for x in v4_open.values() if x["mode"] == "code" or x.get("carry_to_p4"))
+        v4_round_open_counts[str(r_done)] = open_cnt
+        if r_done == base_r and code_open_v3_at_cap is None:
+            code_open_v3_at_cap = [f["id"] for f in v3_open.values() if f["mode"] == "code"]
+        last_round_auto_extended = False
+        eff_cap = _eff_max_rounds()
+        round_pending = is_active_task and any(
+            j.get("mode") == "code" and int(j.get("round") or 0) == r_done and j.get("status") == "pending"
+            for j in sjobs.values()
+        )
+        if r_done >= eff_cap and not round_pending and "missing_event_log" not in degraded:
+            auto_ok = policy.p4_auto_round_ok(
+                list(v4_all.values()),
+                r_done,
+                v4_round_open_counts,
+                candidate_tree=cand_by_round.get(r_done),
+                base_rounds=base_r,
+                max_auto_rounds=auto_cap,
+                auto_rounds_used=replay_auto_rounds,
+            )[0]
+            if auto_ok:
+                replay_auto_rounds += 1
+                p4_auto_extended_any = True
+                last_round_auto_extended = True
+
     for m, reply, raw_bytes, jm in verified_jobs:
+        jid = m.group(0)
         _tuid, _seq, mode, rnd_s, slot, scope = m.groups()
         rnd = int(rnd_s)
+        ev_idx = ingest_idx.get(jid)
+        if mode == "code" and cur_phase == "plan":
+            _snapshot_p2()
+            if ev_idx is not None:
+                _apply_approvals_until(ev_idx)
+            cur_phase = "code"
+        elif mode == "code" and cur_code_round >= 1 and rnd > cur_code_round:
+            if ev_idx is not None:
+                _apply_approvals_until(ev_idx)
+            _finalize_code_round(cur_code_round)
+            cur_code_round = rnd
+        else:
+            if mode != "council":
+                _settle_councils(cur_phase)
+            if ev_idx is not None:
+                _apply_approvals_until(ev_idx)
+
         text = raw_bytes.decode("utf-8", errors="replace")
         prompt_p = reply.with_name(reply.name.replace(".reply.md", ".prompt.md"))
         if jm is None:
@@ -7423,16 +7906,38 @@ def replay_task(
                     "checks": [c["cmd"] for c in jm.get("required_checks") or []], "required": jm.get("required_ids") or []}
             auth_tdirs = list(jm.get("auth_dirs") or [])
             p4_tdirs = list(jm["p4_task_dirs"]) if "p4_task_dirs" in jm else list(auth_tdirs)
+        if meta["task_dir"]:
+            last_task_dir = meta["task_dir"]
         res["jobs"] += 1
         obj, _ = extract_last_json(text, mode) if text.strip() else (None, False)
         if obj is None:
             res["unparsable"] += 1
             continue
-        if mode == "plan" and rnd >= 2:
-            res["plan_r2_jobs"] += 1
+        if mode == "council":
+            if isinstance(obj.get("votes"), dict):
+                c_ph = "plan" if str(meta["candidate"] or "").startswith("plan") or cur_phase == "plan" else "code"
+                for fid, raw_v in obj["votes"].items():
+                    nv = policy.normalize_vote(raw_v.get("vote") if isinstance(raw_v, dict) else raw_v)
+                    if nv is None or fid not in v4_all:
+                        continue
+                    f_rec = v4_all[fid]
+                    f_rec.setdefault("council_votes", {})[slot] = {"vote": nv}
+                    f_rec["council_phase"] = c_ph
+                    if c_ph == "plan":
+                        council_round_by_fid[fid] = rnd
+                    f_rec.pop("_council_settled_in_replay", None)
+            continue
+        if mode == "plan":
+            if scope != "recheck":
+                max_plan_round_by_slot[slot] = max(max_plan_round_by_slot.get(slot, 0), rnd)
+            if rnd >= 2:
+                res["plan_r2_jobs"] += 1
         if mode == "code":
             res["max_code_round"] = max(res["max_code_round"], rnd)
-            open_at_round.setdefault(rnd, [f["file"] for f in v4_open.values() if f["mode"] == "code"])
+            cur_code_round = max(cur_code_round, rnd)
+            if meta["candidate"]:
+                cand_by_round[rnd] = meta["candidate"]
+            open_at_round.setdefault(rnd, [f["file"] for f in v4_open.values() if f["mode"] == "code" or f.get("carry_to_p4")])
         disp = obj.get("dispositions") if isinstance(obj.get("dispositions"), dict) else {}
         for fid in meta["required"]:
             v = disp.get(fid)
@@ -7440,6 +7945,16 @@ def replay_task(
             if st in ("fixed", "withdrawn"):
                 v3_open.pop(fid, None)
                 v4_open.pop(fid, None)
+                if fid in v4_all:
+                    v4_all[fid]["status"] = "withdrawn" if (st == "withdrawn" or scope == "recheck") else "closed"
+                    if mode == "code" and scope != "recheck":
+                        v4_all[fid]["closed_in_code_round"] = rnd
+                        v4_all[fid]["closed_on_tree"] = meta["candidate"]
+            elif fid in v4_all:
+                if scope == "recheck":
+                    v4_all[fid]["status"] = "recheck_failed"
+                elif mode == "code":
+                    v4_all[fid]["still_open_rounds"] = sorted({*(int(x) for x in (v4_all[fid].get("still_open_rounds") or [])), rnd})
         task_dir = meta["task_dir"] or ""
         cand, base = meta["candidate"], meta["base_sha"]
         product: set[str] | None = None
@@ -7475,11 +7990,14 @@ def replay_task(
             v4_sev_raw = ftext("severity").lower()
             v4_fpath = policy.resolve_plan_path(ftext("file"), task_dir) if mode == "plan" else policy.norm_path(ftext("file"))
             scenario = ftext("failure_scenario") if "failure_scenario" in it else ftext("scenario", "impact")
-            rec = {"id": fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(v4_sev_raw),
-                   "file": v4_fpath or (policy.resolve_plan_path(fpath, task_dir) if mode == "plan" else policy.norm_path(fpath)),
-                   "summary": summary, "failure_scenario": scenario, "class": policy.normalize_class(it.get("class")),
-                   "evidence_ref": it.get("evidence_ref") if isinstance(it.get("evidence_ref"), str) else None, "caller_of": policy.norm_path(ftext("caller_of")) or None, "line": it.get("line"),
-                   "verify_by": ftext("verify_by") or None}
+            rec: dict[str, Any] = {
+                "id": fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(v4_sev_raw),
+                "file": v4_fpath or (policy.resolve_plan_path(fpath, task_dir) if mode == "plan" else policy.norm_path(fpath)),
+                "summary": summary, "failure_scenario": scenario, "class": policy.normalize_class(it.get("class")),
+                "evidence_ref": it.get("evidence_ref") if isinstance(it.get("evidence_ref"), str) else None,
+                "caller_of": policy.norm_path(ftext("caller_of")) or None, "line": it.get("line"),
+                "verify_by": ftext("verify_by") or None, "status": "open",
+            }
             v3_open[fid] = rec
             found_blocking = True
             if not v4_sev_raw or rec["severity"] is None or not v4_fpath or not scenario:
@@ -7487,7 +8005,7 @@ def replay_task(
             elif mode == "plan":
                 # No historical plan snapshots: assume every contract doc changed in R2 (conservative = more blocking).
                 changed = {f"{task_dir}/{n}": set() for n in policy.P2_CONTRACT_DOCS}
-                decision, reason = policy.p2_decide(rec, task_dir=task_dir, rnd=rnd, base_has=lambda p: has(base, p), changed=changed)
+                decision, reason = policy.p2_decide(rec, task_dir=task_dir, rnd=rnd, base_has=lambda p: has(base, p), changed=changed, request_lines=max(ur_lines, 9999 if not ur_obj else 0))
                 if reason == "class_not_blocking" and "class" not in it:
                     reason = "legacy_missing_class"  # v3 prompts never asked for `class`: counterfactual, not structural
             elif product is None:
@@ -7499,6 +8017,7 @@ def replay_task(
             rows.append({k: rec[k] for k in ("id", "mode", "round", "scope", "slot", "severity", "file", "summary")} | {"v4": decision, "reason": reason})
             if decision == "blocking":
                 v4_open[fid] = rec
+                v4_all[fid] = rec
         if mode == "code" and scope == "regression_only":
             files, err = diff_files(repo, meta["from_tree"], cand) if git_ok else (None, "git unavailable")
             files = product_files(files, auth_tdirs, meta["checks"])
@@ -7507,21 +8026,34 @@ def replay_task(
                 degraded.add("missing_objects")
             trig = policy.impact_triggers(files, delta, open_at_round.get(rnd, []), sensitive_globs, threshold, err or err2)
             regress.append({"job": m.group(0), "historical_blocking_findings": found_blocking, "v4_skip": not trig, "triggers": trig})
-    plan_open_v3 = [f for f in v3_open.values() if f["mode"] == "plan"]
-    plan_open_v4 = [f for f in v4_open.values() if f["mode"] == "plan"]
-    code_open_v3 = [f for f in v3_open.values() if f["mode"] == "code"]
-    code_open_v4 = [f for f in v4_open.values() if f["mode"] == "code"]
-    p2_council = [f["id"] for f in plan_open_v4 if policy.p2_residual(f) == "council"]
-    p2_decide = [f["id"] for f in plan_open_v4 if policy.p2_residual(f) == "decide"]
-    at_cap = res["max_code_round"] >= MAX_ROUNDS_HARD_CAP
+
+    if cur_phase == "plan":
+        _snapshot_p2()
+        _apply_approvals_until(len(ev_list))
+    else:
+        _apply_approvals_until(len(ev_list))
+        _finalize_code_round(cur_code_round)
+    assert p2_snap is not None
+    code_open_v3 = [f["id"] for f in v3_open.values() if f["mode"] == "code"]
+    code_open_v4 = [f for f in v4_open.values() if f["mode"] == "code" or f.get("carry_to_p4")]
+    at_cap = res["max_code_round"] >= base_r
+    v3_cap_ids = code_open_v3_at_cap if (code_open_v3_at_cap is not None and res["max_code_round"] > base_r) else code_open_v3
+    p4_at_eff_cap = res["max_code_round"] >= _eff_max_rounds()
+    if not at_cap or not p4_at_eff_cap or last_round_auto_extended:
+        p4_halt_after = False
+    else:
+        p4_halt_after = bool(any(f["severity"] == "blocker" or f.get("carry_to_p4") for f in code_open_v4))
     return {
         **res, "findings": rows, "regression_only": regress, "degraded": sorted(degraded),
-        "p2_halt_before": bool(res["plan_r2_jobs"] and plan_open_v3), "p2_open_before": [f["id"] for f in plan_open_v3],
-        "p2_halt_after": bool(p2_council or p2_decide), "p2_council_after": p2_council, "p2_decide_after": p2_decide,
-        "p2_deferred_after": [f["id"] for f in plan_open_v4 if f["id"] not in p2_council and f["id"] not in p2_decide],
-        "p4_halt_before": bool(at_cap and code_open_v3), "p4_open_before": [f["id"] for f in code_open_v3],
-        "p4_halt_after": bool(at_cap and any(f["severity"] == "blocker" for f in code_open_v4)),
-        "p4_council_after": [f["id"] for f in code_open_v4] if at_cap and code_open_v4 and not any(f["severity"] == "blocker" for f in code_open_v4) else [],
+        **p2_snap,
+        "p4_halt_before": bool(at_cap and v3_cap_ids), "p4_open_before": v3_cap_ids,
+        "p4_halt_after": p4_halt_after,
+        "p4_council_after": (
+            [f["id"] for f in code_open_v4]
+            if p4_at_eff_cap and code_open_v4 and not p4_halt_after and not last_round_auto_extended
+            else []
+        ),
+        "p4_auto_extended_after": p4_auto_extended_any,
     }
 
 def cmd_replay(args: argparse.Namespace) -> None:
@@ -7542,9 +8074,27 @@ def cmd_replay(args: argparse.Namespace) -> None:
                 continue
             state = json.loads(state_p.read_text(encoding="utf-8"))
             run_id = state.get("run_id") or state_p.stem
+            events_p = rdir / "runs" / f"{run_id}.events.jsonl"
+            events_by_task: dict[str, list[dict[str, Any]]] | None = None
+            if events_p.is_file():
+                events_by_task = {}
+                for ln in events_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        ev_rec = json.loads(ln)
+                        if isinstance(ev_rec, dict):
+                            events_by_task.setdefault(str(ev_rec.get("task_uid") or "t1"), []).append(ev_rec)
+                    except json.JSONDecodeError:
+                        pass
+            plan_authors = set(state.get("plan_author_families") or [])
+            roles_map = state.get("roles") or {}
+            rev_names = state.get("reviewer_names") or []
+            non_author_revs = sum(1 for s in rev_names if (roles_map.get(s) or {}).get("family") not in plan_authors) if rev_names else 2
             cur_task = state.get("task") or {}
             cur_uid = cur_task.get("task_uid", "")
             cur_jobs = cur_task.get("jobs") or {}
+            comp_by_uid = {str(ct.get("task_uid") or ""): ct for ct in (state.get("completed_tasks") or []) if isinstance(ct, dict)}
             # Replies the run state knows were never ingested (stale/rejected/pending) never influenced a decision.
             dead = {j: x.get("status") for j, x in cur_jobs.items() if x.get("status") != "ingested"}
             for j, st in dead.items():
@@ -7553,6 +8103,8 @@ def cmd_replay(args: argparse.Namespace) -> None:
                     skipped.append(f"{run_id}/{j} ({st})")
             for tdir in sorted(p for p in (rdir / run_id).glob("t*") if (p / "jobs").is_dir()):
                 t_sjobs = cur_jobs if tdir.name == cur_uid else {}
+                t_state = cur_task if tdir.name == cur_uid else comp_by_uid.get(tdir.name, {})
+                t_events = None if events_by_task is None else events_by_task.get(tdir.name, [])
                 for rp in sorted((tdir / "jobs").glob("*.reply.md")):
                     jid = rp.name[:-len(".reply.md")]
                     if (run_id, jid) in skipped_seen:
@@ -7572,7 +8124,14 @@ def cmd_replay(args: argparse.Namespace) -> None:
                                if (m := _JOB_RE.match(rp.name[:-len(".reply.md")])) and not (tdir.name == cur_uid and m.group(0) in dead)),
                               key=lambda x: int(x[0].group(2)))
                 if jobs:
-                    t = replay_task(repo, git_ok, jobs, state.get("sensitive_globs") or cfg["sensitive_globs"], threshold, state_jobs=t_sjobs)
+                    t = replay_task(
+                        repo, git_ok, jobs, state.get("sensitive_globs") or cfg["sensitive_globs"], threshold,
+                        state_jobs=t_sjobs, task_events=t_events, task_state=t_state,
+                        user_request=state.get("user_request"), non_author_reviewers=non_author_revs,
+                        review_policy=state.get("review_policy") or cfg["review_policy"],
+                        is_active_task=bool(state.get("status") == "active" and tdir.name == cur_uid),
+                        is_v4_rev2=rev2(state),
+                    )
                     tasks.append({"runtime_dir": str(rdir), "run_id": run_id, "task_uid": tdir.name, "git": git_ok, **t})
     findings = [f | {"run_id": t["run_id"], "task_uid": t["task_uid"]} for t in tasks for f in t["findings"]]
     p4_early = [f for f in findings if f["mode"] == "code" and f["round"] <= 2]
@@ -7588,18 +8147,25 @@ def cmd_replay(args: argparse.Namespace) -> None:
         "note": ("Structural cuts (task_artifact, unauthorized_task_dir, implement_doc_advice, round_funnel, impact gate) are deterministic. "
                  "legacy_missing_class is a counterfactual estimate: v3 replies carry no `class`, so those P2 findings could only block as "
                  "severity Blocker; under v4 prompts reviewers tag a class and more would block in R1."),
-        "p2_r2_halts": {"before": total("p2_halt_before"), "after": total("p2_halt_after"),
-                        "deferred_to_p4_after": sum(len(t["p2_deferred_after"]) for t in tasks)},
-        "p4_r3_halts": {"before": total("p4_halt_before"), "after": total("p4_halt_after"),
-                        "council_instead_of_halt": sum(1 for t in tasks if t["p4_council_after"])},
+        "p2_r2_halts": {
+            "before": total("p2_halt_before"), "after": total("p2_halt_after"),
+            "deferred_to_p4_after": sum(len(t["p2_deferred_after"]) for t in tasks),
+            "carried_to_p4_after": sum(len(t["p2_carried_after"]) for t in tasks),
+        },
+        "p4_r3_halts": {
+            "before": total("p4_halt_before"), "after": total("p4_halt_after"),
+            "council_instead_of_halt": sum(1 for t in tasks if t["p4_council_after"]),
+            "auto_extended_instead_of_halt": sum(1 for t in tasks if t["p4_auto_extended_after"]),
+        },
         "regression_only": {"jobs": len(regress), "historically_clean": sum(not r["historical_blocking_findings"] for r in regress),
                             "v4_skipped": sum(r["v4_skip"] for r in regress),
                             "v4_skipped_but_historically_found_blocking": sum(r["v4_skip"] and r["historical_blocking_findings"] for r in regress)},
         "p4_r1_r2_audit": {"total": len(p4_early), "kept_blocking": sum(f["v4"] == "blocking" for f in p4_early),
                            "downgraded": [f for f in p4_early if f["v4"] != "blocking"]},
         "per_task": [{k: t[k] for k in ("run_id", "task_uid", "jobs", "p2_halt_before", "p2_halt_after", "p2_open_before",
-                                         "p2_council_after", "p2_decide_after", "p2_deferred_after", "p4_halt_before", "p4_halt_after",
-                                         "p4_open_before", "p4_council_after", "degraded")}
+                                         "p2_council_after", "p2_decide_after", "p2_deferred_after", "p2_carried_after",
+                                         "p4_halt_before", "p4_halt_after", "p4_open_before", "p4_council_after",
+                                         "p4_auto_extended_after", "degraded")}
                      for t in tasks],
     }
     if not args.summary_only:
