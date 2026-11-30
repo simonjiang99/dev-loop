@@ -15,6 +15,7 @@ import fnmatch
 import functools
 import glob
 import hashlib
+import http.client
 import itertools
 import json
 import math
@@ -27,13 +28,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Callable, NamedTuple, NoReturn, Protocol
 
 if any(a in ("correct-report", "replay") for a in sys.argv[1:]):
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from devloop import kernel, ledger, policy  # noqa: E402
+from devloop import kernel, ledger, policy, quota  # noqa: E402
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "roles.json"
@@ -88,20 +91,7 @@ def now_utc() -> dt.datetime:
 def iso_now() -> str:
     return now_utc().astimezone().isoformat(timespec="seconds")
 
-_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)")
-
-def parse_iso(value: str | None) -> dt.datetime | None:
-    if not value or not isinstance(value, str):
-        return None
-    s = value.strip()
-    if s.endswith(("Z", "z")):
-        s = s[:-1] + "+00:00"
-    s = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s)
-    try:
-        p = dt.datetime.fromisoformat(s)
-        return p if p.tzinfo else p.replace(tzinfo=dt.timezone.utc)
-    except ValueError:
-        return None
+parse_iso = quota.parse_iso
 
 def emit(payload: dict[str, Any], code: int = EXIT_OK) -> NoReturn:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -2630,27 +2620,27 @@ def select_p2_slots(
 # ---------------------------------------------------------------------------
 
 def parse_magpie_quota(raw: str) -> tuple[list[Any] | None, str | None]:
-    try:
-        obj = json.loads(raw)
-        if isinstance(obj, list):
-            return obj, None
-    except json.JSONDecodeError:
-        pass
-    dec = json.JSONDecoder()
-    for m in re.finditer(r"(?m)^\[", raw):
-        try:
-            obj, _ = dec.raw_decode(raw, m.start())
-            if isinstance(obj, list):
-                return obj, None
-        except json.JSONDecodeError:
-            continue
-    return None, "Could not locate JSON array in magpie quota output"
+    ad = quota.get_parser_adapter("magpie_json")
+    assert ad is not None
+    return ad.parse(raw)
+
+def parse_agy_usage(
+    raw: str, *, provider: str = "agy-cli", kind: str = "subscription",
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    ad = quota.get_parser_adapter("agy_usage_json")
+    assert ad is not None
+    ctx = quota.QuotaParseContext(provider=provider, kind=kind, requested_targets=((provider, kind),))
+    return ad.parse(raw, ctx)
+
+parse_balance = quota.parse_balance
 
 _QUOTA_RETRY_SLEEP_S = 0.5
-_AGY_QUOTA_PROVIDERS = frozenset({"agy-cli", "agy"})
+_AGY_QUOTA_PROVIDERS = quota.AGY_QUOTA_PROVIDERS
 _AGY_QUOTA_CMD = ["agy", "-p", "/usage", "--output-format", "json"]
 _AGY_QUOTA_TIMEOUT_S = 20
 _AGY_SYNTHETIC_SSH = "127.0.0.1 0 127.0.0.1 0"
+_MAX_QUOTA_HTTP_BYTES = 1_048_576
+_RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _AGY_UNSET_ENV = (
     "GEMINI_HOME",
     "AGY_ACP_FORCE_FILE_STORAGE",
@@ -2675,132 +2665,261 @@ def build_agy_quota_env() -> dict[str, str | None]:
         env["SSH_CONNECTION"] = None
     return env
 
-def _agy_auth_error(text: str) -> bool:
-    low = text.lower()
-    return "authentication required" in low or "not logged into antigravity" in low
+def _coerce_exc_text(val: str | bytes | None) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val or ""
 
-def _extract_json_object(raw: str) -> dict[str, Any] | None:
-    try:
-        obj = json.loads(raw)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-    dec = json.JSONDecoder()
-    for m in re.finditer(r"(?m)^\{", raw):
+
+class QuotaTransportResult(NamedTuple):
+    payload: str | None
+    error: str | None = None
+    retryable: bool = False
+
+
+class QuotaTransport(Protocol):
+    def fetch(self) -> QuotaTransportResult:
+        ...
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+def http_open(req: urllib.request.Request, timeout: float = 15.0) -> Any:
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+class FileQuotaTransport:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def fetch(self) -> QuotaTransportResult:
+        if not self.path.exists():
+            return QuotaTransportResult(None, f"Missing {self.path}", False)
         try:
-            obj, _ = dec.raw_decode(raw, m.start())
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            continue
-    return None
+            return QuotaTransportResult(self.path.read_text(encoding="utf-8"), None, False)
+        except (OSError, UnicodeDecodeError) as exc:
+            return QuotaTransportResult(None, f"Failed reading {self.path}: {exc}", False)
 
-def parse_agy_usage(
-    raw: str, *, provider: str = "agy-cli", kind: str = "subscription",
-) -> tuple[list[dict[str, Any]] | None, str | None]:
-    if not isinstance(raw, str) or not raw.strip():
-        return None, "Empty agy /usage output"
-    obj = _extract_json_object(raw)
-    if obj is None:
-        if _agy_auth_error(raw):
-            return None, "agy CLI authentication required"
-        low = raw.lower()
-        if "weekly limit remaining" in low or "five hour limit remaining" in low:
-            return None, "Unsupported non-JSON agy /usage output (ambiguous timezone); expected --output-format json"
-        return None, "Could not locate JSON object in agy /usage output"
-    status = obj.get("status")
-    if status is not None and status != "SUCCESS":
-        detail = str(obj.get("error") or obj.get("response") or "").strip()[:200]
-        return None, f"agy /usage returned status={status!r}" + (f": {detail}" if detail else "")
-    cmd = obj.get("command")
-    data = cmd.get("data") if isinstance(cmd, dict) and cmd.get("name") == "usage" else None
-    groups = data.get("groups") if isinstance(data, dict) else None
-    if not isinstance(groups, list) or not groups:
-        if _agy_auth_error(f"{obj.get('response') or ''} {obj.get('error') or ''}"):
-            return None, "agy CLI authentication required"
-        return None, "Missing command.data.groups in agy /usage output"
 
-    tsv_pct: dict[tuple[str, str], float] = {}
-    resp_text = obj.get("response")
-    if isinstance(resp_text, str):
-        for line in resp_text.splitlines():
-            cols = [c.strip() for c in line.split("\t")]
-            if len(cols) >= 3 and cols[0] and cols[1] and cols[2].endswith("%"):
-                try:
-                    pval = float(cols[2][:-1].strip())
-                except ValueError:
-                    return None, f"Invalid TSV percentage {cols[2]!r} in agy /usage response"
-                if not math.isfinite(pval):
-                    return None, f"Non-finite TSV percentage {cols[2]!r} in agy /usage response"
-                tsv_pct[(cols[0], cols[1])] = pval
+class CliQuotaTransport:
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        timeout_s: float = 30.0,
+        env_fn: Callable[[], dict[str, str | None]] | None = None,
+        stdin_text: str | None = None,
+        auth_error_detector: Callable[[str], bool] | None = None,
+        auth_error_message: str = "CLI authentication required",
+        binary_label: str | None = None,
+    ) -> None:
+        self.argv = list(argv)
+        self.timeout_s = timeout_s
+        self.env_fn = env_fn
+        self.stdin_text = stdin_text
+        self.auth_error_detector = auth_error_detector
+        self.auth_error_message = auth_error_message
+        self.binary_label = binary_label or (argv[0] if argv else "cli")
 
-    windows: list[dict[str, Any]] = []
-    seen_pools: set[str] = set()
-    for grp in groups:
-        if not isinstance(grp, dict):
-            return None, "Non-object group in agy /usage output"
-        gname = str(grp.get("name") or "").strip()
-        buckets = grp.get("buckets")
-        if not gname or not isinstance(buckets, list) or not buckets:
-            return None, f"agy /usage group {gname!r} has no buckets"
-        is_gemini_grp = gname.lower() in ("gemini", "gemini models") or all(
-            isinstance(b, dict) and str(b.get("id") or "").strip().lower().startswith("gemini-") for b in buckets
+    def fetch(self) -> QuotaTransportResult:
+        env_override = self.env_fn() if self.env_fn is not None else None
+        try:
+            r = run_cmd(self.argv, env=env_override, stdin_text=self.stdin_text, timeout=int(math.ceil(self.timeout_s)))
+        except OSError as exc:
+            is_enoent = isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT
+            msg = f"{self.binary_label} binary unavailable: {exc}" if is_enoent else str(exc)
+            return QuotaTransportResult(None, msg, not is_enoent)
+        except subprocess.TimeoutExpired as exc:
+            captured = f"{_coerce_exc_text(exc.stdout)}\n{_coerce_exc_text(exc.stderr)}"
+            if self.auth_error_detector and self.auth_error_detector(captured):
+                return QuotaTransportResult(None, self.auth_error_message, False)
+            return QuotaTransportResult(None, str(exc), True)
+        combined_out = f"{r.stdout or ''}\n{r.stderr or ''}"
+        if r.returncode != 0:
+            if self.auth_error_detector and self.auth_error_detector(combined_out):
+                return QuotaTransportResult(None, self.auth_error_message, False)
+            detail = (r.stderr or r.stdout or "").strip()[:200]
+            return QuotaTransportResult(None, f"rc={r.returncode}" + (f": {detail}" if detail else ""), True)
+        return QuotaTransportResult(r.stdout, None, True)
+
+
+class HttpQuotaTransport:
+    def __init__(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        token_env: str | None = None,
+        header_env: dict[str, str] | None = None,
+        timeout_s: float = 15.0,
+    ) -> None:
+        self.url = url
+        self.method = method
+        self.headers = dict(headers or {})
+        self.token_env = token_env
+        self.header_env = dict(header_env or {})
+        self.timeout_s = timeout_s
+
+    def fetch(self) -> QuotaTransportResult:
+        req_headers = {"Accept": "application/json", **self.headers}
+        if self.token_env:
+            tok = (os.environ.get(self.token_env) or "").strip()
+            if not tok:
+                return QuotaTransportResult(None, f"Missing env var {self.token_env} for HTTP quota transport", False)
+            if "\r" in tok or "\n" in tok:
+                return QuotaTransportResult(None, f"Invalid control characters in env var {self.token_env}", False)
+            try:
+                tok.encode("latin-1")
+            except UnicodeEncodeError:
+                return QuotaTransportResult(None, f"Non-latin-1 characters in env var {self.token_env}", False)
+            req_headers["Authorization"] = f"Bearer {tok}"
+        for hname, env_name in self.header_env.items():
+            hval = (os.environ.get(env_name) or "").strip()
+            if not hval:
+                return QuotaTransportResult(None, f"Missing env var {env_name} for HTTP quota transport", False)
+            if "\r" in hval or "\n" in hval:
+                return QuotaTransportResult(None, f"Invalid control characters in env var {env_name}", False)
+            try:
+                hval.encode("latin-1")
+            except UnicodeEncodeError:
+                return QuotaTransportResult(None, f"Non-latin-1 characters in env var {env_name}", False)
+            req_headers[hname] = hval
+
+        try:
+            req = urllib.request.Request(self.url, headers=req_headers, method=self.method)
+            with http_open(req, timeout=self.timeout_s) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                if 300 <= status < 400:
+                    return QuotaTransportResult(None, f"HTTP redirect ({status}) refused on quota endpoint", False)
+                if status >= 400:
+                    return QuotaTransportResult(None, f"HTTP {status} from quota endpoint", status in _RETRYABLE_HTTP_CODES)
+                raw_bytes = resp.read(_MAX_QUOTA_HTTP_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+            if 300 <= code < 400:
+                return QuotaTransportResult(None, f"HTTP redirect ({code}) refused on quota endpoint", False)
+            return QuotaTransportResult(None, f"HTTP {code} from quota endpoint", code in _RETRYABLE_HTTP_CODES)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            return QuotaTransportResult(None, f"HTTP quota transport error: {type(reason).__name__}", True)
+        except ValueError:
+            return QuotaTransportResult(None, "HTTP quota transport rejected request: invalid header or URL", False)
+
+        if len(raw_bytes) > _MAX_QUOTA_HTTP_BYTES:
+            return QuotaTransportResult(None, f"HTTP quota response exceeds {_MAX_QUOTA_HTTP_BYTES} bytes", False)
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return QuotaTransportResult(None, "HTTP quota response is not valid UTF-8", False)
+        return QuotaTransportResult(text, None, True)
+
+
+def _build_custom_transport(tspec: dict[str, Any]) -> QuotaTransport:
+    tkind = tspec["kind"]
+    if tkind == "file":
+        return FileQuotaTransport(Path(tspec["path"]))
+    if tkind == "cli":
+        sanitize = bool(tspec.get("sanitize_agy_env"))
+        return CliQuotaTransport(
+            tspec["argv"],
+            timeout_s=float(tspec.get("timeout_s", 30.0)),
+            env_fn=build_agy_quota_env if sanitize else None,
+            stdin_text=tspec.get("stdin_text"),
+            auth_error_detector=quota.is_agy_auth_error if sanitize else None,
+            auth_error_message="agy CLI authentication required" if sanitize else "CLI authentication required",
         )
-        pool = "Gemini" if is_gemini_grp else gname
-        seen_pools.add(pool)
-        group_wtypes: set[str] = set()
-        for b in buckets:
-            if not isinstance(b, dict):
-                return None, f"agy /usage group {gname!r} has non-object bucket"
-            bname = str(b.get("name") or "").strip()
-            wraw = str(b.get("window") or "").strip().lower()
-            bid = str(b.get("id") or "").strip().lower()
-            low_bname = bname.lower()
-            if wraw in ("5h", "5_hour", "5-hour") or "5 hour" in low_bname or "five hour" in low_bname or bid.endswith("-5h"):
-                w_name, w_kind = "5 hours", "5h"
-            elif wraw in ("weekly", "7d", "7_day", "7-day") or "week" in low_bname or "7 day" in low_bname or bid.endswith("-weekly"):
-                w_name, w_kind = "7 days", "7d"
-            else:
-                return None, f"agy /usage group {gname!r} has unrecognized window {wraw or bname!r}"
-            if w_kind in group_wtypes:
-                return None, f"agy /usage group {gname!r} has duplicate {w_kind} bucket"
-            group_wtypes.add(w_kind)
-            w_entry: dict[str, Any] = {"name": w_name, "pool": pool}
-            if b.get("unlimited") is True:
-                w_entry["unlimited"] = True
-            else:
-                if "remaining_fraction" in b and b["remaining_fraction"] is not None:
-                    rf = b["remaining_fraction"]
-                    if isinstance(rf, bool) or not isinstance(rf, (int, float)) or not math.isfinite(float(rf)) or not (0.0 <= float(rf) <= 1.0):
-                        return None, f"agy /usage {gname}/{bname}: invalid remaining_fraction={rf!r}"
-                    rem = float(rf) * 100.0
-                else:
-                    if not (bname and (wraw or bid)):
-                        return None, f"agy /usage {gname}: missing remaining_fraction on untyped bucket"
-                    tpct = tsv_pct.get((gname, bname))
-                    if tpct is not None and tpct > 0.0:
-                        return None, f"agy /usage {gname}/{bname}: missing remaining_fraction conflicts with TSV {tpct}%"
-                    rem = 0.0
-                w_entry["remaining"] = rem
-                w_entry["used"] = max(0.0, 100.0 - rem)
-                rt = b.get("reset_time")
-                if rt is not None and rt != "":
-                    if not isinstance(rt, str):
-                        return None, f"agy /usage {gname}/{bname}: non-string reset_time={rt!r}"
-                    pdt = parse_iso(rt)
-                    if pdt is None:
-                        return None, f"agy /usage {gname}/{bname}: invalid reset_time={rt!r}"
-                    if pdt.year > 1970:
-                        w_entry["resetsAt"] = pdt.isoformat()
-            windows.append(w_entry)
-        if group_wtypes != {"5h", "7d"}:
-            return None, f"agy /usage group {gname!r} missing required window(s): got {sorted(group_wtypes)}"
-    if "Gemini" not in seen_pools:
-        return None, "agy /usage output missing Gemini pool"
-    return [{"provider": provider, "name": "Antigravity CLI", "kind": kind, "windows": windows, "_agy_global_cli": True}], None
+    return HttpQuotaTransport(
+        tspec["url"],
+        method=tspec.get("method", "GET"),
+        headers=tspec.get("headers"),
+        token_env=tspec.get("token_env"),
+        header_env=tspec.get("header_env"),
+        timeout_s=float(tspec.get("timeout_s", 15.0)),
+    )
 
-def collect_slot_sources(slots: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+
+def execute_quota_channel(
+    transport: QuotaTransport,
+    adapter: quota.QuotaParserAdapter,
+    ctx: quota.QuotaParseContext,
+    *,
+    channel_id: str | None = None,
+    retry_once: bool = True,
+) -> tuple[list[Any] | None, str | None]:
+    """Run decoupled `Transport.fetch() -> Adapter.parse()` with bounded transient retry and channel attribution."""
+    t_res = transport.fetch()
+    err: str | None = t_res.error
+    retryable = t_res.retryable
+    if t_res.payload is not None and err is None:
+        parsed, perr = adapter.parse(t_res.payload, ctx)
+        if parsed is not None and perr is None:
+            return _stamp_channel_entries(parsed, channel_id), None
+        err = perr
+        if perr and adapter.is_non_retryable_error(perr):
+            retryable = False
+    if not (retry_once and retryable):
+        return None, err or "quota channel failed"
+    if _QUOTA_RETRY_SLEEP_S > 0:
+        time.sleep(_QUOTA_RETRY_SLEEP_S)
+    t_res2 = transport.fetch()
+    if t_res2.payload is None or t_res2.error is not None:
+        return None, t_res2.error or err or "quota channel failed"
+    parsed2, perr2 = adapter.parse(t_res2.payload, ctx)
+    if parsed2 is None or perr2 is not None:
+        return None, perr2 or err or "quota parse failed"
+    return _stamp_channel_entries(parsed2, channel_id), None
+
+
+def _stamp_channel_entries(entries: list[Any], channel_id: str | None) -> list[Any]:
+    if not channel_id:
+        return list(entries)
+    return [{**e, "_channel_id": channel_id} if isinstance(e, dict) else e for e in entries]
+
+
+def _instance_share_key(s: dict[str, Any], qpol: dict[str, Any] | None = None) -> tuple[str, str, str]:
+    cid = quota.source_channel_id(s, qpol)
+    merged, _ = quota.effective_source_config(s, qpol)
+    prov = str(merged.get("provider") or s.get("provider") or "").strip()
+    eff_kind = str(merged.get("kind") or s.get("kind") or "subscription").strip()
+    kind_bucket = "balance" if eff_kind == "balance" else "subscription_or_plan"
+    return (cid, prov, kind_bucket)
+
+
+def _annotate_instance_sources(
+    insts: list[Any], rtype: str, qpol: dict[str, Any] | None = None,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    multi = len(insts) > 1
+    per_inst_raw: list[tuple[str, list[dict[str, Any]]]] = []
+    share_counts: dict[tuple[str, str, str], int] = {}
+    for inst in insts:
+        if not isinstance(inst, dict):
+            continue
+        iid = str(inst.get("providerInstanceId") or "").strip()
+        srcs = [s for s in (inst.get("quota_sources") or []) if isinstance(s, dict)]
+        per_inst_raw.append((iid, srcs))
+        for skey in {_instance_share_key(s, qpol) for s in srcs}:
+            share_counts[skey] = share_counts.get(skey, 0) + 1
+    annotated: list[tuple[str, list[dict[str, Any]]]] = []
+    for iid, srcs in per_inst_raw:
+        out_srcs: list[dict[str, Any]] = []
+        for s in srcs:
+            skey = _instance_share_key(s, qpol)
+            out_srcs.append({
+                **s,
+                "_role_type": rtype,
+                "_multi_instance": multi,
+                "_shared_multi_channel": bool(multi and share_counts.get(skey, 0) > 1),
+            })
+        annotated.append((iid, out_srcs))
+    return annotated
+
+
+def collect_slot_sources(slots: list[dict[str, Any] | None], qpol: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for slot in slots:
         if not isinstance(slot, dict):
@@ -2808,22 +2927,22 @@ def collect_slot_sources(slots: list[dict[str, Any] | None]) -> list[dict[str, A
         rtype = str(slot.get("role_type") or "reviewer")
         insts = slot.get("instances")
         if isinstance(insts, list) and insts:
-            multi = len(insts) > 1
-            for inst in insts:
-                if isinstance(inst, dict):
-                    out.extend(
-                        {**s, "_role_type": rtype, **({"_multi_instance": True} if multi else {})}
-                        for s in (inst.get("quota_sources") or []) if isinstance(s, dict)
-                    )
+            for _, srcs in _annotate_instance_sources(insts, rtype, qpol):
+                out.extend(srcs)
         else:
             out.extend({**s, "_role_type": rtype} for s in (slot.get("quota_sources") or []) if isinstance(s, dict))
     return out
 
 def _quota_source_matches_entry(src: dict[str, Any], entry: dict[str, Any], qpol: dict[str, Any]) -> bool:
-    prov = src.get("provider")
+    merged, err = quota.effective_source_config(src, qpol)
+    if err:
+        return False
+    prov = merged.get("provider")
     if not prov or entry.get("provider") != prov:
         return False
-    merged = {**src, **(qpol.get("provider_overrides") or {}).get(prov, {})}
+    exp_cid = quota.source_channel_id(src, qpol)
+    if entry.get("_channel_id") not in (None, exp_cid):
+        return False
     exp_kind, user_filter = merged.get("kind"), merged.get("user")
     if exp_kind == "balance":
         return False
@@ -2842,11 +2961,11 @@ def _entry_usable_for_source(src: dict[str, Any], entry: dict[str, Any], qpol: d
 def quota_source_missing_provider(
     src: dict[str, Any], raw_entries: list[Any], qpol: dict[str, Any], now: dt.datetime | None = None,
 ) -> str | None:
-    prov = src.get("provider")
-    if not prov:
+    merged, err = quota.effective_source_config(src, qpol)
+    if err:
         return None
-    merged = {**src, **(qpol.get("provider_overrides") or {}).get(prov, {})}
-    if merged.get("kind") == "balance":
+    prov = merged.get("provider")
+    if not prov or merged.get("kind") == "balance":
         return None
     ts = now or now_utc()
     rtype = str(src.get("_role_type") or "reviewer")
@@ -2857,7 +2976,7 @@ def quota_source_missing_provider(
 def _merge_quota_entries(
     base: list[Any], extra: list[Any], required_sources: list[dict[str, Any]], qpol: dict[str, Any], now: dt.datetime,
 ) -> list[Any]:
-    """Merge usable subscription/plan dict entries keyed by `(provider, kind, user, name)` while preserving balance entries."""
+    """Merge usable subscription/plan dict entries keyed by `(provider, kind, user, name, _channel_id)` while preserving balance entries."""
     out = list(base)
     for ne in extra:
         if not (
@@ -2869,12 +2988,12 @@ def _merge_quota_entries(
         check_srcs = matched_srcs or [{"provider": ne["provider"], "kind": ne.get("kind") or "subscription", "user": ne.get("user")}]
         if not any(_entry_usable_for_source(s, ne, qpol, now) for s in check_srcs):
             continue
-        nkey = (ne.get("provider"), ne.get("kind"), ne.get("user"), ne.get("name"))
+        nkey = (ne.get("provider"), ne.get("kind"), ne.get("user"), ne.get("name"), ne.get("_channel_id"))
         match_idx: int | None = None
         for idx, oe in enumerate(out):
             if not (isinstance(oe, dict) and oe.get("kind") != "balance"):
                 continue
-            okey = (oe.get("provider"), oe.get("kind"), oe.get("user"), oe.get("name"))
+            okey = (oe.get("provider"), oe.get("kind"), oe.get("user"), oe.get("name"), oe.get("_channel_id"))
             if okey == nkey:
                 match_idx = idx
                 oe_usable = any(_entry_usable_for_source(s, oe, qpol, now) for s in check_srcs)
@@ -2892,111 +3011,32 @@ def _merge_quota_entries(
             out.append(ne)
     return out
 
-def _safe_quota_cmd(argv: list[str]) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
-    try:
-        return run_cmd(argv, timeout=30), None
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, str(exc)
-
-def _effective_source_meta(src: dict[str, Any], qpol: dict[str, Any]) -> tuple[str, str, str | None]:
-    prov = str(src.get("provider") or "").strip()
-    merged = {**src, **(qpol.get("provider_overrides") or {}).get(prov, {})}
-    eff_kind = str(merged.get("kind") or "subscription").strip()
-    u_raw = merged.get("user")
-    user_filter = str(u_raw).strip() if isinstance(u_raw, str) and u_raw.strip() else None
-    return prov, eff_kind, user_filter
-
-def _is_agy_subscription_source(src: dict[str, Any], qpol: dict[str, Any]) -> bool:
-    prov, eff_kind, _ = _effective_source_meta(src, qpol)
-    return prov in _AGY_QUOTA_PROVIDERS and eff_kind in ("subscription", "plan")
-
 def _strip_agy_subscription_entries(entries: list[Any]) -> list[Any]:
     return [
         e for e in entries
         if not (isinstance(e, dict) and e.get("provider") in _AGY_QUOTA_PROVIDERS and e.get("kind") != "balance")
     ]
 
-def _coerce_exc_text(val: str | bytes | None) -> str:
-    if isinstance(val, bytes):
-        return val.decode("utf-8", errors="replace")
-    return val or ""
-
-def _run_agy_usage_once() -> tuple[str | None, str | None, bool]:
-    """Run one `agy -p /usage --output-format json` probe; returns `(stdout, err, retryable)`."""
-    try:
-        r = run_cmd(_AGY_QUOTA_CMD, env=build_agy_quota_env(), stdin_text="", timeout=_AGY_QUOTA_TIMEOUT_S)
-    except OSError as exc:
-        is_enoent = isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT
-        return None, f"agy binary unavailable: {exc}" if is_enoent else str(exc), not is_enoent
-    except subprocess.TimeoutExpired as exc:
-        captured = f"{_coerce_exc_text(exc.stdout)}\n{_coerce_exc_text(exc.stderr)}"
-        if _agy_auth_error(captured):
-            return None, "agy CLI authentication required", False
-        return None, str(exc), True
-    combined_out = f"{r.stdout or ''}\n{r.stderr or ''}"
-    if r.returncode != 0:
-        if _agy_auth_error(combined_out):
-            return None, "agy CLI authentication required", False
-        detail = (r.stderr or r.stdout or "").strip()[:200]
-        return None, f"rc={r.returncode}" + (f": {detail}" if detail else ""), True
-    return r.stdout, None, True
-
-def _fetch_agy_quota_entries(pairs: list[tuple[str, str]]) -> tuple[list[dict[str, Any]] | None, str | None]:
-    raw, err, retryable = _run_agy_usage_once()
-    base_entries: list[dict[str, Any]] | None = None
-    parse_err: str | None = None
-    if raw is not None:
-        base_entries, parse_err = parse_agy_usage(raw)
-        if base_entries is not None and parse_err is None:
-            win_copy = base_entries[0]["windows"]
-            return [
-                {
-                    "provider": prov,
-                    "name": "Antigravity CLI",
-                    "kind": kind,
-                    "windows": json.loads(json.dumps(win_copy)),
-                    "_agy_global_cli": True,
-                }
-                for prov, kind in pairs
-            ], None
-        err = parse_err
-        if parse_err and _agy_auth_error(parse_err):
-            retryable = False
-    if not retryable:
-        return None, err or "agy /usage failed"
-    if _QUOTA_RETRY_SLEEP_S > 0:
-        time.sleep(_QUOTA_RETRY_SLEEP_S)
-    raw2, err2, _ = _run_agy_usage_once()
-    if raw2 is None:
-        return None, err2 or err or "agy /usage failed"
-    base2, perr2 = parse_agy_usage(raw2)
-    if base2 is None or perr2 is not None:
-        return None, perr2 or err or "agy /usage parse failed"
-    win_copy2 = base2[0]["windows"]
-    return [
-        {
-            "provider": prov,
-            "name": "Antigravity CLI",
-            "kind": kind,
-            "windows": json.loads(json.dumps(win_copy2)),
-            "_agy_global_cli": True,
-        }
-        for prov, kind in pairs
-    ], None
-
-def _fetch_magpie_quota_entries(
-    magpie_sources: list[dict[str, Any]], pol: dict[str, Any],
+def _fetch_magpie_channel(
+    magpie_sources: list[dict[str, Any]], pol: dict[str, Any], *, adapter_name: str = "magpie_json", channel_id: str = "builtin:magpie",
 ) -> tuple[list[Any] | None, str | None]:
-    r, qerr = _safe_quota_cmd(["magpie", "quota", "--json"])
-    if r is None:
-        return None, f"magpie quota failed: {qerr}"
-    if r.returncode != 0:
-        return None, f"magpie quota failed (rc={r.returncode}): {r.stderr.strip()}"
-    entries, err = parse_magpie_quota(r.stdout)
-    if err or entries is None:
+    ad = quota.get_parser_adapter(adapter_name)
+    if ad is None:
+        return None, f"Unknown quota parser adapter {adapter_name!r}"
+    targets = tuple(dict.fromkeys(
+        (str(m.get("provider") or ""), str(m.get("kind") or "subscription"))
+        for s in magpie_sources for m, e in [quota.effective_source_config(s, pol)] if not e and m.get("provider")
+    ))
+    ctx = quota.QuotaParseContext(requested_targets=targets)
+    t1 = CliQuotaTransport(["magpie", "quota", "--json"], timeout_s=30.0, binary_label="magpie")
+    res1 = t1.fetch()
+    if res1.payload is None or res1.error is not None:
+        return None, f"magpie quota failed: {res1.error}"
+    raw_entries, err = ad.parse(res1.payload, ctx)
+    if err or raw_entries is None:
         return None, err
-    entries = _strip_agy_subscription_entries(entries)
-    if not magpie_sources:
+    entries = _stamp_channel_entries(_strip_agy_subscription_entries(raw_entries), channel_id)
+    if not magpie_sources or adapter_name != "magpie_json":
         return entries, None
     now = now_utc()
     missing_srcs = [s for s in magpie_sources if quota_source_missing_provider(s, entries, pol, now)]
@@ -3005,133 +3045,187 @@ def _fetch_magpie_quota_entries(
         return entries, None
     if _QUOTA_RETRY_SLEEP_S > 0:
         time.sleep(_QUOTA_RETRY_SLEEP_S)
-    r2, _ = _safe_quota_cmd(["magpie", "quota", "--json"])
+    res2 = t1.fetch()
     now = now_utc()
-    if r2 is not None and r2.returncode == 0:
-        retry_entries, err2 = parse_magpie_quota(r2.stdout)
+    if res2.payload is not None and res2.error is None:
+        retry_entries, err2 = ad.parse(res2.payload, ctx)
         if not err2 and retry_entries is not None:
-            entries = _merge_quota_entries(entries, _strip_agy_subscription_entries(retry_entries), magpie_sources, pol, now)
+            stamped2 = _stamp_channel_entries(_strip_agy_subscription_entries(retry_entries), channel_id)
+            entries = _merge_quota_entries(entries, stamped2, magpie_sources, pol, now)
     missing_srcs = [s for s in magpie_sources if quota_source_missing_provider(s, entries, pol, now)]
     missing_provs = list(dict.fromkeys(str(s["provider"]) for s in missing_srcs if s.get("provider")))
     if missing_provs:
-        r3, _ = _safe_quota_cmd(["magpie", "quota", *missing_provs, "--json"])
+        t3 = CliQuotaTransport(["magpie", "quota", *missing_provs, "--json"], timeout_s=30.0, binary_label="magpie")
+        res3 = t3.fetch()
         now = now_utc()
-        if r3 is not None and r3.returncode == 0:
-            targeted_entries, err3 = parse_magpie_quota(r3.stdout)
+        if res3.payload is not None and res3.error is None:
+            targeted_entries, err3 = ad.parse(res3.payload, ctx)
             if not err3 and targeted_entries is not None:
-                entries = _merge_quota_entries(entries, _strip_agy_subscription_entries(targeted_entries), magpie_sources, pol, now)
+                stamped3 = _stamp_channel_entries(_strip_agy_subscription_entries(targeted_entries), channel_id)
+                entries = _merge_quota_entries(entries, stamped3, magpie_sources, pol, now)
     return entries, None
+
+def _source_error_entries(
+    srcs: list[dict[str, Any]], pol: dict[str, Any], channel_id: str, error_msg: str,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for s in srcs:
+        merged, _ = quota.effective_source_config(s, pol)
+        prov = str(merged.get("provider") or s.get("provider") or "").strip()
+        eff_kind = str(merged.get("kind") or s.get("kind") or "subscription").strip()
+        user_val = merged.get("user") if isinstance(merged.get("user"), str) else None
+        if not prov or (prov, eff_kind, user_val) in seen:
+            continue
+        seen.add((prov, eff_kind, user_val))
+        out.append({
+            "provider": prov,
+            "kind": eff_kind,
+            **({"user": user_val} if user_val else {}),
+            "_channel_id": channel_id,
+            "error": error_msg,
+        })
+    return out
 
 def fetch_quota(
     required_sources: list[dict[str, Any]] | None = None, qpol: dict[str, Any] | None = None,
 ) -> tuple[list[Any] | None, str | None]:
-    if qfile := os.environ.get("DEV_LOOP_QUOTA_FILE"):
-        p = Path(qfile)
-        return parse_magpie_quota(p.read_text(encoding="utf-8")) if p.exists() else (None, f"Missing {p}")
-    pol = qpol or {}
+    pol = qpol if isinstance(qpol, dict) else {}
     req = list(required_sources or [])
-    agy_srcs = [s for s in req if _is_agy_subscription_source(s, pol)]
-    magpie_srcs = [s for s in req if not _is_agy_subscription_source(s, pol)]
-    need_magpie = bool(magpie_srcs) or not req
-    need_agy = bool(agy_srcs)
+    if qfile := os.environ.get("DEV_LOOP_QUOTA_FILE"):
+        adapter_name = (os.environ.get("DEV_LOOP_QUOTA_ADAPTER") or "magpie_json").strip() or "magpie_json"
+        ad = quota.get_parser_adapter(adapter_name)
+        if ad is None:
+            return None, f"Unknown quota parser adapter {adapter_name!r}"
+        targets = tuple(dict.fromkeys(
+            (str(m.get("provider") or ""), str(m.get("kind") or "subscription"))
+            for s in req for m, e in [quota.effective_source_config(s, pol)] if not e and m.get("provider")
+        ))
+        f_res = FileQuotaTransport(Path(qfile)).fetch()
+        if f_res.payload is None or f_res.error is not None:
+            return None, f_res.error
+        return ad.parse(f_res.payload, quota.QuotaParseContext(requested_targets=targets))
 
-    magpie_entries: list[Any] | None = None
-    magpie_err: str | None = None
-    if need_magpie:
-        magpie_entries, magpie_err = _fetch_magpie_quota_entries(magpie_srcs, pol)
-        if not need_agy:
-            return magpie_entries, magpie_err
+    if not req:
+        return _fetch_magpie_channel([], pol)
 
-    unscoped_pairs: list[tuple[str, str]] = []
-    scoped_err_entries: list[dict[str, Any]] = []
-    seen_scoped: set[tuple[str, str, str | None, bool]] = set()
-    for s in agy_srcs:
-        prov, eff_kind, user_filter = _effective_source_meta(s, pol)
-        multi = bool(s.get("_multi_instance"))
-        if user_filter or multi:
-            skey = (prov, eff_kind, user_filter, multi)
-            if skey not in seen_scoped:
-                seen_scoped.add(skey)
-                why = (
-                    f"agy /usage cannot verify user {user_filter!r}; omit user filter or set DEV_LOOP_QUOTA_FILE"
-                    if user_filter
-                    else "agy /usage reads a single global CLI login and cannot distinguish multiple instances"
-                )
-                scoped_err_entries.append({
-                    "provider": prov,
-                    "kind": eff_kind,
-                    **({"user": user_filter} if user_filter else {}),
-                    "error": why,
-                })
-        elif (prov, eff_kind) not in unscoped_pairs:
-            unscoped_pairs.append((prov, eff_kind))
-
-    agy_ok_entries: list[dict[str, Any]] | None = None
-    agy_err: str | None = None
-    if unscoped_pairs:
-        agy_ok_entries, agy_err = _fetch_agy_quota_entries(unscoped_pairs)
-
-    if not need_magpie:
-        if agy_ok_entries is None and unscoped_pairs and not scoped_err_entries:
-            return None, f"agy /usage failed: {agy_err}"
-        out_only_agy: list[Any] = list(agy_ok_entries or [])
-        if agy_ok_entries is None and unscoped_pairs:
-            out_only_agy.extend({"provider": p, "kind": k, "error": f"agy /usage failed: {agy_err}"} for p, k in unscoped_pairs)
-        out_only_agy.extend(scoped_err_entries)
-        return out_only_agy, None
-
-    if magpie_entries is None and agy_ok_entries is None and not scoped_err_entries:
-        return None, f"{magpie_err}; agy /usage failed: {agy_err}"
+    # Group required sources by deterministic channel_id so identical (transport, adapter) channels coalesce.
+    grouped: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    for s in req:
+        ch = quota.normalize_source_channel(s, pol)
+        cid = ch["channel_id"]
+        if cid not in grouped:
+            grouped[cid] = (ch, [s])
+        else:
+            grouped[cid][1].append(s)
 
     combined: list[Any] = []
-    if magpie_entries is not None:
-        combined.extend(magpie_entries)
-    else:
-        seen_mp: set[tuple[str, str, str | None]] = set()
-        for s in magpie_srcs:
-            prov, eff_kind, user_filter = _effective_source_meta(s, pol)
-            if not prov or (prov, eff_kind, user_filter) in seen_mp:
-                continue
-            seen_mp.add((prov, eff_kind, user_filter))
-            combined.append({
-                "provider": prov,
-                "kind": eff_kind,
-                **({"user": user_filter} if user_filter else {}),
-                "error": magpie_err or "magpie quota failed",
-            })
-    if agy_ok_entries is not None:
-        combined.extend(agy_ok_entries)
-    elif unscoped_pairs:
-        combined.extend({"provider": p, "kind": k, "error": f"agy /usage failed: {agy_err}"} for p, k in unscoped_pairs)
-    combined.extend(scoped_err_entries)
+    backend_errors: list[str] = []
+    any_channel_succeeded = False
+    has_scoped_or_config_err = False
+
+    for cid, (ch, srcs) in grouped.items():
+        mode = ch["mode"]
+        if mode == "invalid":
+            has_scoped_or_config_err = True
+            combined.extend(_source_error_entries(srcs, pol, cid, str(ch["error"] or "Invalid quota channel")))
+            continue
+
+        if mode == "builtin_magpie":
+            m_entries, m_err = _fetch_magpie_channel(srcs, pol, adapter_name=str(ch["adapter"]), channel_id=cid)
+            if m_entries is not None and m_err is None:
+                any_channel_succeeded = True
+                combined.extend(m_entries)
+            else:
+                msg = m_err or "magpie quota failed"
+                backend_errors.append(msg)
+                combined.extend(_source_error_entries(srcs, pol, cid, msg))
+            continue
+
+        if mode == "builtin_agy":
+            unscoped_srcs: list[dict[str, Any]] = []
+            scoped_errs: list[dict[str, Any]] = []
+            for s in srcs:
+                merged, _ = quota.effective_source_config(s, pol)
+                u_val = merged.get("user") if isinstance(merged.get("user"), str) else None
+                if u_val or s.get("_multi_instance"):
+                    has_scoped_or_config_err = True
+                    why = (
+                        f"agy /usage cannot verify user {u_val!r}; omit user filter or set DEV_LOOP_QUOTA_FILE"
+                        if u_val
+                        else "agy /usage reads a single global CLI login and cannot distinguish multiple instances"
+                    )
+                    scoped_errs.extend(_source_error_entries([s], pol, cid, why))
+                else:
+                    unscoped_srcs.append(s)
+            if unscoped_srcs:
+                ad = quota.get_parser_adapter(str(ch["adapter"]))
+                assert ad is not None
+                targets = tuple(dict.fromkeys(
+                    (str(m["provider"]), str(m["kind"]))
+                    for s in unscoped_srcs for m, _ in [quota.effective_source_config(s, pol)]
+                ))
+                t_agy = CliQuotaTransport(
+                    _AGY_QUOTA_CMD,
+                    timeout_s=float(_AGY_QUOTA_TIMEOUT_S),
+                    env_fn=build_agy_quota_env,
+                    stdin_text="",
+                    auth_error_detector=quota.is_agy_auth_error,
+                    auth_error_message="agy CLI authentication required",
+                    binary_label="agy",
+                )
+                ctx = quota.QuotaParseContext(
+                    provider=targets[0][0], kind=targets[0][1], requested_targets=targets,
+                )
+                a_entries, a_err = execute_quota_channel(t_agy, ad, ctx, channel_id=cid, retry_once=True)
+                if a_entries is not None and a_err is None:
+                    any_channel_succeeded = True
+                    combined.extend(a_entries)
+                else:
+                    msg = f"agy /usage failed: {a_err}"
+                    backend_errors.append(msg)
+                    combined.extend(_source_error_entries(unscoped_srcs, pol, cid, msg))
+            combined.extend(scoped_errs)
+            continue
+
+        # Custom transport + adapter channel
+        ad = quota.get_parser_adapter(str(ch["adapter"]))
+        assert ad is not None
+        targets_custom = tuple(dict.fromkeys(
+            (str(m["provider"]), str(m["kind"]))
+            for s in srcs for m, e in [quota.effective_source_config(s, pol)] if not e and m.get("provider")
+        ))
+        first_p, first_k = targets_custom[0] if targets_custom else ("", "subscription")
+        ctx_c = quota.QuotaParseContext(provider=first_p, kind=first_k, requested_targets=targets_custom)
+        t_custom = _build_custom_transport(ch["transport"])
+        c_entries, c_err = execute_quota_channel(t_custom, ad, ctx_c, channel_id=cid, retry_once=True)
+        if c_entries is not None and c_err is None:
+            any_channel_succeeded = True
+            combined.extend(c_entries)
+        else:
+            msg = c_err or "custom quota channel failed"
+            backend_errors.append(msg)
+            combined.extend(_source_error_entries(srcs, pol, cid, msg))
+
+    if not any_channel_succeeded and not has_scoped_or_config_err and backend_errors:
+        return None, "; ".join(backend_errors)
     return combined, None
 
-_BAL_PRE = re.compile(r"^([\$¥€£])\s*(-?\d+(?:\.\d+)?)([kKmM])?")
-_BAL_SUF = re.compile(r"^(-?\d+(?:\.\d+)?)([kKmM])?\s*(credits?|点|USD|CNY)\b", re.I)
-
-def parse_balance(raw: Any) -> tuple[float | None, str | None]:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return float(raw), "default"
-    if not isinstance(raw, str) or not raw.strip():
-        return None, None
-    t = raw.strip()
-    if m := _BAL_PRE.match(t):
-        sym, num, suf = m.groups()
-        cur = {"$": "USD", "¥": "CNY", "€": "EUR", "£": "GBP"}.get(sym, "default")
-    elif m := _BAL_SUF.match(t):
-        num, suf, unit = m.groups()
-        cur = unit.upper() if unit.lower() in ("usd", "cny") else "credits"
-    else:
-        return None, None
-    mul = 1_000.0 if suf in ("k", "K") else 1_000_000.0 if suf in ("m", "M") else 1.0
-    return float(num) * mul, cur
-
 def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: str, policy: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
-    prov = src["provider"]
-    merged = {**src, **policy.get("provider_overrides", {}).get(prov, {})}
+    ch = quota.normalize_source_channel(src, policy)
+    prov = ch["provider"] or str(src.get("provider") or "")
+    if ch["error"] is not None:
+        return {"state": "HALT", "provider": prov, "reason": "INVALID_QUOTA_CHANNEL", "details": [ch["error"]]}
+    merged, _ = quota.effective_source_config(src, policy)
     exp_kind, pool_filter, user_filter = merged.get("kind"), merged.get("pool"), merged.get("user")
+    exp_cid = ch["channel_id"]
     entries = [e for e in raw_entries if isinstance(e, dict)]
-    matching = [e for e in entries if e.get("provider") == prov and (not user_filter or e.get("user") == user_filter)]
+    matching = [
+        e for e in entries
+        if e.get("provider") == prov
+        and e.get("_channel_id") in (None, exp_cid)
+        and (not user_filter or e.get("user") == user_filter)
+    ]
     if exp_kind:
         allowed_kinds = {"subscription", "plan"} if exp_kind == "subscription" else {exp_kind}
         matching = [e for e in matching if e.get("kind") in allowed_kinds]
@@ -3140,11 +3234,24 @@ def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: st
             return {"state": "OK", "provider": prov, "warnings": ["unmetered_allowed"]}
         return {"state": "HALT", "provider": prov, "reason": "PROVIDER_NOT_FOUND"}
 
+    def _live_identity_err(lbl: str, e: dict[str, Any]) -> str | None:
+        if e.get("_channel_id") is None:
+            return None
+        is_singleton = bool(e.get("singleton_login") or e.get("_agy_global_cli") or ch["singleton_login"])
+        if is_singleton and (user_filter or src.get("_multi_instance")):
+            return f"{lbl}: singleton CLI login cannot verify per-user filter or distinguish multiple instances"
+        if src.get("_shared_multi_channel") and not user_filter:
+            return f"{lbl}: shared quota channel cannot distinguish multiple instances without per-user filter"
+        return None
+
     kind = exp_kind or matching[0].get("kind") or "subscription"
     if kind == "balance":
         floors, ready, low, errs = policy.get("balance_floors", {}), 0, [], []
         for idx, e in enumerate(matching):
             lbl = f"{prov}#{idx}"
+            if id_err := _live_identity_err(lbl, e):
+                errs.append(id_err)
+                continue
             if e.get("error"):
                 errs.append(f"{lbl}: {e['error']}")
                 continue
@@ -3174,8 +3281,11 @@ def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: st
 
     for idx, e in enumerate(matching):
         lbl = f"{prov}#{idx}"
-        if src.get("_multi_instance") and e.get("_agy_global_cli"):
-            errs.append(f"{lbl}: agy /usage reads a single global CLI login and cannot distinguish multiple instances")
+        if id_err := _live_identity_err(lbl, e):
+            errs.append(id_err)
+            continue
+        if src.get("_multi_instance") and (e.get("singleton_login") or e.get("_agy_global_cli")):
+            errs.append(f"{lbl}: singleton CLI login cannot distinguish multiple instances")
             continue
         if e.get("error") or not isinstance(e.get("windows"), list):
             errs.append(f"{lbl}: {e.get('error') or 'windows not a list'}")
@@ -3197,7 +3307,7 @@ def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: st
                 continue
             seen_coded += 1
             rem = w.get("remaining")
-            if isinstance(rem, bool) or not isinstance(rem, (int, float)):
+            if isinstance(rem, bool) or not isinstance(rem, (int, float)) or not math.isfinite(float(rem)):
                 local_errs.append(f"{lbl}/{wn}: bad remaining={rem!r}")
                 continue
             low_n = wn.lower()
@@ -3247,15 +3357,12 @@ def eval_slot_quota(
         return {"state": "HALT", "reason": "UNKNOWN_OR_UNCONFIGURED_SLOT", "warnings": []}
     insts = slot.get("instances")
     if isinstance(insts, list) and insts:
-        multi = len(insts) > 1
         warnings: list[str] = []
         waits: list[dt.datetime] = []
         inst_halts: list[dict[str, Any]] = []
         chosen_id: str | None = None
-        for inst in insts:
-            iid = str(inst.get("providerInstanceId") or "").strip()
-            srcs = inst.get("quota_sources") or []
-            res = [eval_quota_source({**src, **({"_multi_instance": True} if multi else {})}, entries, slot["role_type"], policy, now) for src in srcs]
+        for iid, srcs in _annotate_instance_sources(insts, slot["role_type"], policy):
+            res = [eval_quota_source(src, entries, slot["role_type"], policy, now) for src in srcs]
             for r in res:
                 warnings.extend(r.get("warnings") or [])
             if any(r["state"] == "OK" for r in res):
@@ -3301,7 +3408,7 @@ def select_task_roster(
         return primary, {"mode": "primary", "reason": "fallback_disabled"}
     probe_fams = list(dict.fromkeys([*default_fams, *([imp_fam] if imp_fam in cfg.get("families", {}) else [])]))
     probe_slots = [make_slot(f, cfg, "reviewer_probe", use_high=(risk == "high")) for f in probe_fams]
-    entries, err = fetch_quota(collect_slot_sources(probe_slots), qpol)
+    entries, err = fetch_quota(collect_slot_sources(probe_slots, qpol), qpol)
     if err or entries is None:
         return primary, {"mode": "primary", "reason": "quota_fetch_error_deferred"}
     now = now_utc()
@@ -3359,7 +3466,7 @@ def select_task_roster(
 
 def eval_quota_gate(state: dict[str, Any], needed_slots: list[str]) -> dict[str, Any]:
     slot_objs = [state["roles"].get(sname) for sname in dict.fromkeys(needed_slots)]
-    entries, err = fetch_quota(collect_slot_sources(slot_objs), state["quota_policy"])
+    entries, err = fetch_quota(collect_slot_sources(slot_objs, state["quota_policy"]), state["quota_policy"])
     if err or entries is None:
         return {"decision": "HALT", "reason": "QUOTA_FETCH_FAILED", "detail": err}
     now, policy, roles = now_utc(), state["quota_policy"], state["roles"]
