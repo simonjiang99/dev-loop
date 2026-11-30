@@ -197,10 +197,27 @@ class GateFrictionTests(_V4Harness):
         fake_state = {"quota_policy": cfg["quota_policy"], "roles": roles, "pause": {"last_slot_resets": {}}}
         balance_only = json.dumps([{"provider": "openrouter", "kind": "balance", "balance": "$25.00"}])
         full_subs = make_quota_json()
+        agy_usage_ok = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.8, "reset_time": "2099-01-01T00:00:00Z"},
+                            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.8, "reset_time": "2099-01-01T00:00:00Z"},
+                        ],
+                    }],
+                },
+            },
+        })
         calls: list[list[str]] = []
 
         def fake_run_cmd(argv, *args, **kwargs):
             calls.append(list(argv))
+            if argv[0] == "agy":
+                return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
             # First two plain `magpie quota --json` calls drop subscriptions; provider-targeted call returns them.
             if argv == ["magpie", "quota", "--json"]:
                 return subprocess.CompletedProcess(argv, 0, balance_only, "")
@@ -214,10 +231,14 @@ class GateFrictionTests(_V4Harness):
             loop._QUOTA_RETRY_SLEEP_S = 0.0
             gate = loop.eval_quota_gate(fake_state, ["reviewer_1", "reviewer_2", "orchestrator"])
             self.assertEqual(gate["decision"], "PASS")
-            self.assertGreaterEqual(len(calls), 3)
-            self.assertEqual(calls[0], ["magpie", "quota", "--json"])
-            self.assertEqual(calls[1], ["magpie", "quota", "--json"])
-            self.assertTrue({"codex", "claude", "agy-cli"} <= set(calls[2]))
+            magpie_calls = [c for c in calls if c[0] == "magpie"]
+            agy_calls = [c for c in calls if c[0] == "agy"]
+            self.assertEqual(len(magpie_calls), 3)
+            self.assertEqual(magpie_calls[0], ["magpie", "quota", "--json"])
+            self.assertEqual(magpie_calls[1], ["magpie", "quota", "--json"])
+            self.assertTrue({"codex", "claude"} <= set(magpie_calls[2]))
+            self.assertNotIn("agy-cli", magpie_calls[2])
+            self.assertEqual(agy_calls, [["agy", "-p", "/usage", "--output-format", "json"]])
         finally:
             loop.run_cmd = orig_run
             if orig_sleep is not None:

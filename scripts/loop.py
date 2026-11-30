@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import difflib
+import errno
 import fcntl
 import fnmatch
 import functools
@@ -16,6 +17,7 @@ import glob
 import hashlib
 import itertools
 import json
+import math
 import os
 import posixpath
 import re
@@ -86,12 +88,15 @@ def now_utc() -> dt.datetime:
 def iso_now() -> str:
     return now_utc().astimezone().isoformat(timespec="seconds")
 
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)")
+
 def parse_iso(value: str | None) -> dt.datetime | None:
     if not value or not isinstance(value, str):
         return None
     s = value.strip()
-    if s.endswith("Z"):
+    if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
+    s = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s)
     try:
         p = dt.datetime.fromisoformat(s)
         return p if p.tzinfo else p.replace(tzinfo=dt.timezone.utc)
@@ -2642,6 +2647,158 @@ def parse_magpie_quota(raw: str) -> tuple[list[Any] | None, str | None]:
     return None, "Could not locate JSON array in magpie quota output"
 
 _QUOTA_RETRY_SLEEP_S = 0.5
+_AGY_QUOTA_PROVIDERS = frozenset({"agy-cli", "agy"})
+_AGY_QUOTA_CMD = ["agy", "-p", "/usage", "--output-format", "json"]
+_AGY_QUOTA_TIMEOUT_S = 20
+_AGY_SYNTHETIC_SSH = "127.0.0.1 0 127.0.0.1 0"
+_AGY_UNSET_ENV = (
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_PROJECT_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_LS_VERSION",
+)
+
+def build_agy_quota_env() -> dict[str, str | None]:
+    env: dict[str, str | None] = {k: None for k in _AGY_UNSET_ENV}
+    env.update({k: None for k in os.environ if k.startswith(("ANTIGRAVITY_", "AGY_ACP_"))})
+    env["BROWSER"] = "true"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    if os.environ.get("SSH_CONNECTION", "").strip() == _AGY_SYNTHETIC_SSH:
+        env["SSH_CONNECTION"] = None
+    return env
+
+def _agy_auth_error(text: str) -> bool:
+    low = text.lower()
+    return "authentication required" in low or "not logged into antigravity" in low
+
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"(?m)^\{", raw):
+        try:
+            obj, _ = dec.raw_decode(raw, m.start())
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+def parse_agy_usage(
+    raw: str, *, provider: str = "agy-cli", kind: str = "subscription",
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "Empty agy /usage output"
+    obj = _extract_json_object(raw)
+    if obj is None:
+        if _agy_auth_error(raw):
+            return None, "agy CLI authentication required"
+        low = raw.lower()
+        if "weekly limit remaining" in low or "five hour limit remaining" in low:
+            return None, "Unsupported non-JSON agy /usage output (ambiguous timezone); expected --output-format json"
+        return None, "Could not locate JSON object in agy /usage output"
+    status = obj.get("status")
+    if status is not None and status != "SUCCESS":
+        detail = str(obj.get("error") or obj.get("response") or "").strip()[:200]
+        return None, f"agy /usage returned status={status!r}" + (f": {detail}" if detail else "")
+    cmd = obj.get("command")
+    data = cmd.get("data") if isinstance(cmd, dict) and cmd.get("name") == "usage" else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        if _agy_auth_error(f"{obj.get('response') or ''} {obj.get('error') or ''}"):
+            return None, "agy CLI authentication required"
+        return None, "Missing command.data.groups in agy /usage output"
+
+    tsv_pct: dict[tuple[str, str], float] = {}
+    resp_text = obj.get("response")
+    if isinstance(resp_text, str):
+        for line in resp_text.splitlines():
+            cols = [c.strip() for c in line.split("\t")]
+            if len(cols) >= 3 and cols[0] and cols[1] and cols[2].endswith("%"):
+                try:
+                    pval = float(cols[2][:-1].strip())
+                except ValueError:
+                    return None, f"Invalid TSV percentage {cols[2]!r} in agy /usage response"
+                if not math.isfinite(pval):
+                    return None, f"Non-finite TSV percentage {cols[2]!r} in agy /usage response"
+                tsv_pct[(cols[0], cols[1])] = pval
+
+    windows: list[dict[str, Any]] = []
+    seen_pools: set[str] = set()
+    for grp in groups:
+        if not isinstance(grp, dict):
+            return None, "Non-object group in agy /usage output"
+        gname = str(grp.get("name") or "").strip()
+        buckets = grp.get("buckets")
+        if not gname or not isinstance(buckets, list) or not buckets:
+            return None, f"agy /usage group {gname!r} has no buckets"
+        is_gemini_grp = gname.lower() in ("gemini", "gemini models") or all(
+            isinstance(b, dict) and str(b.get("id") or "").strip().lower().startswith("gemini-") for b in buckets
+        )
+        pool = "Gemini" if is_gemini_grp else gname
+        seen_pools.add(pool)
+        group_wtypes: set[str] = set()
+        for b in buckets:
+            if not isinstance(b, dict):
+                return None, f"agy /usage group {gname!r} has non-object bucket"
+            bname = str(b.get("name") or "").strip()
+            wraw = str(b.get("window") or "").strip().lower()
+            bid = str(b.get("id") or "").strip().lower()
+            low_bname = bname.lower()
+            if wraw in ("5h", "5_hour", "5-hour") or "5 hour" in low_bname or "five hour" in low_bname or bid.endswith("-5h"):
+                w_name, w_kind = "5 hours", "5h"
+            elif wraw in ("weekly", "7d", "7_day", "7-day") or "week" in low_bname or "7 day" in low_bname or bid.endswith("-weekly"):
+                w_name, w_kind = "7 days", "7d"
+            else:
+                return None, f"agy /usage group {gname!r} has unrecognized window {wraw or bname!r}"
+            if w_kind in group_wtypes:
+                return None, f"agy /usage group {gname!r} has duplicate {w_kind} bucket"
+            group_wtypes.add(w_kind)
+            w_entry: dict[str, Any] = {"name": w_name, "pool": pool}
+            if b.get("unlimited") is True:
+                w_entry["unlimited"] = True
+            else:
+                if "remaining_fraction" in b and b["remaining_fraction"] is not None:
+                    rf = b["remaining_fraction"]
+                    if isinstance(rf, bool) or not isinstance(rf, (int, float)) or not math.isfinite(float(rf)) or not (0.0 <= float(rf) <= 1.0):
+                        return None, f"agy /usage {gname}/{bname}: invalid remaining_fraction={rf!r}"
+                    rem = float(rf) * 100.0
+                else:
+                    if not (bname and (wraw or bid)):
+                        return None, f"agy /usage {gname}: missing remaining_fraction on untyped bucket"
+                    tpct = tsv_pct.get((gname, bname))
+                    if tpct is not None and tpct > 0.0:
+                        return None, f"agy /usage {gname}/{bname}: missing remaining_fraction conflicts with TSV {tpct}%"
+                    rem = 0.0
+                w_entry["remaining"] = rem
+                w_entry["used"] = max(0.0, 100.0 - rem)
+                rt = b.get("reset_time")
+                if rt is not None and rt != "":
+                    if not isinstance(rt, str):
+                        return None, f"agy /usage {gname}/{bname}: non-string reset_time={rt!r}"
+                    pdt = parse_iso(rt)
+                    if pdt is None:
+                        return None, f"agy /usage {gname}/{bname}: invalid reset_time={rt!r}"
+                    if pdt.year > 1970:
+                        w_entry["resetsAt"] = pdt.isoformat()
+            windows.append(w_entry)
+        if group_wtypes != {"5h", "7d"}:
+            return None, f"agy /usage group {gname!r} missing required window(s): got {sorted(group_wtypes)}"
+    if "Gemini" not in seen_pools:
+        return None, "agy /usage output missing Gemini pool"
+    return [{"provider": provider, "name": "Antigravity CLI", "kind": kind, "windows": windows, "_agy_global_cli": True}], None
 
 def collect_slot_sources(slots: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
@@ -2651,9 +2808,13 @@ def collect_slot_sources(slots: list[dict[str, Any] | None]) -> list[dict[str, A
         rtype = str(slot.get("role_type") or "reviewer")
         insts = slot.get("instances")
         if isinstance(insts, list) and insts:
+            multi = len(insts) > 1
             for inst in insts:
                 if isinstance(inst, dict):
-                    out.extend({**s, "_role_type": rtype} for s in (inst.get("quota_sources") or []) if isinstance(s, dict))
+                    out.extend(
+                        {**s, "_role_type": rtype, **({"_multi_instance": True} if multi else {})}
+                        for s in (inst.get("quota_sources") or []) if isinstance(s, dict)
+                    )
         else:
             out.extend({**s, "_role_type": rtype} for s in (slot.get("quota_sources") or []) if isinstance(s, dict))
     return out
@@ -2737,23 +2898,108 @@ def _safe_quota_cmd(argv: list[str]) -> tuple[subprocess.CompletedProcess[str] |
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
 
-def fetch_quota(
-    required_sources: list[dict[str, Any]] | None = None, qpol: dict[str, Any] | None = None,
+def _effective_source_meta(src: dict[str, Any], qpol: dict[str, Any]) -> tuple[str, str, str | None]:
+    prov = str(src.get("provider") or "").strip()
+    merged = {**src, **(qpol.get("provider_overrides") or {}).get(prov, {})}
+    eff_kind = str(merged.get("kind") or "subscription").strip()
+    u_raw = merged.get("user")
+    user_filter = str(u_raw).strip() if isinstance(u_raw, str) and u_raw.strip() else None
+    return prov, eff_kind, user_filter
+
+def _is_agy_subscription_source(src: dict[str, Any], qpol: dict[str, Any]) -> bool:
+    prov, eff_kind, _ = _effective_source_meta(src, qpol)
+    return prov in _AGY_QUOTA_PROVIDERS and eff_kind in ("subscription", "plan")
+
+def _strip_agy_subscription_entries(entries: list[Any]) -> list[Any]:
+    return [
+        e for e in entries
+        if not (isinstance(e, dict) and e.get("provider") in _AGY_QUOTA_PROVIDERS and e.get("kind") != "balance")
+    ]
+
+def _coerce_exc_text(val: str | bytes | None) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val or ""
+
+def _run_agy_usage_once() -> tuple[str | None, str | None, bool]:
+    """Run one `agy -p /usage --output-format json` probe; returns `(stdout, err, retryable)`."""
+    try:
+        r = run_cmd(_AGY_QUOTA_CMD, env=build_agy_quota_env(), stdin_text="", timeout=_AGY_QUOTA_TIMEOUT_S)
+    except OSError as exc:
+        is_enoent = isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT
+        return None, f"agy binary unavailable: {exc}" if is_enoent else str(exc), not is_enoent
+    except subprocess.TimeoutExpired as exc:
+        captured = f"{_coerce_exc_text(exc.stdout)}\n{_coerce_exc_text(exc.stderr)}"
+        if _agy_auth_error(captured):
+            return None, "agy CLI authentication required", False
+        return None, str(exc), True
+    combined_out = f"{r.stdout or ''}\n{r.stderr or ''}"
+    if r.returncode != 0:
+        if _agy_auth_error(combined_out):
+            return None, "agy CLI authentication required", False
+        detail = (r.stderr or r.stdout or "").strip()[:200]
+        return None, f"rc={r.returncode}" + (f": {detail}" if detail else ""), True
+    return r.stdout, None, True
+
+def _fetch_agy_quota_entries(pairs: list[tuple[str, str]]) -> tuple[list[dict[str, Any]] | None, str | None]:
+    raw, err, retryable = _run_agy_usage_once()
+    base_entries: list[dict[str, Any]] | None = None
+    parse_err: str | None = None
+    if raw is not None:
+        base_entries, parse_err = parse_agy_usage(raw)
+        if base_entries is not None and parse_err is None:
+            win_copy = base_entries[0]["windows"]
+            return [
+                {
+                    "provider": prov,
+                    "name": "Antigravity CLI",
+                    "kind": kind,
+                    "windows": json.loads(json.dumps(win_copy)),
+                    "_agy_global_cli": True,
+                }
+                for prov, kind in pairs
+            ], None
+        err = parse_err
+        if parse_err and _agy_auth_error(parse_err):
+            retryable = False
+    if not retryable:
+        return None, err or "agy /usage failed"
+    if _QUOTA_RETRY_SLEEP_S > 0:
+        time.sleep(_QUOTA_RETRY_SLEEP_S)
+    raw2, err2, _ = _run_agy_usage_once()
+    if raw2 is None:
+        return None, err2 or err or "agy /usage failed"
+    base2, perr2 = parse_agy_usage(raw2)
+    if base2 is None or perr2 is not None:
+        return None, perr2 or err or "agy /usage parse failed"
+    win_copy2 = base2[0]["windows"]
+    return [
+        {
+            "provider": prov,
+            "name": "Antigravity CLI",
+            "kind": kind,
+            "windows": json.loads(json.dumps(win_copy2)),
+            "_agy_global_cli": True,
+        }
+        for prov, kind in pairs
+    ], None
+
+def _fetch_magpie_quota_entries(
+    magpie_sources: list[dict[str, Any]], pol: dict[str, Any],
 ) -> tuple[list[Any] | None, str | None]:
-    if qfile := os.environ.get("DEV_LOOP_QUOTA_FILE"):
-        p = Path(qfile)
-        return parse_magpie_quota(p.read_text(encoding="utf-8")) if p.exists() else (None, f"Missing {p}")
     r, qerr = _safe_quota_cmd(["magpie", "quota", "--json"])
     if r is None:
         return None, f"magpie quota failed: {qerr}"
     if r.returncode != 0:
         return None, f"magpie quota failed (rc={r.returncode}): {r.stderr.strip()}"
     entries, err = parse_magpie_quota(r.stdout)
-    if err or entries is None or not required_sources:
-        return entries, err
-    pol = qpol or {}
+    if err or entries is None:
+        return None, err
+    entries = _strip_agy_subscription_entries(entries)
+    if not magpie_sources:
+        return entries, None
     now = now_utc()
-    missing_srcs = [s for s in required_sources if quota_source_missing_provider(s, entries, pol, now)]
+    missing_srcs = [s for s in magpie_sources if quota_source_missing_provider(s, entries, pol, now)]
     missing_provs = list(dict.fromkeys(str(s["provider"]) for s in missing_srcs if s.get("provider")))
     if not missing_provs:
         return entries, None
@@ -2764,8 +3010,8 @@ def fetch_quota(
     if r2 is not None and r2.returncode == 0:
         retry_entries, err2 = parse_magpie_quota(r2.stdout)
         if not err2 and retry_entries is not None:
-            entries = _merge_quota_entries(entries, retry_entries, required_sources, pol, now)
-    missing_srcs = [s for s in required_sources if quota_source_missing_provider(s, entries, pol, now)]
+            entries = _merge_quota_entries(entries, _strip_agy_subscription_entries(retry_entries), magpie_sources, pol, now)
+    missing_srcs = [s for s in magpie_sources if quota_source_missing_provider(s, entries, pol, now)]
     missing_provs = list(dict.fromkeys(str(s["provider"]) for s in missing_srcs if s.get("provider")))
     if missing_provs:
         r3, _ = _safe_quota_cmd(["magpie", "quota", *missing_provs, "--json"])
@@ -2773,8 +3019,92 @@ def fetch_quota(
         if r3 is not None and r3.returncode == 0:
             targeted_entries, err3 = parse_magpie_quota(r3.stdout)
             if not err3 and targeted_entries is not None:
-                entries = _merge_quota_entries(entries, targeted_entries, required_sources, pol, now)
+                entries = _merge_quota_entries(entries, _strip_agy_subscription_entries(targeted_entries), magpie_sources, pol, now)
     return entries, None
+
+def fetch_quota(
+    required_sources: list[dict[str, Any]] | None = None, qpol: dict[str, Any] | None = None,
+) -> tuple[list[Any] | None, str | None]:
+    if qfile := os.environ.get("DEV_LOOP_QUOTA_FILE"):
+        p = Path(qfile)
+        return parse_magpie_quota(p.read_text(encoding="utf-8")) if p.exists() else (None, f"Missing {p}")
+    pol = qpol or {}
+    req = list(required_sources or [])
+    agy_srcs = [s for s in req if _is_agy_subscription_source(s, pol)]
+    magpie_srcs = [s for s in req if not _is_agy_subscription_source(s, pol)]
+    need_magpie = bool(magpie_srcs) or not req
+    need_agy = bool(agy_srcs)
+
+    magpie_entries: list[Any] | None = None
+    magpie_err: str | None = None
+    if need_magpie:
+        magpie_entries, magpie_err = _fetch_magpie_quota_entries(magpie_srcs, pol)
+        if not need_agy:
+            return magpie_entries, magpie_err
+
+    unscoped_pairs: list[tuple[str, str]] = []
+    scoped_err_entries: list[dict[str, Any]] = []
+    seen_scoped: set[tuple[str, str, str | None, bool]] = set()
+    for s in agy_srcs:
+        prov, eff_kind, user_filter = _effective_source_meta(s, pol)
+        multi = bool(s.get("_multi_instance"))
+        if user_filter or multi:
+            skey = (prov, eff_kind, user_filter, multi)
+            if skey not in seen_scoped:
+                seen_scoped.add(skey)
+                why = (
+                    f"agy /usage cannot verify user {user_filter!r}; omit user filter or set DEV_LOOP_QUOTA_FILE"
+                    if user_filter
+                    else "agy /usage reads a single global CLI login and cannot distinguish multiple instances"
+                )
+                scoped_err_entries.append({
+                    "provider": prov,
+                    "kind": eff_kind,
+                    **({"user": user_filter} if user_filter else {}),
+                    "error": why,
+                })
+        elif (prov, eff_kind) not in unscoped_pairs:
+            unscoped_pairs.append((prov, eff_kind))
+
+    agy_ok_entries: list[dict[str, Any]] | None = None
+    agy_err: str | None = None
+    if unscoped_pairs:
+        agy_ok_entries, agy_err = _fetch_agy_quota_entries(unscoped_pairs)
+
+    if not need_magpie:
+        if agy_ok_entries is None and unscoped_pairs and not scoped_err_entries:
+            return None, f"agy /usage failed: {agy_err}"
+        out_only_agy: list[Any] = list(agy_ok_entries or [])
+        if agy_ok_entries is None and unscoped_pairs:
+            out_only_agy.extend({"provider": p, "kind": k, "error": f"agy /usage failed: {agy_err}"} for p, k in unscoped_pairs)
+        out_only_agy.extend(scoped_err_entries)
+        return out_only_agy, None
+
+    if magpie_entries is None and agy_ok_entries is None and not scoped_err_entries:
+        return None, f"{magpie_err}; agy /usage failed: {agy_err}"
+
+    combined: list[Any] = []
+    if magpie_entries is not None:
+        combined.extend(magpie_entries)
+    else:
+        seen_mp: set[tuple[str, str, str | None]] = set()
+        for s in magpie_srcs:
+            prov, eff_kind, user_filter = _effective_source_meta(s, pol)
+            if not prov or (prov, eff_kind, user_filter) in seen_mp:
+                continue
+            seen_mp.add((prov, eff_kind, user_filter))
+            combined.append({
+                "provider": prov,
+                "kind": eff_kind,
+                **({"user": user_filter} if user_filter else {}),
+                "error": magpie_err or "magpie quota failed",
+            })
+    if agy_ok_entries is not None:
+        combined.extend(agy_ok_entries)
+    elif unscoped_pairs:
+        combined.extend({"provider": p, "kind": k, "error": f"agy /usage failed: {agy_err}"} for p, k in unscoped_pairs)
+    combined.extend(scoped_err_entries)
+    return combined, None
 
 _BAL_PRE = re.compile(r"^([\$¥€£])\s*(-?\d+(?:\.\d+)?)([kKmM])?")
 _BAL_SUF = re.compile(r"^(-?\d+(?:\.\d+)?)([kKmM])?\s*(credits?|点|USD|CNY)\b", re.I)
@@ -2844,6 +3174,9 @@ def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: st
 
     for idx, e in enumerate(matching):
         lbl = f"{prov}#{idx}"
+        if src.get("_multi_instance") and e.get("_agy_global_cli"):
+            errs.append(f"{lbl}: agy /usage reads a single global CLI login and cannot distinguish multiple instances")
+            continue
         if e.get("error") or not isinstance(e.get("windows"), list):
             errs.append(f"{lbl}: {e.get('error') or 'windows not a list'}")
             continue
@@ -2868,7 +3201,7 @@ def eval_quota_source(src: dict[str, Any], raw_entries: list[Any], role_type: st
                 local_errs.append(f"{lbl}/{wn}: bad remaining={rem!r}")
                 continue
             low_n = wn.lower()
-            fl = f5 if ("5 hour" in low_n or "5h" in low_n) else (f7 if ("7 day" in low_n or "7d" in low_n or "week" in low_n) else f_unk)
+            fl = f5 if ("5 hour" in low_n or "five hour" in low_n or "5h" in low_n) else (f7 if ("7 day" in low_n or "7d" in low_n or "week" in low_n) else f_unk)
             if not (float(rem) > 0.0 and float(rem) >= fl):
                 ra = parse_iso(w.get("resetsAt"))
                 if ra is None:
@@ -2914,6 +3247,7 @@ def eval_slot_quota(
         return {"state": "HALT", "reason": "UNKNOWN_OR_UNCONFIGURED_SLOT", "warnings": []}
     insts = slot.get("instances")
     if isinstance(insts, list) and insts:
+        multi = len(insts) > 1
         warnings: list[str] = []
         waits: list[dt.datetime] = []
         inst_halts: list[dict[str, Any]] = []
@@ -2921,7 +3255,7 @@ def eval_slot_quota(
         for inst in insts:
             iid = str(inst.get("providerInstanceId") or "").strip()
             srcs = inst.get("quota_sources") or []
-            res = [eval_quota_source(src, entries, slot["role_type"], policy, now) for src in srcs]
+            res = [eval_quota_source({**src, **({"_multi_instance": True} if multi else {})}, entries, slot["role_type"], policy, now) for src in srcs]
             for r in res:
                 warnings.extend(r.get("warnings") or [])
             if any(r["state"] == "OK" for r in res):

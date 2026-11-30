@@ -50,6 +50,24 @@ def _make_quota_json() -> str:
     ])
 
 
+def _make_agy_usage_json() -> str:
+    return json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.9, "reset_time": "2099-01-01T00:00:00Z"},
+                        {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2099-01-01T00:00:00Z"},
+                    ],
+                }],
+            },
+        },
+    })
+
+
 class TrustGatesTests(unittest.TestCase):
     def _setup_repo(self, manifest_obj: dict) -> tuple[tempfile.TemporaryDirectory[str], Path, Path, dict[str, str]]:
         tmp = tempfile.TemporaryDirectory()
@@ -62,6 +80,10 @@ class TrustGatesTests(unittest.TestCase):
         magpie = bin_dir / "magpie"
         magpie.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_make_quota_json()}'\n", encoding="utf-8")
         magpie.chmod(0o755)
+
+        agy = bin_dir / "agy"
+        agy.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_make_agy_usage_json()}'\n", encoding="utf-8")
+        agy.chmod(0o755)
 
         npm = bin_dir / "npm"
         npm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")

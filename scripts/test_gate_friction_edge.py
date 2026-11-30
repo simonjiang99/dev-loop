@@ -209,6 +209,21 @@ class GateFrictionEdgeTests(_V4Harness):
         relay_ok = {"provider": "relay1", "kind": "balance", "balance": "$12.50"}
         relay_err = {"provider": "relay1", "kind": "balance", "error": "timeout"}
 
+        agy_usage_ok = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.8, "reset_time": reset_iso},
+                            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.8, "reset_time": reset_iso},
+                        ],
+                    }],
+                },
+            },
+        })
         orig_run = loop.run_cmd
         orig_env = os.environ.pop("DEV_LOOP_QUOTA_FILE", None)
         orig_sleep = getattr(loop, "_QUOTA_RETRY_SLEEP_S", None)
@@ -218,6 +233,8 @@ class GateFrictionEdgeTests(_V4Harness):
                 calls: list[list[str]] = []
 
                 def fake_run_cmd(argv, *args, _pair=relay_pair, **kwargs):
+                    if argv[0] == "agy":
+                        return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
                     calls.append(list(argv))
                     if argv == ["magpie", "quota", "--json"]:
                         # Only claude subscription (NOT plan!) + anonymous relay pair in given order
@@ -427,10 +444,28 @@ class GateFrictionEdgeTests(_V4Harness):
             loop._QUOTA_RETRY_SLEEP_S = 0.0
             fake_state = {"quota_policy": cfg["quota_policy"], "roles": roles, "pause": {"last_slot_resets": {}}}
 
+            agy_usage_ok = json.dumps({
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.8, "reset_time": reset_iso},
+                                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.8, "reset_time": reset_iso},
+                            ],
+                        }],
+                    },
+                },
+            })
+
             # Empty windows on retry must NOT overwrite Call 1's healthy Codex reading.
             calls_empty: list[list[str]] = []
 
             def fake_empty(argv, *args, **kwargs):
+                if argv[0] == "agy":
+                    return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
                 calls_empty.append(list(argv))
                 if len(calls_empty) == 1:
                     return subprocess.CompletedProcess(argv, 0, json.dumps([agy_ok, codex_ok]), "")
@@ -445,6 +480,8 @@ class GateFrictionEdgeTests(_V4Harness):
             calls_low: list[list[str]] = []
 
             def fake_low(argv, *args, **kwargs):
+                if argv[0] == "agy":
+                    return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
                 calls_low.append(list(argv))
                 if len(calls_low) == 1:
                     return subprocess.CompletedProcess(argv, 0, json.dumps([agy_ok, codex_ok]), "")
@@ -491,10 +528,28 @@ class GateFrictionEdgeTests(_V4Harness):
             loop._QUOTA_RETRY_SLEEP_S = 0.0
             fake_state = {"quota_policy": cfg["quota_policy"], "roles": roles, "pause": {"last_slot_resets": {}}}
 
+            agy_usage_ok = json.dumps({
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.8, "reset_time": reset_iso},
+                                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.8, "reset_time": reset_iso},
+                            ],
+                        }],
+                    },
+                },
+            })
+
             # F1-3: Call 1 has codex with transient error + claude missing; Call 2 returns valid codex + claude.
             calls_a: list[list[str]] = []
 
             def fake_a(argv, *args, **kwargs):
+                if argv[0] == "agy":
+                    return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
                 calls_a.append(list(argv))
                 if len(calls_a) == 1:
                     return subprocess.CompletedProcess(argv, 0, json.dumps([agy_ok, codex_err]), "")
@@ -509,6 +564,8 @@ class GateFrictionEdgeTests(_V4Harness):
             calls_b: list[list[str]] = []
 
             def fake_b(argv, *args, **kwargs):
+                if argv[0] == "agy":
+                    return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
                 calls_b.append(list(argv))
                 if len(calls_b) == 1:
                     return subprocess.CompletedProcess(argv, 0, json.dumps([agy_ok, claude_ok]), "")
@@ -525,6 +582,8 @@ class GateFrictionEdgeTests(_V4Harness):
             calls_c: list[list[str]] = []
 
             def fake_c(argv, *args, **kwargs):
+                if argv[0] == "agy":
+                    return subprocess.CompletedProcess(argv, 0, agy_usage_ok, "")
                 calls_c.append(list(argv))
                 if len(calls_c) == 1:
                     return subprocess.CompletedProcess(argv, 0, json.dumps([agy_ok, claude_ok]), "")

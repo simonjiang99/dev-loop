@@ -52,6 +52,24 @@ def _quota_json(claude_7d: float = 90.0) -> str:
     ])
 
 
+def _agy_usage_json() -> str:
+    return json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.9, "reset_time": "2099-01-01T00:00:00Z"},
+                        {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2099-01-01T00:00:00Z"},
+                    ],
+                }],
+            },
+        },
+    })
+
+
 class TrustAutonomyEdgeTests(unittest.TestCase):
     def _setup_repo(self, claude_7d: float = 90.0) -> tuple[tempfile.TemporaryDirectory[str], Path, dict[str, str]]:
         tmp = tempfile.TemporaryDirectory()
@@ -64,6 +82,10 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
         magpie = bin_dir / "magpie"
         magpie.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_quota_json(claude_7d)}'\n", encoding="utf-8")
         magpie.chmod(0o755)
+
+        agy = bin_dir / "agy"
+        agy.write_text(f"#!/bin/sh\nprintf '%s\\n' '{_agy_usage_json()}'\n", encoding="utf-8")
+        agy.chmod(0o755)
 
         _git(repo, "init", "-b", "main")
         _git(repo, "config", "user.email", "test@example.com")
