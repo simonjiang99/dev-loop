@@ -5,14 +5,25 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib
 import json
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-from devloop import policy
-from test_loop import PASS, _V4Harness, load_loop_module, make_quota_json, run_git
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+policy = importlib.import_module("devloop.policy")
+_test_loop = importlib.import_module("test_loop")
+PASS = _test_loop.PASS
+_V4Harness = _test_loop._V4Harness
+load_loop_module = _test_loop.load_loop_module
+make_quota_json = _test_loop.make_quota_json
+run_git = _test_loop.run_git
 
 
 def _f(severity: str, file: str, cls: str = "correctness", line: int = 1) -> dict:

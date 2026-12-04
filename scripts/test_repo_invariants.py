@@ -111,8 +111,10 @@ class TestRepoInvariants(unittest.TestCase):
 
             p = root / "prompts" / "review.md"
             p.write_text(p.read_text(encoding="utf-8") + "\nUse claude-opus-5-5 here.\n", encoding="utf-8")
+            (root / "SKILL.md").write_text("# Skill\nExample: gemini-4-carbon\n", encoding="utf-8")
             merrs = lint_repo.check_no_hardcoded_models_or_hosts(root)
             self.assertTrue(any("claude-opus-5-5" in e for e in merrs), msg=merrs)
+            self.assertTrue(any("SKILL.md" in e and "gemini-4-carbon" in e for e in merrs), msg=merrs)
 
     def test_repo_suppressions_catches_unauthorized_markers(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-suppr-") as td:
@@ -134,7 +136,7 @@ class TestRepoInvariants(unittest.TestCase):
     def test_prompt_templates_catch_placeholder_kv_and_tail_violations(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-prompts-") as td:
             root = _copy_minimal_repo(Path(td))
-            _, imp_ph, job_ph, load_errs = lint_repo._load_loop_contracts(root)
+            _, _, imp_ph, job_ph, load_errs = lint_repo._load_loop_contracts(root)
             self.assertEqual(load_errs, [])
             rev = root / "prompts" / "review.md"
             rev.write_text(
@@ -151,7 +153,7 @@ class TestRepoInvariants(unittest.TestCase):
     def test_cli_and_skill_sync_catches_stale_flags_and_commands(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-cli-") as td:
             root = _copy_minimal_repo(Path(td))
-            sub_flags, _, _, load_errs = lint_repo._load_loop_contracts(root)
+            sub_flags, _, _, _, load_errs = lint_repo._load_loop_contracts(root)
             self.assertEqual(load_errs, [])
             (root / "SKILL.md").write_text(
                 "Run `loop.py start --nonexistent-flag 1` and `loop.py bogus-cmd --run x`.\n",
@@ -161,6 +163,19 @@ class TestRepoInvariants(unittest.TestCase):
             joined = "\n".join(errs)
             self.assertIn("unknown flag `--nonexistent-flag`", joined)
             self.assertIn("unknown loop.py subcommand `bogus-cmd`", joined)
+
+    def test_standalone_test_import_and_cli_help_completeness(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lint-timport-") as td:
+            root = _copy_minimal_repo(Path(td))
+            (root / "scripts" / "test_bad_import.py").write_text(
+                "from __future__ import annotations\nfrom devloop import policy\n",
+                encoding="utf-8",
+            )
+            errs = lint_repo.check_test_standalone_import(root)
+            self.assertTrue(any("test_bad_import.py" in e and "sys.path" in e for e in errs), msg=errs)
+            herrs = lint_repo.check_cli_help_completeness({"start": {"--goal": "vague"}})
+            self.assertTrue(any("--risk" in e for e in herrs), msg=herrs)
+            self.assertTrue(any("Goal:" in e for e in herrs), msg=herrs)
 
     def test_legacy_inflight_v4_state_peek_backward_compat(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-compat-") as td:

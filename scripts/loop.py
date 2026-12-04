@@ -9009,13 +9009,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     cli_specs: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = [
         ("start", [
-            ("--run", {}), ("--task-dir", {}), ("--queue", {}), ("--owner-thread", {}),
+            ("--run", {}),
+            ("--task-dir", {"help": "Task contract directory (.devloop/tasks/<slug>, .trellis/tasks/<slug>, or bare slug with --ephemeral)"}),
+            ("--queue", {}), ("--owner-thread", {}),
             ("--orchestrator-family", {}), ("--planner-family", {}), ("--implementer", {}), ("--reviewers", {}),
             ("--override-target", {"action": "append", "default": []}), ("--override-source", {"action": "append", "default": []}),
-            ("--risk", {"choices": ["normal", "high"]}), ("--max-tasks", {"type": int}), ("--config", {"default": str(DEFAULT_CONFIG)}),
+            ("--risk", {"choices": ["normal", "high"], "help": "Task risk tier: high for data migration, auth/security, deploy/CI/network, firmware/irreversible, or >=3 subsystems"}),
+            ("--max-tasks", {"type": int}), ("--config", {"default": str(DEFAULT_CONFIG)}),
             ("--sensitive-scope", {"action": "append", "default": []}),
-            ("--goal", {"help": "Clarified, unambiguous goal specification translated from user intent (never raw chat words); '-' reads stdin"}),
-            ("--ephemeral", {"action": "store_true"}), ("--accept", {"action": "append", "default": []}),
+            ("--goal", {"help": "Clarified atomic goal lines (Goal:/Req:/Constraint:/Non-goal:; never raw chat words); '-' reads stdin"}),
+            ("--ephemeral", {"action": "store_true", "help": "Store contract docs under .devloop/.runtime/tasks/<slug>/ so zero .devloop/ files enter the product commit"}),
+            ("--accept", {"action": "append", "default": [], "help": "Repeatable acceptance clause ('red: <pytest nodeid>' or 'pass: <shell cmd>') for goal mode"}),
             ("--allow-same-family-model", {"action": "store_true"}),
         ]),
         ("next", [("--run", {"required": True}), ("--peek", {"action": "store_true"})]),

@@ -272,7 +272,7 @@ def check_no_hardcoded_models_or_hosts(repo_root: Path) -> list[str]:
                     forbidden_literals.add(pid.strip())
 
     scan_paths: list[Path] = []
-    for sub in ("scripts/loop.py",):
+    for sub in ("scripts/loop.py", "SKILL.md", "AGENTS.md"):
         p = repo_root / sub
         if p.is_file():
             scan_paths.append(p)
@@ -362,7 +362,7 @@ def check_repo_suppressions(repo_root: Path) -> list[str]:
     return errs
 
 
-def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], frozenset[str], frozenset[str], list[str]]:
+def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], dict[str, dict[str, str]], frozenset[str], frozenset[str], list[str]]:
     scripts_dir = str((repo_root / "scripts").resolve())
     added = scripts_dir not in sys.path
     if added:
@@ -370,23 +370,29 @@ def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], frozense
     try:
         loop_mod = _load_module("_lint_loop", repo_root / "scripts" / "loop.py")
     except Exception as exc:
-        return {}, frozenset(), frozenset(), [f"scripts/loop.py: failed to load ({exc})"]
+        return {}, {}, frozenset(), frozenset(), [f"scripts/loop.py: failed to load ({exc})"]
     finally:
         if added and scripts_dir in sys.path:
             sys.path.remove(scripts_dir)
 
     parser = loop_mod.build_parser()
     sub_flags: dict[str, set[str]] = {}
+    sub_helps: dict[str, dict[str, str]] = {}
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for cmd_name, sub_p in action.choices.items():
                 flags: set[str] = set()
+                helps: dict[str, str] = {}
                 for sub_act in sub_p._actions:
-                    flags.update(o for o in sub_act.option_strings if o.startswith("--"))
+                    for opt in sub_act.option_strings:
+                        if opt.startswith("--"):
+                            flags.add(opt)
+                            helps[opt] = str(sub_act.help or "")
                 sub_flags[cmd_name] = flags
+                sub_helps[cmd_name] = helps
     imp_ph = frozenset(getattr(loop_mod, "IMPLEMENTER_PLACEHOLDERS", ()))
     job_ph = frozenset(getattr(loop_mod, "JOB_PLACEHOLDERS", ()))
-    return sub_flags, imp_ph, job_ph, []
+    return sub_flags, sub_helps, imp_ph, job_ph, []
 
 
 def check_prompt_templates(
@@ -466,6 +472,52 @@ def check_cli_and_skill_sync(repo_root: Path, sub_flags: dict[str, set[str]]) ->
     return errs
 
 
+LOCAL_SCRIPT_MODULES = frozenset({"devloop", "loop", "lint_repo", "test_loop"})
+REQUIRED_START_HELP_FLAGS = ("--goal", "--risk", "--ephemeral", "--accept", "--task-dir")
+
+
+def check_test_standalone_import(repo_root: Path) -> list[str]:
+    """Ensure every scripts/test_*.py importing local scripts/ modules bootstraps sys.path first."""
+    errs: list[str] = []
+    scripts_dir = repo_root / "scripts"
+    for path in sorted(scripts_dir.glob("test_*.py")):
+        rel = path.relative_to(repo_root).as_posix()
+        tree, perr = _parse_py(path)
+        if perr or tree is None:
+            errs.append(perr or f"{rel}: parse failed")
+            continue
+        sys_path_ready = False
+        for node in tree.body:
+            if not sys_path_ready:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "path" and isinstance(sub.value, ast.Name) and sub.value.id == "sys":
+                        sys_path_ready = True
+                        break
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_pkg = alias.name.split(".", 1)[0]
+                    if root_pkg in LOCAL_SCRIPT_MODULES and not sys_path_ready:
+                        errs.append(f"{rel}:{node.lineno}: local import `{alias.name}` before bootstrapping sys.path (breaks direct unittest)")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                root_pkg = node.module.split(".", 1)[0]
+                if root_pkg in LOCAL_SCRIPT_MODULES and not sys_path_ready:
+                    errs.append(f"{rel}:{node.lineno}: local import `from {node.module}` before bootstrapping sys.path (breaks direct unittest)")
+    return errs
+
+
+def check_cli_help_completeness(sub_helps: dict[str, dict[str, str]]) -> list[str]:
+    errs: list[str] = []
+    start_helps = sub_helps.get("start") or {}
+    for flag in REQUIRED_START_HELP_FLAGS:
+        if not start_helps.get(flag, "").strip():
+            errs.append(f"scripts/loop.py: `start {flag}` must define a non-empty argparse help string")
+    goal_help = start_helps.get("--goal", "")
+    for tok in ("Goal:", "Req:", "Non-goal:"):
+        if tok not in goal_help:
+            errs.append(f"scripts/loop.py: `start --goal` help must document `{tok}` atomic clause format")
+    return errs
+
+
 def lint_all(repo_root: Path, *, run_py39_import: bool = True) -> list[str]:
     errs: list[str] = []
     errs.extend(check_devloop_purity(repo_root))
@@ -474,11 +526,13 @@ def lint_all(repo_root: Path, *, run_py39_import: bool = True) -> list[str]:
     errs.extend(check_no_hardcoded_models_or_hosts(repo_root))
     errs.extend(check_manifest_schema(repo_root))
     errs.extend(check_repo_suppressions(repo_root))
-    sub_flags, imp_ph, job_ph, load_errs = _load_loop_contracts(repo_root)
+    errs.extend(check_test_standalone_import(repo_root))
+    sub_flags, sub_helps, imp_ph, job_ph, load_errs = _load_loop_contracts(repo_root)
     errs.extend(load_errs)
     if not load_errs:
         errs.extend(check_prompt_templates(repo_root, imp_ph, job_ph))
         errs.extend(check_cli_and_skill_sync(repo_root, sub_flags))
+        errs.extend(check_cli_help_completeness(sub_helps))
     return errs
 
 
