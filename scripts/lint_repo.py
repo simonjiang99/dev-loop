@@ -39,7 +39,7 @@ VERSIONED_MODEL_RE = re.compile(
 PLACEHOLDER_RE = re.compile(r"\{\{[a-z0-9_]+\}\}")
 SKILL_CLI_RE = re.compile(r"`(?:python3\s+\S+/)?loop\.py\s+([a-z][a-z0-9-]*)([^`]*)`")
 CLI_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]+)")
-QUOTED_STR_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
+QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -313,54 +313,22 @@ def check_manifest_schema(repo_root: Path) -> list[str]:
         m = json.loads(mpath.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return [f".devloop/manifest.json: invalid JSON ({exc})"]
-    if not isinstance(m, dict):
-        return [".devloop/manifest.json: root must be a JSON object"]
-    if m.get("schema") != 1:
-        errs.append(".devloop/manifest.json: schema must be 1")
-    gates = m.get("gate")
-    if not isinstance(gates, list) or not gates:
+    policy_path = repo_root / "scripts" / "devloop" / "policy.py"
+    if not policy_path.is_file():
+        return ["missing scripts/devloop/policy.py"]
+    policy = _load_module("_lint_devloop_policy", policy_path)
+    norm, perrs = policy.validate_manifest(m)
+    errs.extend(f".devloop/manifest.json: {e}" for e in perrs)
+    if norm is None:
+        return errs
+    if not norm.get("gate"):
         errs.append(".devloop/manifest.json: gate must be a non-empty list")
-    else:
-        seen_gates: set[str] = set()
-        for idx, g in enumerate(gates):
-            if not isinstance(g, dict) or not str(g.get("name") or "").strip() or not str(g.get("cmd") or "").strip():
-                errs.append(f".devloop/manifest.json: gate[{idx}] requires non-empty name and cmd")
-                continue
-            gname = str(g["name"]).strip()
-            if gname in seen_gates:
-                errs.append(f".devloop/manifest.json: duplicate gate name `{gname}`")
-            seen_gates.add(gname)
-    raw_verify = m.get("verify")
-    if raw_verify is not None:
-        if not isinstance(raw_verify, list):
-            errs.append(".devloop/manifest.json: verify must be a list")
-        else:
-            seen_verify: set[str] = set()
-            for idx, v in enumerate(raw_verify):
-                if not isinstance(v, dict) or not str(v.get("name") or "").strip() or not str(v.get("cmd") or "").strip():
-                    errs.append(f".devloop/manifest.json: verify[{idx}] requires non-empty name and cmd")
-                    continue
-                vname = str(v["name"]).strip()
-                if vname in seen_verify:
-                    errs.append(f".devloop/manifest.json: duplicate verify name `{vname}`")
-                seen_verify.add(vname)
-                covers = v.get("covers")
-                if not isinstance(covers, list) or not covers or any(not isinstance(c, str) or not c.strip() for c in covers):
-                    errs.append(f".devloop/manifest.json: verify[{idx}] requires non-empty string list `covers`")
-    for p in m.get("protect") or []:
-        if not isinstance(p, str) or not p.strip():
-            errs.append(".devloop/manifest.json: protect entries must be non-empty strings")
-        elif not any(c in p for c in "*?[") and not (repo_root / p).exists():
+    for p in norm.get("protect") or []:
+        if not any(c in p for c in "*?[") and not (repo_root / p).exists():
             errs.append(f".devloop/manifest.json: protected path `{p}` does not exist")
-    allow = (m.get("suppressions") or {}).get("allow") or []
-    for idx, entry in enumerate(allow):
-        if not isinstance(entry, dict):
-            errs.append(f".devloop/manifest.json: suppressions.allow[{idx}] must be an object")
-            continue
-        if not str(entry.get("rule") or "").strip() or not str(entry.get("reason") or "").strip():
-            errs.append(f".devloop/manifest.json: suppressions.allow[{idx}] requires rule and reason")
+    for idx, entry in enumerate((norm.get("suppressions") or {}).get("allow") or []):
         for p in entry.get("paths") or []:
-            if not isinstance(p, str) or not (repo_root / p).is_file():
+            if not (repo_root / p).is_file():
                 errs.append(f".devloop/manifest.json: suppressions.allow[{idx}] missing path `{p}`")
     return errs
 

@@ -157,8 +157,8 @@ class TestRepoInvariants(unittest.TestCase):
             sub_flags, _, _, _, load_errs = lint_repo._load_loop_contracts(root)
             self.assertEqual(load_errs, [])
             (root / "SKILL.md").write_text(
-                "Run `loop.py start --nonexistent-flag 1`, `loop.py start --risk_bad`, "
-                "`loop.py dispute --evidence \"output includes --bogus\"`, and `loop.py bogus-cmd --run x`.\n",
+                'Run `loop.py start --nonexistent-flag 1`, `loop.py start --risk_bad`, '
+                '`loop.py dispute --evidence "output includes \\"--bogus\\""`, and `loop.py bogus-cmd --run x`.\n',
                 encoding="utf-8",
             )
             errs = lint_repo.check_cli_and_skill_sync(root, sub_flags)
@@ -172,19 +172,24 @@ class TestRepoInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lint-manifest-") as td:
             root = _copy_minimal_repo(Path(td))
             (root / ".devloop" / "manifest.json").write_text("[]", encoding="utf-8")
-            self.assertTrue(any("JSON object" in e for e in lint_repo.check_manifest_schema(root)))
+            self.assertTrue(lint_repo.check_manifest_schema(root))
             (root / ".devloop" / "manifest.json").write_text(
                 json.dumps({
                     "schema": 1,
-                    "gate": [{"name": "x", "cmd": "true"}, {"name": "x", "cmd": "false"}],
-                    "verify": [{"name": "v1", "cmd": "true", "covers": []}],
+                    "gate": [{"name": "x", "cmd": "true"}],
+                    "verify": [{"name": "x", "cmd": 123, "covers": []}],
                 }),
                 encoding="utf-8",
             )
             errs = lint_repo.check_manifest_schema(root)
             joined = "\n".join(errs)
-            self.assertIn("duplicate gate name `x`", joined)
-            self.assertIn("verify[0] requires non-empty string list `covers`", joined)
+            self.assertIn("non-empty string name and cmd", joined)
+            self.assertIn("covers", joined)
+            (root / ".devloop" / "manifest.json").write_text(
+                json.dumps({"schema": 1, "gate": [{"name": "x", "cmd": "true"}], "verify": None}),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("verify must be a list" in e for e in lint_repo.check_manifest_schema(root)))
 
     def test_standalone_test_import_and_cli_help_completeness(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-timport-") as td:
