@@ -53,14 +53,14 @@ Mutating commands return the next action. Call `loop.py next --run <id>` after p
 | `REVISE_PLAN` | Address blocking P2 findings in contract docs (or `loop.py defer --run <id> --id <ID> --verify "<cmd>"` on an open non-locked finding), then `loop.py next --run <id>`. |
 | `SPLIT_TASK` | Create 2–3 child task dirs (`prd.md` + `task.json` with `"parent"`) and run `loop.py split --run <id> --children <d1,d2[,d3]>`, or `loop.py split --run <id> --decline --reason "<why>"`. |
 | `IMPLEMENT` / `REWORK` | If `finish_mode == "trellis"`, run `TRELLIS_CONTEXT_ID=<owner_thread> python3 ./.trellis/scripts/task.py start <task>`. Implement plan/findings (if `implementer_mode == "delegate"`, dispatch `delegate_task(mode:"async", role:"implementation", isolation:"shared", target:implementer.target, clientRequestId:client_request_id)` with brief `"Read <prompt_path> and follow it strictly. Implement the changes and run local checks without committing or invoking dev-loop."`). Then run `loop.py snapshot --run <id> --actor-family <fam> [--check "<cmd>"] [--attest "<concise claim>"]`. |
-| `FIX_CHECKS` | Inspect logs under returned `dir`, fix failures/harness/suppressions, and re-run `loop.py snapshot` (pass `--request-approval` only when a genuine human exception is needed; release an invalid ad-hoc `--check` listed in `droppable` via `loop.py approve --run <id> --target drop-check:<hash>/implementer --user-said "<quote>"`). |
+| `FIX_CHECKS` | Inspect logs under returned `dir`, fix failures/harness/suppressions (or re-verify after `HOOK_MODIFIED_TREE_REVERIFY` auto-reset), and re-run `loop.py snapshot` (pass `--request-approval` only when a genuine human exception is needed; release an invalid ad-hoc `--check` listed in `droppable` via `loop.py approve --run <id> --target drop-check:<hash>/implementer --user-said "<quote>"`). |
 | `SLEEP` (exit `10`) | Register one-shot `schedule_task(type:"once", runAt:schedule.runAt, bindToCurrentThread:true)` with `schedule.prompt` (optional backup at `schedule.fallbackRunAt`), post 1-line status, and end turn. On wake: `loop.py wake --run <id> --gen <g> --owner-thread <tid>` (`STALE_NOOP` -> exit quietly). |
 | `FINISH_TASK` | Run `loop.py finish-task --run <id> --title "<title>" --summary "<summary>"`. |
 | `START_NEXT` | Run `loop.py start --run <id> --task-dir <next_dir>` (include `--ephemeral` for ephemeral slugs; prefer `freshSession: true`). |
 | `STOPPED_WITH_EVIDENCE` | Terminal (not PASS). Report in 1 line and run `loop.py finish-run --run <id>`. |
-| `NEEDS_DECISION` (exit `20`) | Present `decision_card` in the 3-line Tier 2 format; record chosen option via ONE batched `loop.py approve --run <id> --target <t1,t2,...> --user-said "<quote>"` using the card's ready command. |
+| `NEEDS_DECISION` (exit `20`) | Present `decision_card` in the 3-line Tier 2 format (hard stops only: harness drift, suppressions, protected paths, irreversible plan risk); record chosen option via ONE batched `loop.py approve --run <id> --target <t1,t2,...> --user-said "<quote>"` using the card's ready command. |
 | `FINISH_RUN` | Run `loop.py finish-run --run <id>` (use `--orphan` from a surviving worktree if a linked worktree was deleted). |
-| `TIER2_*` / exit `20`/`30` | Escalate in Tier 2 format. On `TIER2_HOOK_MODIFIED_TREE`, run `git reset --mixed <base_sha>` and re-run `loop.py snapshot`. |
+| `TIER2_*` / exit `20`/`30` | Escalate in Tier 2 format. |
 
 ## Disputing & Decision Ledger
 

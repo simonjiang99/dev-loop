@@ -148,7 +148,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                          "evidence_ref": "app.py:1", "summary": "r1", "failure_scenario": "f1", "fix": "x1"}]),
                 encoding="utf-8",
             )
-            Path(by1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in by1:
+                Path(by1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", run_id)
 
             (tdir / "design.md").write_text("# Design\nv2\n", encoding="utf-8")
@@ -160,7 +161,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                        {"P1-1": {"status": "fixed"}}),
                 encoding="utf-8",
             )
-            Path(by2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in by2:
+                Path(by2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             c2 = self._run_loop(repo, env, "ingest", "--run", run_id)
             for j in c2["jobs"]:
                 Path(j["reply_path"]).write_text(_vote({"P2-1": "uphold"}), encoding="utf-8")
@@ -175,7 +177,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                        {"P2-1": {"status": "fixed"}}),
                 encoding="utf-8",
             )
-            Path(by3["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in by3:
+                Path(by3["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             c3 = self._run_loop(repo, env, "ingest", "--run", run_id)
 
             # Verify council_open_trigger was logged in events.jsonl
@@ -183,7 +186,7 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             ev_objs = [json.loads(x) for x in ev_lines]
             self.assertTrue(any(e.get("kind") == "council_open_trigger" and e.get("id") == "P3-1" and e.get("trigger") == "p2_residual" for e in ev_objs))
 
-            # Downgrade in-flight task to council_rev=0 before R3 council ingest -> must halt PLAN_RISK_UNRESOLVED
+            # Downgrade in-flight task to council_rev=0 before R3 council ingest -> must NOT carry P3-1; stops with evidence
             st_raw = json.loads(st_path.read_text(encoding="utf-8"))
             st_raw["task"]["council_rev"] = 0
             st_path.write_text(json.dumps(st_raw), encoding="utf-8")
@@ -191,8 +194,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             c3_by = {j["slot"]: j for j in c3["jobs"]}
             Path(c3_by["reviewer_1"]["reply_path"]).write_text(_vote({"P3-1": "uphold"}), encoding="utf-8")
             Path(c3_by["reviewer_2"]["reply_path"]).write_text(_vote({"P3-1": "dismiss"}), encoding="utf-8")
-            nd = self._run_loop(repo, env, "ingest", "--run", run_id, expect_rc=20)
-            self.assertEqual(nd["gate"], "PLAN_RISK_UNRESOLVED")
+            stop = self._run_loop(repo, env, "ingest", "--run", run_id, expect_rc=0)
+            self.assertEqual(stop["action"], "STOPPED_WITH_EVIDENCE")
             st_after = json.loads(st_path.read_text(encoding="utf-8"))
             p3 = next(f for f in st_after["task"]["findings"] if f["id"] == "P3-1")
             self.assertFalse(p3.get("carry_to_p4"))
@@ -225,7 +228,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                 ]),
                 encoding="utf-8",
             )
-            Path(by1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in by1:
+                Path(by1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", run_id)
 
             # Dispute ONLY P1-2 (non-Blocker); both jurors stuff out-of-batch P1-1: dismiss into the council reply!
@@ -307,7 +311,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                              "evidence_ref": "app.py:1", "summary": "r1", "failure_scenario": "f1", "fix": "x1"}]),
                     encoding="utf-8",
                 )
-                Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+                if "reviewer_2" in b1:
+                    Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
                 self._run_loop(repo, env, "ingest", "--run", rid)
                 (tdir / "design.md").write_text("# Design\nv2\n", encoding="utf-8")
                 r2 = self._run_loop(repo, env, "next", "--run", rid)
@@ -318,7 +323,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                            {"P1-1": {"status": "fixed"}}),
                     encoding="utf-8",
                 )
-                Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+                if "reviewer_2" in b2:
+                    Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
                 c2 = self._run_loop(repo, env, "ingest", "--run", rid)
                 for j in c2["jobs"]:
                     Path(j["reply_path"]).write_text(_vote({"P2-1": "uphold"}), encoding="utf-8")
@@ -333,7 +339,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                            {"P2-1": {"status": "fixed"}}),
                     encoding="utf-8",
                 )
-                Path(b3["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+                if "reviewer_2" in b3:
+                    Path(b3["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
                 c3 = self._run_loop(repo, env, "ingest", "--run", rid)
                 c3_by = {j["slot"]: j for j in c3["jobs"]}
                 Path(c3_by["reviewer_1"]["reply_path"]).write_text(_vote({"P3-1": "uphold"}), encoding="utf-8")
@@ -357,9 +364,10 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             rep = self._run_loop(repo, env, "replay", "--runtime-dir", str(rt), "--summary-only")
             by_run = {t["run_id"]: t for t in rep["per_task"]}
             self.assertEqual(by_run[run_ids["dispute_marker"]]["p2_carried_after"], [])
-            self.assertEqual(by_run[run_ids["dispute_marker"]]["p2_decide_after"], ["P3-1"])
+            self.assertEqual(by_run[run_ids["dispute_marker"]]["p2_stopped_after"], ["P3-1"])
             self.assertEqual(by_run[run_ids["excerpt_quote"]]["p2_carried_after"], ["P3-1"])
             self.assertEqual(by_run[run_ids["excerpt_quote"]]["p2_decide_after"], [])
+            self.assertEqual(by_run[run_ids["excerpt_quote"]]["p2_stopped_after"], [])
         finally:
             tmp.cleanup()
 
@@ -373,9 +381,13 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             t1.mkdir(parents=True)
             (t1 / "prd.md").write_text("# PRD\nv1\n```acceptance\npass: true\n```\n", encoding="utf-8")
             (t1 / "design.md").write_text("# Design\nv1\n", encoding="utf-8")
+            cfg2 = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg2["review_policy"]["p2_high_risk_reviewers"] = 2
+            cfg2_p = Path(tmp.name) / "p2_two.json"
+            cfg2_p.write_text(json.dumps(cfg2), encoding="utf-8")
             r1 = self._run_loop(
-                repo, env, "start", "--task-dir", ".devloop/tasks/r2-waive-p4",
-                "--risk", "high", "--goal", "Goal: test R2 split waived before P4\nReq: preserve add()",
+                repo, env, "start", "--task-dir", ".devloop/tasks/r2-waive-p4", "--config", str(cfg2_p),
+                "--risk", "high", "--goal", "Goal: test R2 split auto-revise and archived peer shared budget\nReq: preserve add()",
                 "--owner-thread", "th-r2w", "--orchestrator-family", "gemini",
             )
             rid1 = r1["run_id"]
@@ -401,17 +413,10 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             c2_by = {j["slot"]: j for j in c2["jobs"]}
             Path(c2_by["reviewer_1"]["reply_path"]).write_text(_vote({"P2-1": "uphold"}), encoding="utf-8")
             Path(c2_by["reviewer_2"]["reply_path"]).write_text(_vote({"P2-1": "dismiss"}), encoding="utf-8")
-            nd = self._run_loop(repo, env, "ingest", "--run", rid1, expect_rc=20)
-            self.assertEqual(nd["gate"], "PLAN_RISK_UNRESOLVED")
-            imp = self._run_loop(repo, env, "approve", "--run", rid1, "--target", "dispute:P2-1", "--user-said", "waive r2 split")
-            self.assertEqual(imp["action"], "IMPLEMENT")
-            (repo / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
-            sn = self._run_loop(repo, env, "snapshot", "--run", rid1, "--actor-family", "gemini")
-            for j in sn["jobs"]:
-                Path(j["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
-            self._run_loop(repo, env, "ingest", "--run", rid1)
+            # Phase 1: non-irreversible R2 1v1 split auto-grants bounded R3 revision instead of halting PLAN_RISK_UNRESOLVED
+            rev_r2 = self._run_loop(repo, env, "ingest", "--run", rid1, expect_rc=0)
+            self.assertEqual(rev_r2["action"], "REVISE_PLAN")
             self._run_loop(repo, env, "finish-run", "--run", rid1, "--abort")
-            _git(repo, "checkout", "--", "app.py")
             shutil.rmtree(t1)
 
             # Case 2: Archived multi-slot task where slot A spends shared budget -> R3, while slot B stays at R2
@@ -422,7 +427,7 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             (t2 / "prd.md").write_text("# PRD\nv1\n```acceptance\npass: true\n```\n", encoding="utf-8")
             (t2 / "design.md").write_text("# Design\nv1\n", encoding="utf-8")
             q1 = self._run_loop(
-                repo, env, "start", "--task-dir", ".devloop/tasks/peer-shared-budget",
+                repo, env, "start", "--task-dir", ".devloop/tasks/peer-shared-budget", "--config", str(cfg2_p),
                 "--risk", "high", "--goal", "Goal: archived two-slot shared budget\nReq: preserve add()",
                 "--owner-thread", "th-psb", "--orchestrator-family", "gemini",
             )
@@ -479,7 +484,7 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             rep = self._run_loop(repo, env, "replay", "--runtime-dir", str(rt), "--summary-only")
             by_run = {t["run_id"]: t for t in rep["per_task"]}
             self.assertEqual(by_run[rid1]["p2_carried_after"], [])
-            self.assertEqual(by_run[rid1]["p2_decide_after"], ["P2-1"])
+            self.assertEqual(by_run[rid1]["p2_stopped_after"], ["P2-1"])
             self.assertEqual(by_run[rid2]["p2_carried_after"], ["P2-2"])
             self.assertEqual(by_run[rid2]["p2_decide_after"], [])
         finally:
@@ -507,7 +512,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                          "evidence_ref": "app.py:1", "summary": "r1", "failure_scenario": "f1", "fix": "x1"}]),
                 encoding="utf-8",
             )
-            Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b1:
+                Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", rid)
             (tdir / "design.md").write_text("# Design\nv2\n", encoding="utf-8")
             r2 = self._run_loop(repo, env, "next", "--run", rid)
@@ -518,14 +524,13 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                        {"P1-1": {"status": "fixed"}}),
                 encoding="utf-8",
             )
-            Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b2:
+                Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             c2 = self._run_loop(repo, env, "ingest", "--run", rid)
             c2_by = {j["slot"]: j for j in c2["jobs"]}
             Path(c2_by["reviewer_1"]["reply_path"]).write_text(_vote({"P2-1": "uphold"}), encoding="utf-8")
             Path(c2_by["reviewer_2"]["reply_path"]).write_text(_vote({"P2-1": "dismiss"}), encoding="utf-8")
-            nd = self._run_loop(repo, env, "ingest", "--run", rid, expect_rc=20)
-            self.assertEqual(nd["gate"], "PLAN_RISK_UNRESOLVED")
-            rev = self._run_loop(repo, env, "approve", "--run", rid, "--target", "rework:P2-1", "--user-said", "try one revision")
+            rev = self._run_loop(repo, env, "ingest", "--run", rid, expect_rc=0)
             self.assertEqual(rev["action"], "REVISE_PLAN")
             (tdir / "design.md").write_text("# Design\nv3\n", encoding="utf-8")
             r3 = self._run_loop(repo, env, "next", "--run", rid)
@@ -533,7 +538,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
             Path(b3["reviewer_1"]["reply_path"]).write_text(
                 _reply(disp={"P2-1": {"status": "still_open", "evidence": "still disagrees"}}), encoding="utf-8"
             )
-            Path(b3["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b3:
+                Path(b3["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             imp = self._run_loop(repo, env, "ingest", "--run", rid)
             self.assertEqual(imp["action"], "IMPLEMENT")
             p2 = next(f for f in json.loads(st_p.read_text(encoding="utf-8"))["task"]["findings"] if f["id"] == "P2-1")
@@ -566,7 +572,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                          "evidence_ref": "app.py:1", "summary": "r1", "failure_scenario": "f1", "fix": "x1"}]),
                 encoding="utf-8",
             )
-            Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b1:
+                Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", rid)
 
             (tdir / "design.md").write_text("# Design\nv2\n", encoding="utf-8")
@@ -584,7 +591,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                 ], {"P1-1": {"status": "fixed"}}),
                 encoding="utf-8",
             )
-            Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b2:
+                Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             c2 = self._run_loop(repo, env, "ingest", "--run", rid)
             self.assertEqual(c2["mode"], "council")
             self.assertEqual(c2["jobs"][0]["required_ids"], ["P2-1"])
@@ -646,7 +654,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                 ]),
                 encoding="utf-8",
             )
-            Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b1:
+                Path(b1["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", rid)
 
             # Edit only line 18 (far from line 2) so item 0 at line 2 is outside_r2_delta in live ingest while item 1 at line 18 becomes P2-1.
@@ -664,7 +673,8 @@ class TestReviewCalibrationEdge(unittest.TestCase):
                 ], {"P1-1": {"status": "fixed", "evidence": "guarded"}}),
                 encoding="utf-8",
             )
-            Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+            if "reviewer_2" in b2:
+                Path(b2["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
             c2 = self._run_loop(repo, env, "ingest", "--run", rid)
             self.assertEqual(c2["mode"], "council")
             self.assertEqual(c2["jobs"][0]["required_ids"], ["P2-1"])

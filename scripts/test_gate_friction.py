@@ -105,7 +105,8 @@ class GateFrictionTests(_V4Harness):
                          "--user-said", "approve opencc-js and Makefile", expected_rc=0)[1]
         self.assertEqual(rev1["action"], "REVIEW")
         self.write_reply(rev1["jobs"][0], _reply([_f("Important", "app.py")]))
-        self.write_reply(rev1["jobs"][1], PASS)
+        for j in rev1["jobs"][1:]:
+            self.write_reply(j, PASS)
         self.assertEqual(self.ingest(run_id)["action"], "REWORK")
 
         # Rework reverts Makefile to base while keeping package.json at the exact approved blob: no second human gate!
@@ -141,13 +142,15 @@ class GateFrictionTests(_V4Harness):
         r1 = self.start(tdir, "--risk", "high", "--goal", "Ship questionnaire admin copy safely")
         run_id = r1["run_id"]
         self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "contract_conflict", line=2)]))
-        self.write_reply(r1["jobs"][1], PASS)
+        for j in r1["jobs"][1:]:
+            self.write_reply(j, PASS)
         self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
 
         prd.write_text("# PRD\nv2 contract\n```acceptance\npass: true\n```\n", encoding="utf-8")
         r2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
         self.write_reply(r2["jobs"][0], _reply([_f("Blocker", "prd.md", "irreversible", line=2)], {"P1-1": {"status": "fixed"}}))
-        self.write_reply(r2["jobs"][1], PASS)
+        for j in r2["jobs"][1:]:
+            self.write_reply(j, PASS)
         c2 = self.ingest(run_id)
         self.assertEqual(c2["mode"], "council")
         for j in c2["jobs"]:
@@ -163,7 +166,8 @@ class GateFrictionTests(_V4Harness):
         self.assertEqual(r3["action"], "REVIEW")
         self.assertTrue(any("-r3-" in j["job_id"] and j["scope"] == "delta" for j in r3["jobs"]), [j["job_id"] for j in r3["jobs"]])
         self.write_reply(r3["jobs"][0], _reply(disp={"P2-1": {"status": "fixed"}}))
-        self.write_reply(r3["jobs"][1], PASS)
+        for j in r3["jobs"][1:]:
+            self.write_reply(j, PASS)
         imp = self.ingest(run_id)
         self.assertEqual(imp["action"], "IMPLEMENT")
         st = self.state(run_id)["task"]
@@ -171,21 +175,21 @@ class GateFrictionTests(_V4Harness):
         self.assertEqual(st["budgets"].get("p2_reentry", 0), 0)
 
     def test_p2_dispute_waive_rejects_concurrent_plan_edit_without_burning_reentry(self) -> None:
-        tdir = self.create_task("11-26-waive-guard", with_design=True)
+        tdir = self.create_task("11-26-waive-guard", with_design=True, accept=True)
         prd = self.repo / tdir / "prd.md"
-        prd.write_text("# PRD\nv1 text\n", encoding="utf-8")
-        r1 = self.start(tdir, "--goal", "Ship feature")
+        prd.write_text("# PRD\nv1 text\n```acceptance\npass: true\n```\n", encoding="utf-8")
+        r1 = self.start(tdir, "--risk", "high", "--goal", "Ship feature", "--config", self.cfg_file(max_council_runs=0))
         run_id = r1["run_id"]
-        self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "contract_conflict", line=2)]))
+        self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "irreversible", line=2)]))
         self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
-        c1 = self.loop("dispute", "--run", run_id, "--id", "P1-1", "--evidence", "intentional", "--cite", "prd.md:2", expected_rc=0)[1]
-        for j, v in zip(c1["jobs"], ("uphold", "dismiss")):
-            self.write_reply(j, json.dumps({"votes": {"P1-1": v}}))
+        prd.write_text("# PRD\nv2 text\n```acceptance\npass: true\n```\n", encoding="utf-8")
+        r2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.write_reply(r2["jobs"][0], _reply(disp={"P1-1": {"status": "still_open"}}))
         nd = self.ingest(run_id, 20)
         self.assertEqual(nd["gate"], "PLAN_RISK_UNRESOLVED")
 
         # Editing prd.md during the human gate and then waiving (`dispute:P1-1`) must halt cleanly without mutating state or burning p2_reentry.
-        prd.write_text("# PRD\nsilent unreviewed edit during waive\n", encoding="utf-8")
+        prd.write_text("# PRD\nsilent unreviewed edit during waive\n```acceptance\npass: true\n```\n", encoding="utf-8")
         rc, out = self.loop("approve", "--run", run_id, "--target", "dispute:P1-1", "--user-said", "waive")
         self.assertEqual((rc, out.get("reason")), (20, "PLAN_MODIFIED_DURING_WAIVE"))
         st = self.state(run_id)["task"]
@@ -193,7 +197,7 @@ class GateFrictionTests(_V4Harness):
         self.assertEqual(self.finding(run_id, "P1-1")["status"], "open")
 
         # Reverting the unreviewed edit allows waiving cleanly into IMPLEMENT.
-        prd.write_text("# PRD\nv1 text\n", encoding="utf-8")
+        prd.write_text("# PRD\nv2 text\n```acceptance\npass: true\n```\n", encoding="utf-8")
         ok = self.loop("approve", "--run", run_id, "--target", "dispute:P1-1", "--user-said", "waive", expected_rc=0)[1]
         self.assertEqual(ok["action"], "IMPLEMENT")
 

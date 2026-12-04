@@ -103,8 +103,14 @@ class TestContextEngineering(unittest.TestCase):
         self.assertIn("Return empty dict {} instead of None when payload is blank", rendered)
 
     def test_rework_context_and_impact_rendered(self) -> None:
+        cfg = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+        cfg["review_policy"].update({"p4_default_reviewers": 2, "normal_max_code_review_rounds": 3, "normal_council_enabled": True})
+        cfg_p = Path(self._tmp.name) / "ce_roles.json"
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
         st = self._run_loop(
             "start",
+            "--config",
+            str(cfg_p),
             "--goal",
             "Goal: Add mul(a, b)\nReq: Return product of a and b\nNon-goal: Do not add CLI",
             "--owner-thread",
@@ -166,8 +172,14 @@ class TestContextEngineering(unittest.TestCase):
         self._run_loop("finish-run", "--run", run_id, "--abort")
 
     def test_council_prompt_has_diff_and_excerpts(self) -> None:
+        cfg = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+        cfg["review_policy"].update({"normal_max_code_review_rounds": 3, "normal_council_enabled": True})
+        cfg_p = Path(self._tmp.name) / "ce_council_roles.json"
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
         st = self._run_loop(
             "start",
+            "--config",
+            str(cfg_p),
             "--goal",
             "Goal: Harden helper()\nReq: Return positive integer",
             "--owner-thread",
@@ -268,7 +280,8 @@ class TestContextEngineering(unittest.TestCase):
         Path(by_slot["reviewer_1"]["reply_path"]).write_text(
             "1 issue.\n```json\n" + json.dumps(rev_reply) + "\n```\n", encoding="utf-8"
         )
-        Path(by_slot["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
+        if "reviewer_2" in by_slot:
+            Path(by_slot["reviewer_2"]["reply_path"]).write_text(PASS_REPLY, encoding="utf-8")
         rw = self._run_loop("ingest", "--run", run_id)
         self.assertEqual(rw["action"], "REWORK")
         self.assertIn("prompt_path", rw)

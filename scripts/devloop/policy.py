@@ -1551,7 +1551,7 @@ def p4_auto_round_ok(
     *,
     candidate_tree: str | None = None,
     base_rounds: int = 3,
-    max_auto_rounds: int = 6,
+    max_auto_rounds: int = 4,
     auto_rounds_used: int = 0,
 ) -> tuple[bool, str]:
     """True iff P4 at `rnd` made strict, non-churning reviewer-verified progress warranting an autonomous round."""

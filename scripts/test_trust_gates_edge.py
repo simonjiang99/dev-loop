@@ -403,7 +403,8 @@ class TrustGatesEdgeTests(unittest.TestCase):
                 '```json\n{"dispositions": {}, "new": [{"severity": "Important", "class": "correctness", "file": "web/app.js", "line": 1, "summary": "saved summary in evidence", "failure_scenario": "breaks", "fix": "fix"}]}\n```\n',
                 encoding="utf-8",
             )
-            Path(snap["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in snap["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             _, ing1 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
             self.assertEqual(ing1["action"], "REWORK")
 

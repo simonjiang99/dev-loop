@@ -185,8 +185,13 @@ class TrustAutonomyTests(unittest.TestCase):
         # End-to-end (incl. default self mode p4_round_open_counts persistence & delegate prompt rendering!):
         tmp, repo, env = self._setup_repo()
         try:
+            cfg_auto = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg_auto["review_policy"]["normal_max_code_review_rounds"] = 3
+            cfg_auto_p = Path(tmp.name) / "auto_r3_roles.json"
+            cfg_auto_p.write_text(json.dumps(cfg_auto), encoding="utf-8")
             _, st = self._run_loop(
                 repo, env, "start", "--goal", "Goal: verify monotonic auto-rounds in P4",
+                "--config", str(cfg_auto_p),
                 "--implementer", "delegate:gemini",
                 "--owner-thread", "th-auto", "--orchestrator-family", "gemini", expected_rc=0,
             )
@@ -202,7 +207,8 @@ class TrustAutonomyTests(unittest.TestCase):
                 {"severity": "Important", "class": "performance", "file": "app.py", "line": 1, "summary": "bug 3", "failure_scenario": "f3", "fix": "fix3"},
             ]
             Path(s1["jobs"][0]["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': {}, 'new': r1_new})}\n```\n", encoding="utf-8")
-            Path(s1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in s1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             _, ing1 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
             self.assertEqual(ing1["action"], "REWORK")
             self.assertEqual((json.loads(state_p.read_text(encoding="utf-8"))["task"].get("p4_round_open_counts") or {}).get("1"), 3)
@@ -283,46 +289,17 @@ class TrustAutonomyTests(unittest.TestCase):
                 '```json\n{"dispositions": {}, "new": [{"severity": "Blocker", "class": "correctness", "file": "app.py", "line": 1, "summary": "still broken", "failure_scenario": "fails", "fix": "fix"}]}\n```\n',
                 encoding="utf-8",
             )
-            Path(s1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
-            _, cap1 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=20)
-            self.assertEqual(cap1["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
-            self.assertEqual(
-                [o["targets"] for o in cap1["decision_card"]["options"]],
-                [["dispute:F1-1"], [f"extend:{s1['candidate_tree']}"]],
-            )
+            for j in s1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            # Phase 1: hitting round cap with an open Blocker stops directly with pinned evidence (no synchronous halt or fake waiver)
+            _, stopped = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
+            self.assertEqual(stopped["action"], "STOPPED_WITH_EVIDENCE")
             # Self-mode p4_round_open_counts is persisted on disk!
             st_disk = json.loads((repo / ".git" / "dev-loop" / "runs" / f"{run_id}.json").read_text(encoding="utf-8"))
             self.assertEqual((st_disk["task"].get("p4_round_open_counts") or {}).get("1"), 1)
-
-            _, rw = self._run_loop(
-                repo, env, "approve", "--run", run_id,
-                "--target", f"extend:{s1['candidate_tree']}", "--user-said", "try once more", expected_rc=0,
-            )
-            self.assertEqual(rw["action"], "REWORK")
-
-            (repo / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
-            _, s2 = self._run_loop(repo, env, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)
-            for j in s2["jobs"]:
-                disp = {"F1-1": {"status": "still_open", "evidence": "still reproduces"}} if "F1-1" in j["required_ids"] else {}
-                Path(j["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': disp, 'new': []})}\n```\n", encoding="utf-8")
-            _, cap2 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=20)
-            self.assertEqual(cap2["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
-            stop_t = f"stop:{s2['candidate_tree']}"
-            self.assertIn([stop_t], [o["targets"] for o in cap2["decision_card"]["options"]])
-
-            _, bad = self._run_loop(
-                repo, env, "approve", "--run", run_id,
-                "--target", f"{stop_t},dispute:F1-1", "--user-said", "contradictory", expected_rc=20,
-            )
-            self.assertEqual(bad["reason"], "CONTRADICTORY_APPROVAL")
-
-            _, stopped = self._run_loop(
-                repo, env, "approve", "--run", run_id,
-                "--target", stop_t, "--user-said", "stop cleanly with evidence", expected_rc=0,
-            )
-            self.assertEqual(stopped["action"], "STOPPED_WITH_EVIDENCE")
             ev = json.loads(Path(stopped["evidence_path"]).read_text(encoding="utf-8"))
             self.assertEqual(ev["findings"][0]["status"], "open")
+            self.assertEqual(ev["reason"], "max_rounds_exceeded_with_open_findings")
             _, fin_r = self._run_loop(repo, env, "finish-run", "--run", run_id, expected_rc=0)
             self.assertEqual(fin_r["run_status"], "stopped_with_evidence")
             self.assertTrue(fin_r["preserved_evidence_ref"].startswith("refs/dev-loop-evidence/"))
@@ -352,6 +329,8 @@ class TrustAutonomyTests(unittest.TestCase):
         tmp_q, repo_q, env_q = self._setup_repo(claude_7d=1.0)
         try:
             cfg_q = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg_q["review_policy"]["p2_default_reviewers"] = 1
+            cfg_q["review_policy"]["normal_council_enabled"] = True
             cfg_q["review_policy"]["allow_same_family_distinct_model_fallback"] = False
             cfg_q["review_policy"]["allow_normal_single_reviewer_fallback"] = True
             cfg_qp = Path(tmp_q.name) / "single_rev.json"
@@ -395,8 +374,13 @@ class TrustAutonomyTests(unittest.TestCase):
             (tdir / "prd.md").write_text("# PRD\nv1\n```acceptance\npass: true\n```\n", encoding="utf-8")
             (tdir / "design.md").write_text("# Design\ncall app.py\n", encoding="utf-8")
 
+            cfg_c = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg_c["review_policy"]["p2_default_reviewers"] = 1
+            cfg_c["review_policy"]["normal_council_enabled"] = True
+            cfg_cp = Path(tmp.name) / "carry_roles.json"
+            cfg_cp.write_text(json.dumps(cfg_c), encoding="utf-8")
             _, r1 = self._run_loop(
-                repo, env, "start", "--task-dir", ".devloop/tasks/carry-demo",
+                repo, env, "start", "--task-dir", ".devloop/tasks/carry-demo", "--config", str(cfg_cp),
                 "--goal", "Goal: carry consensus P2 contract_conflict to P4\nReq: preserve caller",
                 "--owner-thread", "th-carry", "--orchestrator-family", "gemini", expected_rc=0,
             )
@@ -462,9 +446,9 @@ class TrustAutonomyTests(unittest.TestCase):
                 '```json\n{"dispositions": {"P1-1": {"status": "still_open", "evidence": "still missing"}}, "new": []}\n```\n',
                 encoding="utf-8",
             )
-            _, disp_card = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=20)
-            self.assertEqual(disp_card["gate"], "TIER2_DISPUTE")
-            self._run_loop(repo, env, "approve", "--run", run_id, "--target", "rework:P1-1", "--user-said", "fix in code", expected_rc=0)
+            # Phase 1: recheck_failed on already-counciled finding conservatively moves back to open and routes to REWORK
+            _, rw_after_rc = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
+            self.assertEqual(rw_after_rc["action"], "REWORK")
 
             (repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
             _, snap2 = self._run_loop(repo, env, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)

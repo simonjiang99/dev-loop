@@ -136,8 +136,13 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
         # AND P2-2 (replay reconstructs human waivers from events.jsonl and degrades if event log is missing).
         tmp, repo, env = self._setup_repo()
         try:
+            cfg_e = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg_e["review_policy"]["normal_max_code_review_rounds"] = 3
+            cfg_ep = Path(tmp.name) / "edge_r3.json"
+            cfg_ep.write_text(json.dumps(cfg_e), encoding="utf-8")
             _, st = self._run_loop(
                 repo, env, "start", "--goal", "Goal: verify waiver baseline and replay reconstruction",
+                "--config", str(cfg_ep),
                 "--owner-thread", "th-edge", "--orchestrator-family", "gemini", expected_rc=0,
             )
             run_id = st["run_id"]
@@ -153,10 +158,11 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                 {"severity": "Important", "class": "performance", "file": "helper.py", "line": 1, "summary": "b3", "failure_scenario": "f3", "fix": "x3"},
             ]
             Path(s1["jobs"][0]["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': {}, 'new': r1_new})}\n```\n", encoding="utf-8")
-            Path(s1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in s1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
 
-            # R2: keep all 3 open (3 open at end of R2)
+            # R2: keep all 3 open (3 open at end of R2); human waives F1-3 before R3 so events.jsonl records accepted_dispute
             (repo / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
             _, s2 = self._run_loop(repo, env, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)
             for j in s2["jobs"]:
@@ -164,8 +170,10 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                 Path(j["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': disp, 'new': []})}\n```\n", encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
             self.assertEqual(json.loads(state_p.read_text(encoding="utf-8"))["task"]["p4_round_open_counts"]["2"], 3)
+            self._run_loop(repo, env, "approve", "--run", run_id, "--target", "dispute:F1-3", "--user-said", "waive F1-3", expected_rc=0)
+            self.assertEqual(json.loads(state_p.read_text(encoding="utf-8"))["task"]["p4_round_open_counts"]["2"], 2)
 
-            # R3: close F1-1 & F1-2, fix F1-3 too, and open 3 new Blockers (3 -> 3 flat at R3!)
+            # R3: close F1-1 & F1-2 and open 2 new Blockers (2 -> 2 flat at R3 -> STOPPED_WITH_EVIDENCE, no false auto-round!)
             (repo / "app.py").write_text("VALUE = 4\n", encoding="utf-8")
             (repo / "helper.py").write_text("H = 2\n", encoding="utf-8")
             _, s3 = self._run_loop(repo, env, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)
@@ -176,46 +184,19 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                         "new": [
                             {"severity": "Blocker", "class": "security", "file": "app.py", "line": 1, "summary": "n1", "failure_scenario": "fn1", "fix": "fx1"},
                             {"severity": "Blocker", "class": "regression", "file": "helper.py", "line": 1, "summary": "n2", "failure_scenario": "fn2", "fix": "fx2"},
-                            {"severity": "Blocker", "class": "correctness", "file": "helper.py", "line": 1, "summary": "n3", "failure_scenario": "fn3", "fix": "fx3"},
                         ],
                     }
                     Path(j["reply_path"]).write_text(f"```json\n{json.dumps(r3_body)}\n```\n", encoding="utf-8")
                 else:
                     Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
-            _, cap3 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=20)
-            self.assertEqual(cap3["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
+            _, cap3 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=0)
+            self.assertEqual(cap3["action"], "STOPPED_WITH_EVIDENCE")
 
-            # Human waives F3-3 at R3: still 2 open + 1 waived = 3 >= prev_cnt(3) -> stays at TIER2_MAX_ROUNDS_EXCEEDED!
-            self._run_loop(repo, env, "approve", "--run", run_id, "--target", "dispute:F3-3", "--user-said", "waive F3-3", expected_rc=20)
-            # P2-2: Replay at R3 with F3-3 waived must see p4_auto_extended_after == False!
+            # P2-2: Replay at R3 with F1-3 waived must see p4_auto_extended_after == False!
             _, rep_r3 = self._run_loop(repo, env, "replay", "--runtime-dir", str(repo / ".git" / "dev-loop"), expected_rc=0)
             self.assertFalse(rep_r3["per_task"][0]["p4_auto_extended_after"])
             self.assertEqual(rep_r3["per_task"][0]["degraded"], [])
-
-            # P2-1: R3 baseline stored in state must be actual remaining open count (2, NOT 3)!
-            self.assertEqual(json.loads(state_p.read_text(encoding="utf-8"))["task"]["p4_round_open_counts"]["3"], 2)
-
-            # Human extends into R4; R4 closes F3-1, keeps F3-2 open ([4]), and adds 1 new Blocker (2 -> 2 flat!).
-            # Must halt at TIER2_MAX_ROUNDS_EXCEEDED instead of falsely comparing 2 < 3!
-            self._run_loop(repo, env, "approve", "--run", run_id, "--target", f"extend:{s3['candidate_tree']}", "--user-said", "extend once", expected_rc=0)
-            (repo / "app.py").write_text("VALUE = 5\n", encoding="utf-8")
-            _, s4 = self._run_loop(repo, env, "snapshot", "--run", run_id, "--actor-family", "gemini", expected_rc=0)
-            for j in s4["jobs"]:
-                if j["slot"] == "reviewer_1":
-                    r4_body = {
-                        "dispositions": {
-                            "F3-1": {"status": "fixed", "evidence": "ok"},
-                            "F3-2": {"status": "still_open", "evidence": "still broken"},
-                        },
-                        "new": [
-                            {"severity": "Blocker", "class": "performance", "file": "app.py", "line": 1, "summary": "n4", "failure_scenario": "fn4", "fix": "fx4"},
-                        ],
-                    }
-                    Path(j["reply_path"]).write_text(f"```json\n{json.dumps(r4_body)}\n```\n", encoding="utf-8")
-                else:
-                    Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
-            _, cap4 = self._run_loop(repo, env, "ingest", "--run", run_id, expected_rc=20)
-            self.assertEqual(cap4["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
+            self.assertEqual(rep_r3["per_task"][0]["p4_stopped_after"], ["F3-1", "F3-2"])
 
             # P2-2 fallback: if events.jsonl is missing on a task with accepted_dispute waivers, replay flags missing_event_log!
             ev_log = repo / ".git" / "dev-loop" / "runs" / f"{run_id}.events.jsonl"
@@ -238,6 +219,8 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
         tmp, repo, env = self._setup_repo(claude_7d=1.0)
         try:
             cfg_q = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg_q["review_policy"]["p2_default_reviewers"] = 1
+            cfg_q["review_policy"]["normal_council_enabled"] = True
             cfg_q["review_policy"]["allow_same_family_distinct_model_fallback"] = False
             cfg_q["review_policy"]["allow_normal_single_reviewer_fallback"] = True
             cfg_qp = Path(tmp.name) / "single_rev.json"
@@ -310,7 +293,8 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                 {"severity": "Blocker", "class": "security", "file": "helper.py", "line": 1, "summary": "b", "failure_scenario": "fb", "fix": "xb"},
             ]
             Path(s1["jobs"][0]["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': {}, 'new': r1_items})}\n```\n", encoding="utf-8")
-            Path(s1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in s1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", rid1, expected_rc=0)
 
             (repo / "app.py").write_text("VALUE = 12\n", encoding="utf-8")
@@ -334,6 +318,7 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
             # F1-3: max_code_review_rounds=3 + max_auto_blocker_rounds=3 -> online halts AND replay reports p4_auto_extended_after=False!
             cfg33 = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
             cfg33["review_policy"]["max_code_review_rounds"] = 3
+            cfg33["review_policy"]["normal_max_code_review_rounds"] = 3
             cfg33["review_policy"]["max_auto_blocker_rounds"] = 3
             cfg33_p = Path(tmp.name) / "r3_auto3.json"
             cfg33_p.write_text(json.dumps(cfg33), encoding="utf-8")
@@ -346,7 +331,8 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
             (repo / "helper.py").write_text("H = 21\n", encoding="utf-8")
             _, c1 = self._run_loop(repo, env, "snapshot", "--run", rid3, "--actor-family", "gemini", expected_rc=0)
             Path(c1["jobs"][0]["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': {}, 'new': r1_items})}\n```\n", encoding="utf-8")
-            Path(c1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in c1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             self._run_loop(repo, env, "ingest", "--run", rid3, expected_rc=0)
             (repo / "app.py").write_text("VALUE = 22\n", encoding="utf-8")
             _, c2 = self._run_loop(repo, env, "snapshot", "--run", rid3, "--actor-family", "gemini", expected_rc=0)
@@ -364,13 +350,13 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                     )
                 else:
                     Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
-            _, halt3 = self._run_loop(repo, env, "ingest", "--run", rid3, expected_rc=20)
-            self.assertEqual(halt3["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
+            _, stop3 = self._run_loop(repo, env, "ingest", "--run", rid3, expected_rc=0)
+            self.assertEqual(stop3["action"], "STOPPED_WITH_EVIDENCE")
             _, rep3 = self._run_loop(repo, env, "replay", "--runtime-dir", str(repo / ".git" / "dev-loop"), expected_rc=0)
             t3_rep = next(t for t in rep3["per_task"] if t["run_id"] == rid3)
             self.assertFalse(t3_rep["p4_auto_extended_after"])
-            self.assertTrue(t3_rep["p4_halt_after"])
-            self._run_loop(repo, env, "finish-run", "--run", rid3, "--abort", expected_rc=0)
+            self.assertEqual(t3_rep["p4_stopped_after"], ["F1-2"])
+            self._run_loop(repo, env, "finish-run", "--run", rid3, expected_rc=0)
             _git(repo, "checkout", "--", "app.py", "helper.py")
 
             # F1-2 & F1-4:
@@ -386,7 +372,7 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
             (td / "prd.md").write_text("# PRD\nv1\n```acceptance\nred: test_mutate_base.py::test_red\n```\n", encoding="utf-8")
             (td / "design.md").write_text("# Design\ncall app.py\n", encoding="utf-8")
             _, sp1 = self._run_loop(
-                repo, env, "start", "--task-dir", ".devloop/tasks/f12-f14",
+                repo, env, "start", "--task-dir", ".devloop/tasks/f12-f14", "--risk", "high",
                 "--goal", "Goal: verify F1-2 incomplete council replay and F1-4 waive_guard TOCTOU",
                 "--owner-thread", "th-f12", "--orchestrator-family", "gemini", expected_rc=0,
             )
@@ -464,6 +450,8 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
         tmp_f21, repo_f21, env_f21 = self._setup_repo(claude_7d=1.0)
         try:
             cfg_s = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+            cfg_s["review_policy"]["p2_default_reviewers"] = 1
+            cfg_s["review_policy"]["normal_council_enabled"] = True
             cfg_s["review_policy"]["allow_same_family_distinct_model_fallback"] = False
             cfg_s["review_policy"]["allow_normal_single_reviewer_fallback"] = True
             cfg_sp = Path(tmp_f21.name) / "single_f21.json"
@@ -537,7 +525,7 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
             (t22 / "prd.md").write_text("# PRD\nv1\n```acceptance\npass: true\n```\n", encoding="utf-8")
             (t22 / "design.md").write_text("# Design\ncall app.py\n", encoding="utf-8")
             _, p1 = self._run_loop(
-                repo_f22, env_f22, "start", "--task-dir", ".devloop/tasks/f22-p4-council",
+                repo_f22, env_f22, "start", "--task-dir", ".devloop/tasks/f22-p4-council", "--risk", "high",
                 "--goal", "Goal: F2-2 P4 pending council does not erase P2 carry in replay",
                 "--owner-thread", "th-f22", "--orchestrator-family", "gemini", expected_rc=0,
             )
@@ -609,7 +597,8 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                 {"severity": "Important", "class": "performance", "file": "helper.py", "line": 1, "summary": "m3", "failure_scenario": "fm3", "fix": "xm3"},
             ]
             Path(m1["jobs"][0]["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': {}, 'new': m1_new})}\n```\n", encoding="utf-8")
-            Path(m1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in m1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             self._run_loop(repo_f22, env_f22, "ingest", "--run", rid24, expected_rc=0)
 
             # R2: close F1-1 & F1-2, keep F1-3 open ([2]), add 1 Blocker F2-1 -> 3 -> 2 -> grants auto round #1 (R3)!
@@ -681,6 +670,7 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
         try:
             cfg_null = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
             cfg_null["review_policy"]["max_code_review_rounds"] = 1
+            cfg_null["review_policy"]["normal_council_enabled"] = True
             cfg_null["review_policy"]["council_rework_budget"] = None
             cfg_null_p = Path(tmp.name) / "null_crw.json"
             cfg_null_p.write_text(json.dumps(cfg_null), encoding="utf-8")
@@ -697,7 +687,8 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                 '```json\n{"dispositions": {}, "new": [{"severity": "Important", "class": "correctness", "file": "app.py", "line": 1, "summary": "imp", "failure_scenario": "f", "fix": "x"}]}\n```\n',
                 encoding="utf-8",
             )
-            Path(sa1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            for j in sa1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
             _, ca = self._run_loop(repo, env, "ingest", "--run", rid_a, expected_rc=0)
             self.assertEqual(ca["mode"], "council")
             for j in ca["jobs"]:
@@ -707,11 +698,9 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
             self._run_loop(repo, env, "finish-run", "--run", rid_a, "--abort", expected_rc=0)
             _git(repo, "checkout", "--", "app.py")
 
-            # Case (b): R1 (at max_code_review_rounds=1) has 1 Blocker + 1 Important; disputing Important triggers a `dispute`
-            # council that votes uphold -> online halts at TIER2_MAX_ROUNDS_EXCEEDED (no council_rework consumed!),
-            # and replay with council_rework_budget=null succeeds and reports p4_halt_after == True!
+            # Case (b): R1 (at max_code_review_rounds=1) has 1 Blocker + 1 Important -> stops with evidence (no fabricated council_rework!)
             _, st_b = self._run_loop(
-                repo, env, "start", "--goal", "Goal: F3-1b dispute council at cap does not inflate rework cap",
+                repo, env, "start", "--goal", "Goal: F3-1b Blocker at cap stops without inflating rework cap",
                 "--config", str(cfg_null_p), "--owner-thread", "th-f31b", "--orchestrator-family", "gemini", expected_rc=0,
             )
             rid_b = st_b["run_id"]
@@ -722,19 +711,15 @@ class TrustAutonomyEdgeTests(unittest.TestCase):
                 {"severity": "Important", "class": "correctness", "file": "app.py", "line": 1, "summary": "imp2", "failure_scenario": "fi", "fix": "xi"},
             ]
             Path(sb1["jobs"][0]["reply_path"]).write_text(f"```json\n{json.dumps({'dispositions': {}, 'new': b_items})}\n```\n", encoding="utf-8")
-            Path(sb1["jobs"][1]["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
-            self.assertEqual(self._run_loop(repo, env, "ingest", "--run", rid_b, expected_rc=20)[1]["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
-            _, cb = self._run_loop(repo, env, "dispute", "--run", rid_b, "--id", "F1-2", "--evidence", "check imp2", "--cite", "app.py:1", expected_rc=0)
-            self.assertEqual(cb["mode"], "council")
-            for j in cb["jobs"]:
-                Path(j["reply_path"]).write_text('```json\n{"votes": {"F1-2": "uphold"}}\n```\n', encoding="utf-8")
-            self.assertEqual(self._run_loop(repo, env, "ingest", "--run", rid_b, expected_rc=20)[1]["gate"], "TIER2_MAX_ROUNDS_EXCEEDED")
+            for j in sb1["jobs"][1:]:
+                Path(j["reply_path"]).write_text('```json\n{"dispositions": {}, "new": []}\n```\n', encoding="utf-8")
+            self.assertEqual(self._run_loop(repo, env, "ingest", "--run", rid_b, expected_rc=0)[1]["action"], "STOPPED_WITH_EVIDENCE")
 
             _, rep_f31 = self._run_loop(repo, env, "replay", "--runtime-dir", str(repo / ".git" / "dev-loop"), expected_rc=0)
             ta = next(t for t in rep_f31["per_task"] if t["run_id"] == rid_a)
             tb = next(t for t in rep_f31["per_task"] if t["run_id"] == rid_b)
-            self.assertFalse(ta["p4_halt_after"])
-            self.assertTrue(tb["p4_halt_after"])
+            self.assertEqual(ta["p4_stopped_after"], [])
+            self.assertEqual(tb["p4_stopped_after"], ["F1-1", "F1-2"])
         finally:
             tmp.cleanup()
 

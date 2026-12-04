@@ -161,7 +161,8 @@ class GateFrictionEdgeTests(_V4Harness):
         r1 = self.start(tdir, "--risk", "high", "--goal", "Ship feature")
         run_id = r1["run_id"]
         self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "contract_conflict", line=2)]))
-        self.write_reply(r1["jobs"][1], PASS)
+        for j in r1["jobs"][1:]:
+            self.write_reply(j, PASS)
         self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
 
         prd.write_text("# PRD\nv2\n```acceptance\npass: true\n```\n", encoding="utf-8")
@@ -169,11 +170,12 @@ class GateFrictionEdgeTests(_V4Harness):
         self.write_reply(
             r2["jobs"][0],
             _reply([
-                _f("Important", "prd.md", "contract_conflict", line=2),
+                _f("Important", "prd.md", "irreversible", line=2),
                 _f("Important", "prd.md", "contract_conflict", line=2),
             ], {"P1-1": {"status": "fixed"}}),
         )
-        self.write_reply(r2["jobs"][1], PASS)
+        for j in r2["jobs"][1:]:
+            self.write_reply(j, PASS)
         c2 = self.ingest(run_id)
         self.assertEqual(c2["mode"], "council")
         self.write_reply(c2["jobs"][0], json.dumps({"votes": {"P2-1": "uphold", "P2-2": "uphold"}}))
@@ -313,16 +315,16 @@ class GateFrictionEdgeTests(_V4Harness):
         )
 
     def test_f1_2_waive_rechecks_plan_fp_in_transition_before_saving_or_burning_reentry(self) -> None:
-        tdir = self.create_task("11-26-waive-toctou", with_design=True)
+        tdir = self.create_task("11-26-waive-toctou", with_design=True, accept=True)
         prd = self.repo / tdir / "prd.md"
-        prd.write_text("# PRD\nv1 text\n", encoding="utf-8")
-        r1 = self.start(tdir, "--goal", "Ship feature")
+        prd.write_text("# PRD\nv1 text\n```acceptance\npass: true\n```\n", encoding="utf-8")
+        r1 = self.start(tdir, "--risk", "high", "--goal", "Ship feature", "--config", self.cfg_file(max_council_runs=0))
         run_id = r1["run_id"]
-        self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "contract_conflict", line=2)]))
+        self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "irreversible", line=2)]))
         self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
-        c1 = self.loop("dispute", "--run", run_id, "--id", "P1-1", "--evidence", "intentional", "--cite", "prd.md:2", expected_rc=0)[1]
-        for j, v in zip(c1["jobs"], ("uphold", "dismiss")):
-            self.write_reply(j, json.dumps({"votes": {"P1-1": v}}))
+        prd.write_text("# PRD\nv2 text\n```acceptance\npass: true\n```\n", encoding="utf-8")
+        r2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.write_reply(r2["jobs"][0], _reply(disp={"P1-1": {"status": "still_open"}}))
         nd = self.ingest(run_id, 20)
         self.assertEqual(nd["gate"], "PLAN_RISK_UNRESOLVED")
 
@@ -364,17 +366,17 @@ class GateFrictionEdgeTests(_V4Harness):
             loop.save_state = orig_save
 
     def test_f2_1_plan_edit_during_freeze_acceptance_aborts_waive_on_credential_and_fix_preflight_paths(self) -> None:
-        tdir = self.create_task("11-26-waive-freeze-race", with_design=True)
+        tdir = self.create_task("11-26-waive-freeze-race", with_design=True, accept=True)
         prd = self.repo / tdir / "prd.md"
-        orig_prd = "# PRD\nv1 text\n"
-        prd.write_text(orig_prd, encoding="utf-8")
-        r1 = self.start(tdir, "--goal", "Ship feature")
+        orig_prd = "# PRD\nv2 text\n```acceptance\npass: true\n```\n"
+        prd.write_text("# PRD\nv1 text\n```acceptance\npass: true\n```\n", encoding="utf-8")
+        r1 = self.start(tdir, "--risk", "high", "--goal", "Ship feature", "--config", self.cfg_file(max_council_runs=0))
         run_id = r1["run_id"]
-        self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "contract_conflict", line=2)]))
+        self.write_reply(r1["jobs"][0], _reply([_f("Important", "prd.md", "irreversible", line=2)]))
         self.assertEqual(self.ingest(run_id)["action"], "REVISE_PLAN")
-        c1 = self.loop("dispute", "--run", run_id, "--id", "P1-1", "--evidence", "intentional", "--cite", "prd.md:2", expected_rc=0)[1]
-        for j, v in zip(c1["jobs"], ("uphold", "dismiss")):
-            self.write_reply(j, json.dumps({"votes": {"P1-1": v}}))
+        prd.write_text(orig_prd, encoding="utf-8")
+        r2 = self.loop("next", "--run", run_id, expected_rc=0)[1]
+        self.write_reply(r2["jobs"][0], _reply(disp={"P1-1": {"status": "still_open"}}))
         self.assertEqual(self.ingest(run_id, 20)["gate"], "PLAN_RISK_UNRESOLVED")
 
         loop = load_loop_module()
