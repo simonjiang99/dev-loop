@@ -158,13 +158,15 @@ class TestRepoInvariants(unittest.TestCase):
             self.assertEqual(load_errs, [])
             (root / "SKILL.md").write_text(
                 'Run `loop.py start --nonexistent-flag 1`, `loop.py start --risk_bad`, '
-                '`loop.py dispute --evidence "output includes \\"--bogus\\""`, and `loop.py bogus-cmd --run x`.\n',
+                '`loop.py dispute --evidence "output includes \\"--bogus\\""`, '
+                "`loop.py dispute --evidence 'ends in \\\\' --still-bad 'v'`, and `loop.py bogus-cmd --run x`.\n",
                 encoding="utf-8",
             )
             errs = lint_repo.check_cli_and_skill_sync(root, sub_flags)
             joined = "\n".join(errs)
             self.assertIn("unknown flag `--nonexistent-flag`", joined)
             self.assertIn("unknown flag `--risk_bad`", joined)
+            self.assertIn("unknown flag `--still-bad`", joined)
             self.assertNotIn("--bogus", joined)
             self.assertIn("unknown loop.py subcommand `bogus-cmd`", joined)
 

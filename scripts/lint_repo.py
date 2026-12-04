@@ -39,7 +39,7 @@ VERSIONED_MODEL_RE = re.compile(
 PLACEHOLDER_RE = re.compile(r"\{\{[a-z0-9_]+\}\}")
 SKILL_CLI_RE = re.compile(r"`(?:python3\s+\S+/)?loop\.py\s+([a-z][a-z0-9-]*)([^`]*)`")
 CLI_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]+)")
-QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'')
 
 
 def _load_module(name: str, path: Path) -> Any:
