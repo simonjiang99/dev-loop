@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -S /abs/path/to/dev-loop/scripts/lessons_hook.py",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}
