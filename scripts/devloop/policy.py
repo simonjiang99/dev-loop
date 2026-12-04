@@ -1364,14 +1364,16 @@ def p2_can_carry_to_p4(
     request_lines: int = 0,
     risk: str = "normal",
     split_recommended: bool = False,
+    allow_split_carry: bool = False,
 ) -> tuple[bool, str]:
-    """True iff a post-cap open P2 finding is a consensus technical obligation safe to carry into P3/P4."""
+    """True iff a post-cap open P2 finding is a technical obligation safe to carry into P3/P4."""
     _ = request_lines
     if split_recommended:
         return False, "split_recommended"
     if f.get("mode") != "plan" or f.get("status") != "open":
         return False, "not_open_plan_finding"
-    if f.get("council_split") or f.get("needs_decision") == "council_split":
+    is_split = bool(f.get("council_split") or f.get("needs_decision") == "council_split")
+    if is_split and not allow_split_carry:
         return False, "council_split"
     cls = f.get("class")
     if cls in ("irreversible", "untestable_acceptance"):
@@ -1388,16 +1390,30 @@ def p2_can_carry_to_p4(
         if not raw_votes:
             return False, "empty_council_votes"
         norm_votes: list[str] = []
+        raw_norm_votes: list[str] = []
         for rv in raw_votes:
             nv = normalize_vote(rv.get("vote") if isinstance(rv, dict) else rv)
             if nv is None:
                 return False, "invalid_council_vote"
+            raw_norm_votes.append(nv)
             if nv == "defer" and cls == "contract_conflict":
                 nv = "uphold"
             norm_votes.append(nv)
-        if all(v == "uphold" for v in norm_votes):
+        if not is_split and all(v == "uphold" for v in norm_votes):
             return True, "consensus_technical_obligation"
-        return False, "non_unanimous_council"
+        if (
+            allow_split_carry
+            and f.get("severity") != "blocker"
+            and cls == "contract_conflict"
+            and f.get("council_trigger") == "p2_residual"
+            and len(raw_norm_votes) == 2
+            and raw_norm_votes.count("uphold") == 1
+            and raw_norm_votes.count("dismiss") == 1
+        ):
+            return True, "split_technical_obligation"
+        return False, "council_split" if is_split else "non_unanimous_council"
+    if is_split:
+        return False, "council_split"
     if risk != "high" and f.get("residual_error") == "INSUFFICIENT_COUNCIL_QUORUM":
         return True, "single_reviewer_quorum_carry"
     return False, "not_consensus_upheld"
@@ -1508,18 +1524,19 @@ def normalize_vote(raw: Any) -> str | None:
 
 def council_decide(
     severity: str, cls: str | None, votes: list[str], phase: str = "code", *, carried: bool = False,
+    filer_retracted: bool = False,
 ) -> str:
-    """blocking | upheld | split | withdrawn | deferred. A Blocker can never be dismissed by council;
-    a mixed vote with any uphold is its own `split` outcome (a human call, never settled or stopped)."""
+    """blocking | upheld | split | withdrawn | deferred. A Blocker is withdrawn by council only on unanimous
+    dismiss (quorum >= 2) including the original filer; a mixed vote with any uphold is its own `split` outcome."""
     if not votes:
         return "blocking"  # no jurors is never consensus
     if carried or cls == "irreversible" or (phase == "plan" and cls == "contract_conflict"):
         votes = ["uphold" if v == "defer" else v for v in votes]  # non-deferrable class / carried obligation: "defer" means "real"
     ups = votes.count("uphold")
+    if votes.count("dismiss") == len(votes) and (severity != "blocker" or (filer_retracted and len(votes) >= 2)):
+        return "withdrawn"
     if severity == "blocker" or (cls == "irreversible" and ups):
         return "blocking"
-    if votes.count("dismiss") == len(votes):
-        return "withdrawn"
     if ups == len(votes):
         return "upheld"
     if ups:

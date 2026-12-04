@@ -466,6 +466,7 @@ V4_TASK_DEFAULTS: dict[str, Any] = {
     "harness": None, "shortcuts": [], "followups": [], "p2_split_rework_used": 0, "batch_rework_granted": {}, "plan_snap_seq": 0,
     "task_ref": None, "contract_mode": "dir", "finish_mode": "trellis", "contract_fp": None, "free_rework_from": None, "roster_selection": None,
     "verify_rev": 0, "active_verify": [], "auto_rounds": 0, "p4_progress_rev": 0, "p4_round_open_counts": {},
+    "council_rev": 0,
 }
 
 def is_v4(state: dict[str, Any]) -> bool:
@@ -3735,8 +3736,9 @@ def finding_line(
     if f.get("verify_by"):
         line += f"\n  - **Verify by**: {_indent_lines(f['verify_by'])}"
     if f.get("carry_to_p4") and (job is None or job.get("mode") != "plan"):
+        carry_kind = "split technical plan risk (1v1 council split)" if f.get("council_split") else "consensus technical plan risk"
         line += (
-            "\n  - **Carried P2 Obligation**: consensus technical plan risk carried from P2; "
+            f"\n  - **Carried P2 Obligation**: {carry_kind} carried from P2; "
             "verify against the candidate code and dispose (`fixed` / `still_open` / `withdrawn`)."
         )
     if f.get("close_evidence"):
@@ -4419,15 +4421,25 @@ def resolve_councils(repo: Path, state: dict[str, Any], fs: list[dict[str, Any]]
     """Settle every finding whose votes completed in this batch. The single council_rework round of a max_rounds
     council is granted per batch from all outcomes at once, so settlement order can never starve a sibling."""
     task, rpol = state["task"], state["review_policy"]
+    c_rev = rev2(state) and int(task.get("council_rev") or 0) >= 1
     outcomes = {}
     for f in fs:
+        f_slot = f.get("slot")
+        f_vote = (f.get("council_votes") or {}).get(f_slot) if f_slot else None
+        filer_retracted = bool(
+            c_rev
+            and f_slot
+            and isinstance(f_vote, dict)
+            and policy.normalize_vote(f_vote.get("vote")) == "dismiss"
+        )
         outcomes[f["id"]] = policy.council_decide(
             f["severity"], f.get("class"), [v["vote"] for v in f["council_votes"].values()],
             "plan" if f.get("council_phase") == "plan" else "code",
             carried=bool(f.get("carry_to_p4")),
+            filer_retracted=filer_retracted,
         )
         f["council_ran"] = True
-        log_event(repo, state, "council_decision", id=f["id"], votes=f["council_votes"], outcome=outcomes[f["id"]])
+        log_event(repo, state, "council_decision", id=f["id"], votes=f["council_votes"], outcome=outcomes[f["id"]], filer_retracted=filer_retracted)
     grants = task.setdefault("batch_rework_granted", {})
     for f in fs:
         if f.get("council_phase") != "plan" and f.get("council_trigger") == "max_rounds" and outcomes[f["id"]] in ("upheld", "split", "blocking"):
@@ -4902,6 +4914,7 @@ def open_council(repo: Path, state: dict[str, Any], fids: list[str], trigger: st
         kstep(repo, state, {"type": "council_open", "id": fid})
         next(f for f in task["findings"] if f["id"] == fid).update(council_slots=voters, council_votes={}, council_trigger=trigger,
                                                                     council_phase=phase, council_batch=task["budgets"]["council_runs"])
+        log_event(repo, state, "council_open_trigger", id=fid, trigger=trigger)
     return None
 
 def p2_split_rework_ok(task: dict[str, Any], f: dict[str, Any]) -> bool:
@@ -5337,11 +5350,13 @@ def _route(
             ur_lines = len(ur.get("text", "").splitlines()) if rev2(state) and ur.get("status") == "given" else 0
             split_rec = bool((task.get("split") or {}).get("status") == "recommended" and contract_mode(task) != "goal")
             all_p2_covered = all(slots[s]["p2_fp"] == cur_fp for s in p2_slots)
+            allow_split_carry = int(task.get("council_rev") or 0) >= 1
             eligible_carry = [
                 f for f in decide
                 if rev2(state) and f["status"] == "open" and not p2_rework_eligible(task, f)
                 and policy.p2_can_carry_to_p4(
-                    f, task_dir=task["task_dir"], request_lines=ur_lines, risk=task["risk"], split_recommended=split_rec,
+                    f, task_dir=task["task_dir"], request_lines=ur_lines, risk=task["risk"],
+                    split_recommended=split_rec, allow_split_carry=allow_split_carry,
                 )[0]
             ]
             stuck = [f for f in decide if f not in eligible_carry]
@@ -5768,6 +5783,7 @@ def init_task_state(
         extra = json.loads(json.dumps(V4_TASK_DEFAULTS))
         extra["verify_rev"] = 1
         extra["p4_progress_rev"] = 1
+        extra["council_rev"] = 1
         extra["task_ref"] = tref
         extra["contract_mode"] = cmode
         extra["finish_mode"] = fmode
@@ -8033,6 +8049,30 @@ def replay_prompt_meta(prompt: str) -> dict[str, Any]:
         "required": re.findall(r"^- \*\*([PF]\d+-\d+)\*\*", prompt, re.M),
     }
 
+_COUNCIL_DISPUTE_SUB_RX = re.compile(r"^  - \*\*(?:Engine-verified dispute evidence|Implementer Dispute Evidence)\*\*:")
+
+
+def _council_prompt_has_dispute_evidence(prompt: str, fid: str) -> bool:
+    sec_m = re.search(r"^## Findings to Adjudicate\b.*$", prompt, re.M)
+    if not sec_m:
+        return False
+    body = prompt[sec_m.end():]
+    hdr = f"- **{fid}**"
+    in_entry = False
+    for ln in body.splitlines():
+        if ln.startswith("## "):
+            break
+        if ln.startswith("- **"):
+            if in_entry:
+                break
+            if ln == hdr or ln.startswith(hdr + " "):
+                in_entry = True
+            continue
+        if in_entry and _COUNCIL_DISPUTE_SUB_RX.match(ln):
+            return True
+    return False
+
+
 def replay_task(
     repo: Path, git_ok: bool, jobs: list[tuple[re.Match[str], Path]], sensitive_globs: list[str], threshold: int,
     state_jobs: dict[str, dict[str, Any]] | None = None,
@@ -8051,6 +8091,8 @@ def replay_task(
     v4_all: dict[str, dict[str, Any]] = {}
     v4_round_open_counts: dict[str, int] = {}
     nums: dict[str, int] = {}
+    v4_nums: dict[str, int] = {}
+    v4_to_v3: dict[str, str] = {}
     rows: list[dict[str, Any]] = []
     regress: list[dict[str, Any]] = []
     open_at_round: dict[int, list[str]] = {}
@@ -8105,12 +8147,29 @@ def replay_task(
         for fx in (tstate.get("findings") or [])
         if isinstance(fx, dict) and fx.get("id") and fx.get("council_slots")
     }
+    state_council_triggers: dict[str, str] = {
+        str(fx["id"]): str(fx["council_trigger"])
+        for fx in (tstate.get("findings") or [])
+        if isinstance(fx, dict) and fx.get("id") and fx.get("council_trigger")
+    }
+    state_findings: list[dict[str, Any]] = [
+        fx for fx in (tstate.get("findings") or [])
+        if isinstance(fx, dict) and fx.get("id")
+    ]
+    used_state_ids: set[str] = set()
+    prompt_summaries_cache: dict[str, str] | None = None
+    event_council_triggers: dict[str, str] = {}
 
     ev_list = list(task_events or [])
     ingest_idx: dict[str, int] = {}
+    ingest_added: dict[str, list[str]] = {}
     for idx_e, ev in enumerate(ev_list):
         if ev.get("kind") == "ingest" and ev.get("job_id") and ev["job_id"] not in ingest_idx:
-            ingest_idx[str(ev["job_id"])] = idx_e
+            jid_e = str(ev["job_id"])
+            ingest_idx[jid_e] = idx_e
+            if isinstance(ev.get("added"), list):
+                ingest_added[jid_e] = [str(x) for x in ev["added"] if isinstance(x, str)]
+    all_live_ids: set[str] = {aid for aids in ingest_added.values() for aid in aids} | {str(fx["id"]) for fx in state_findings}
     ev_cursor = 0
     cur_phase = "plan"
     cur_code_round = 0
@@ -8151,12 +8210,20 @@ def replay_task(
             if not _council_complete(f_rec):
                 continue
             f_rec["council_ran"] = True
+            f_slot = f_rec.get("slot")
+            f_vote = cv.get(f_slot) if f_slot else None
+            filer_retracted = bool(
+                f_slot
+                and isinstance(f_vote, dict)
+                and policy.normalize_vote(f_vote.get("vote")) == "dismiss"
+            )
             o = policy.council_decide(
                 f_rec.get("severity") or "important",
                 f_rec.get("class"),
                 [v["vote"] for v in cv.values()],
                 cph,
                 carried=bool(f_rec.get("carry_to_p4")),
+                filer_retracted=filer_retracted,
             )
             f_rec["council_outcome"] = o
             f_rec["_council_settled_in_replay"] = True
@@ -8188,6 +8255,9 @@ def replay_task(
             if ev.get("kind") == "kernel" and ev.get("event") == "budget_consumed" and ev.get("budget") == "council_rework":
                 replay_council_rw = max(replay_council_rw, min(1, int(ev.get("used") or 1)))
                 continue
+            if ev.get("kind") == "council_open_trigger" and ev.get("id") and ev.get("trigger"):
+                event_council_triggers[str(ev["id"])] = str(ev["trigger"])
+                continue
             if ev.get("kind") != "approve":
                 continue
             for t in ev.get("targets") or []:
@@ -8195,7 +8265,7 @@ def replay_task(
                     continue
                 if t.startswith("dispute:"):
                     fid = t.split(":", 1)[1]
-                    v3_open.pop(fid, None)
+                    v3_open.pop(v4_to_v3.get(fid, fid), None)
                     v4_open.pop(fid, None)
                     if fid in v4_all:
                         v4_all[fid]["status"] = "accepted_dispute"
@@ -8241,6 +8311,18 @@ def replay_task(
                     c_rnd = council_round_by_fid.get(f["id"], 2)
                     if max_plan_round_by_slot.get(str(f.get("slot") or ""), 0) <= c_rnd:
                         return True
+        tslots = tstate.get("slots") if isinstance(tstate.get("slots"), dict) else {}
+        shared_spent = (
+            any(r >= 3 for r in max_plan_round_by_slot.values())
+            or (bool(tslots) and int(tstate.get("p2_split_rework_used") or 0) >= 1)
+        )
+        for f in non_def:
+            if f.get("council_ran") and f.get("council_split") and f.get("council_trigger") == "p2_residual":
+                f_slot = str(f.get("slot") or "")
+                s_round = max_plan_round_by_slot.get(f_slot, 0)
+                s_cap = int((tslots.get(f_slot) or {}).get("p2_round_cap", 2)) if f_slot in tslots else max(2, s_round)
+                if not shared_spent or s_round < s_cap:
+                    return True
         return False
 
     def _snapshot_p2() -> None:
@@ -8261,7 +8343,8 @@ def replay_task(
                 if policy.p2_residual(f) == "council" and not f.get("council_ran") and not f.get("council_votes") and quorum_err:
                     f["residual_error"] = quorum_err
                 if policy.p2_can_carry_to_p4(
-                    f, task_dir=last_task_dir, request_lines=ur_lines, risk=task_risk, split_recommended=split_rec,
+                    f, task_dir=last_task_dir, request_lines=ur_lines, risk=task_risk,
+                    split_recommended=split_rec, allow_split_carry=True,
                 )[0]:
                     cand_carry.append(f)
             if len(cand_carry) == len(non_def):
@@ -8357,13 +8440,28 @@ def replay_task(
         if mode == "council":
             if isinstance(obj.get("votes"), dict):
                 c_ph = "plan" if str(meta["candidate"] or "").startswith("plan") or cur_phase == "plan" else "code"
+                req_ids_known = jm is not None or prompt_p.is_file()
+                req_ids = set(meta.get("required") or [])
+                prompt_txt: str | None = None
                 for fid, raw_v in obj["votes"].items():
+                    if req_ids_known and fid not in req_ids:
+                        continue
                     nv = policy.normalize_vote(raw_v.get("vote") if isinstance(raw_v, dict) else raw_v)
                     if nv is None or fid not in v4_all:
                         continue
                     f_rec = v4_all[fid]
                     f_rec.setdefault("council_votes", {})[slot] = {"vote": nv}
                     f_rec["council_phase"] = c_ph
+                    trig = event_council_triggers.get(fid) or state_council_triggers.get(fid)
+                    if trig is None and prompt_p.is_file():
+                        if prompt_txt is None:
+                            prompt_txt = prompt_p.read_text(encoding="utf-8", errors="replace")
+                        if _council_prompt_has_dispute_evidence(prompt_txt, fid):
+                            trig = "dispute"
+                    if trig is None and c_ph == "plan" and res["plan_r2_jobs"] > 0 and rnd >= 2:
+                        trig = "p2_residual"
+                    if trig is not None:
+                        f_rec["council_trigger"] = trig
                     if c_ph == "plan":
                         council_round_by_fid[fid] = rnd
                     f_rec.pop("_council_settled_in_replay", None)
@@ -8384,7 +8482,7 @@ def replay_task(
             v = disp.get(fid)
             st = DISP_MAP.get(str((v.get("status") if isinstance(v, dict) else v) or "").strip().lower().replace("-", "_").replace(" ", "_"), "still_open")
             if st in ("fixed", "withdrawn"):
-                v3_open.pop(fid, None)
+                v3_open.pop(v4_to_v3.get(fid, fid), None)
                 v4_open.pop(fid, None)
                 if fid in v4_all:
                     v4_all[fid]["status"] = "withdrawn" if (st == "withdrawn" or scope == "recheck") else "closed"
@@ -8415,6 +8513,8 @@ def replay_task(
             if files is None or rfiles is None:
                 degraded.add("missing_objects")
         found_blocking = False
+        prefix = f"{'P' if mode == 'plan' else 'F'}{rnd}-"
+        job_v4_recs: list[tuple[dict[str, Any], str, int]] = []
         for it in obj.get("new") or []:
             if not isinstance(it, dict):
                 continue
@@ -8424,22 +8524,21 @@ def replay_task(
             fpath = str(it.get("file") or "").strip()
             if v3_sev not in BLOCKING_SEV or not (fpath or (mode == "plan" and summary)):
                 continue
-            prefix = f"{'P' if mode == 'plan' else 'F'}{rnd}-"
             nums[prefix] = nums.get(prefix, 0) + 1
-            fid = f"{prefix}{nums[prefix]}"
+            v3_fid = f"{prefix}{nums[prefix]}"
             ftext = lambda *keys: next((it[k].strip() for k in keys if isinstance(it.get(k), str) and it[k].strip()), "")  # noqa: E731
             v4_sev_raw = ftext("severity").lower()
             v4_fpath = policy.resolve_plan_path(ftext("file"), task_dir) if mode == "plan" else policy.norm_path(ftext("file"))
             scenario = ftext("failure_scenario") if "failure_scenario" in it else ftext("scenario", "impact")
             rec: dict[str, Any] = {
-                "id": fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(v4_sev_raw),
+                "id": v3_fid, "mode": mode, "round": rnd, "scope": scope, "slot": slot, "severity": SEV_MAP.get(v4_sev_raw),
                 "file": v4_fpath or (policy.resolve_plan_path(fpath, task_dir) if mode == "plan" else policy.norm_path(fpath)),
                 "summary": summary, "failure_scenario": scenario, "class": policy.normalize_class(it.get("class")),
                 "evidence_ref": it.get("evidence_ref") if isinstance(it.get("evidence_ref"), str) else None,
                 "caller_of": policy.norm_path(ftext("caller_of")) or None, "line": it.get("line"),
                 "verify_by": ftext("verify_by") or None, "status": "open",
             }
-            v3_open[fid] = rec
+            v3_open[v3_fid] = {**rec}
             found_blocking = True
             if not v4_sev_raw or rec["severity"] is None or not v4_fpath or not scenario:
                 decision, reason = "unverified_dropped", "missing_severity" if not v4_sev_raw else "unknown_severity" if rec["severity"] is None else "missing_file" if not v4_fpath else "missing_failure_scenario"
@@ -8457,8 +8556,111 @@ def replay_task(
                     registered_checks=meta["checks"], cand_has=lambda p: has(cand, p))
             rows.append({k: rec[k] for k in ("id", "mode", "round", "scope", "slot", "severity", "file", "summary")} | {"v4": decision, "reason": reason})
             if decision == "blocking":
-                v4_open[fid] = rec
-                v4_all[fid] = rec
+                job_v4_recs.append((rec, v3_fid, len(rows) - 1))
+
+        if job_v4_recs:
+            def _bump_v4(fid_s: str, pfx: str) -> None:
+                if fid_s.startswith(pfx) and fid_s[len(pfx):].isdigit():
+                    v4_nums[pfx] = max(v4_nums.get(pfx, 0), int(fid_s[len(pfx):]))
+
+            def _alloc_v4(pfx: str, reserved: set[str]) -> str:
+                n = v4_nums.get(pfx, 0) + 1
+                while (cand_id := f"{pfx}{n}") in v4_all or cand_id in reserved:
+                    n += 1
+                v4_nums[pfx] = n
+                return cand_id
+
+            def _match_state_fid(r_obj: dict[str, Any], allowed: set[str] | None, *, strict: bool) -> str | None:
+                for fx in state_findings:
+                    fxid = str(fx["id"])
+                    if fxid in used_state_ids or fxid in v4_all:
+                        continue
+                    if allowed is not None and fxid not in allowed:
+                        continue
+                    if fx.get("mode") != r_obj["mode"] or int(fx.get("round") or 0) != int(r_obj["round"]):
+                        continue
+                    if fx.get("slot") != r_obj["slot"] or fx.get("file") != r_obj["file"]:
+                        continue
+                    if strict and _single_line(fx.get("summary", "")) != _single_line(r_obj["summary"]):
+                        continue
+                    if not strict and (fx.get("severity") != r_obj["severity"] or fx.get("class") != r_obj["class"]):
+                        continue
+                    used_state_ids.add(fxid)
+                    return fxid
+                return None
+
+            def _prompt_summary_map() -> dict[str, str]:
+                nonlocal prompt_summaries_cache
+                if prompt_summaries_cache is not None:
+                    return prompt_summaries_cache
+                pmap: dict[str, str] = {}
+                for _, rep_p, _, _ in verified_jobs:
+                    pp = rep_p.with_name(rep_p.name.replace(".reply.md", ".prompt.md"))
+                    if not pp.is_file():
+                        continue
+                    for pm in re.finditer(r"^- \*\*([PF]\d+-\d+)\*\* \([^)]*\): (.+)$", pp.read_text(encoding="utf-8", errors="replace"), re.M):
+                        pmap.setdefault(pm.group(1), _single_line(pm.group(2)))
+                prompt_summaries_cache = pmap
+                return pmap
+
+            assigned: list[str | None] = [None] * len(job_v4_recs)
+            if jid in ingest_added:
+                added_ids = [aid for aid in ingest_added[jid] if aid not in v4_all]
+                if len(added_ids) == len(job_v4_recs):
+                    assigned = list(added_ids)
+                    used_state_ids.update(added_ids)
+                elif added_ids:
+                    rem_added = list(added_ids)
+                    # Phase 1: strict state match across all candidates before any loose match.
+                    for idx_r, (rec_i, _, _) in enumerate(job_v4_recs):
+                        if mid := _match_state_fid(rec_i, set(rem_added), strict=True):
+                            assigned[idx_r] = mid
+                            rem_added.remove(mid)
+                    # Phase 2: prompt summary match across remaining unmatched candidates.
+                    if rem_added:
+                        pmap = _prompt_summary_map()
+                        for idx_r, (rec_i, _, _) in enumerate(job_v4_recs):
+                            if assigned[idx_r] is not None:
+                                continue
+                            s_line = _single_line(rec_i["summary"])
+                            hit = next((aid for aid in rem_added if pmap.get(aid) == s_line), None)
+                            if hit:
+                                assigned[idx_r] = hit
+                                rem_added.remove(hit)
+                                used_state_ids.add(hit)
+                    # Phase 3: loose state match only after all strict & prompt matches settle.
+                    if rem_added:
+                        for idx_r, (rec_i, _, _) in enumerate(job_v4_recs):
+                            if assigned[idx_r] is not None:
+                                continue
+                            if mid := _match_state_fid(rec_i, set(rem_added), strict=False):
+                                assigned[idx_r] = mid
+                                rem_added.remove(mid)
+                    unmatched_idx = [i for i, a in enumerate(assigned) if a is None]
+                    if rem_added and len(unmatched_idx) == len(rem_added):
+                        for idx_r, aid in zip(unmatched_idx, rem_added):
+                            assigned[idx_r] = aid
+                            used_state_ids.add(aid)
+                for idx_r, (rec_i, _, _) in enumerate(job_v4_recs):
+                    if assigned[idx_r] is None:
+                        assigned[idx_r] = _alloc_v4(prefix, all_live_ids)
+            if jid not in ingest_added:
+                for strict_pass in (True, False):
+                    for idx_r, (rec_i, _, _) in enumerate(job_v4_recs):
+                        if assigned[idx_r] is None:
+                            assigned[idx_r] = _match_state_fid(rec_i, None, strict=strict_pass)
+                for idx_r, (rec_i, _, _) in enumerate(job_v4_recs):
+                    if assigned[idx_r] is None:
+                        assigned[idx_r] = _alloc_v4(prefix, all_live_ids)
+
+            for (rec_i, v3_fid_i, row_idx), v4_fid in zip(job_v4_recs, assigned):
+                assert v4_fid is not None
+                _bump_v4(v4_fid, prefix)
+                rec_i["id"] = v4_fid
+                rows[row_idx]["id"] = v4_fid
+                v4_open[v4_fid] = rec_i
+                v4_all[v4_fid] = rec_i
+                v4_to_v3[v4_fid] = v3_fid_i
         if mode == "code" and scope == "regression_only":
             files, err = diff_files(repo, meta["from_tree"], cand) if git_ok else (None, "git unavailable")
             files = product_files(files, auth_tdirs, meta["checks"])

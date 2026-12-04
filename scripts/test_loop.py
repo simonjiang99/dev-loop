@@ -1804,6 +1804,11 @@ class DevLoopV4Tests(_V4Harness):
 
     def test_v4_12_p2_irreversible_council_quorum_votes_and_blocker_never_dismissed(self) -> None:
         run_id, council = self.irreversible_after_r2("11-25-irrev")
+        # Pin legacy council_rev=0 so unanimous dismiss still exercises non-retracted Blocker blocking;
+        # council_rev>=1 filer retraction is covered in test_review_calibration.py.
+        st = self.state(run_id)
+        st["task"]["council_rev"] = 0
+        self.state_path(run_id).write_text(json.dumps(st), encoding="utf-8")
         # gemini (orchestrator) wrote the plan; gpt + claude are the two non-author jurors.
         self.assertEqual([(j["mode"], j["slot"]) for j in council["jobs"]], [("council", "reviewer_1"), ("council", "reviewer_2")])
         j1, j2 = council["jobs"]
