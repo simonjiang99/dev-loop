@@ -60,7 +60,7 @@ class TestRepoInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lint-purity-") as td:
             root = _copy_minimal_repo(Path(td))
             (root / "scripts" / "devloop" / "policy.py").write_text(
-                "from __future__ import annotations\nimport subprocess\n",
+                "from __future__ import annotations\nimport subprocess\nfrom urllib import request\n",
                 encoding="utf-8",
             )
             (root / "scripts" / "devloop" / "quota.py").write_text(
@@ -68,15 +68,16 @@ class TestRepoInvariants(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "scripts" / "probe" / "devloop_probe.py").write_text(
-                "import devloop.policy\n",
+                "from scripts.devloop import policy\n",
                 encoding="utf-8",
             )
             errs = lint_repo.check_devloop_purity(root)
             joined = "\n".join(errs)
             self.assertIn("forbidden impure import `subprocess`", joined)
+            self.assertIn("forbidden impure import `urllib.request`", joined)
             self.assertIn("pure module cannot import `os`", joined)
             self.assertIn("pure module cannot call `open()`", joined)
-            self.assertIn("probe module must stay decoupled from `devloop.policy`", joined)
+            self.assertIn("probe module must stay decoupled from `scripts.devloop`", joined)
 
     def test_py39_compat_catches_missing_future_and_310_runtime_apis(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-py39-") as td:
@@ -156,13 +157,34 @@ class TestRepoInvariants(unittest.TestCase):
             sub_flags, _, _, _, load_errs = lint_repo._load_loop_contracts(root)
             self.assertEqual(load_errs, [])
             (root / "SKILL.md").write_text(
-                "Run `loop.py start --nonexistent-flag 1` and `loop.py bogus-cmd --run x`.\n",
+                "Run `loop.py start --nonexistent-flag 1`, `loop.py start --risk_bad`, "
+                "`loop.py dispute --evidence \"output includes --bogus\"`, and `loop.py bogus-cmd --run x`.\n",
                 encoding="utf-8",
             )
             errs = lint_repo.check_cli_and_skill_sync(root, sub_flags)
             joined = "\n".join(errs)
             self.assertIn("unknown flag `--nonexistent-flag`", joined)
+            self.assertIn("unknown flag `--risk_bad`", joined)
+            self.assertNotIn("--bogus", joined)
             self.assertIn("unknown loop.py subcommand `bogus-cmd`", joined)
+
+    def test_manifest_schema_catches_non_object_duplicates_and_bad_verify(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lint-manifest-") as td:
+            root = _copy_minimal_repo(Path(td))
+            (root / ".devloop" / "manifest.json").write_text("[]", encoding="utf-8")
+            self.assertTrue(any("JSON object" in e for e in lint_repo.check_manifest_schema(root)))
+            (root / ".devloop" / "manifest.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "gate": [{"name": "x", "cmd": "true"}, {"name": "x", "cmd": "false"}],
+                    "verify": [{"name": "v1", "cmd": "true", "covers": []}],
+                }),
+                encoding="utf-8",
+            )
+            errs = lint_repo.check_manifest_schema(root)
+            joined = "\n".join(errs)
+            self.assertIn("duplicate gate name `x`", joined)
+            self.assertIn("verify[0] requires non-empty string list `covers`", joined)
 
     def test_standalone_test_import_and_cli_help_completeness(self) -> None:
         with tempfile.TemporaryDirectory(prefix="lint-timport-") as td:

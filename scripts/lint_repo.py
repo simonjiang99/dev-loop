@@ -38,7 +38,8 @@ VERSIONED_MODEL_RE = re.compile(
 )
 PLACEHOLDER_RE = re.compile(r"\{\{[a-z0-9_]+\}\}")
 SKILL_CLI_RE = re.compile(r"`(?:python3\s+\S+/)?loop\.py\s+([a-z][a-z0-9-]*)([^`]*)`")
-CLI_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]*)")
+CLI_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]+)")
+QUOTED_STR_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -95,7 +96,11 @@ def _iter_imported_names(tree: ast.Module) -> list[tuple[int, str, str]]:
             for alias in node.names:
                 out.append((node.lineno, alias.name.split(".", 1)[0], alias.name))
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            out.append((node.lineno, node.module.split(".", 1)[0], node.module))
+            root_pkg = node.module.split(".", 1)[0]
+            out.append((node.lineno, root_pkg, node.module))
+            for alias in node.names:
+                if alias.name != "*":
+                    out.append((node.lineno, root_pkg, f"{node.module}.{alias.name}"))
     return out
 
 
@@ -136,7 +141,8 @@ def check_devloop_purity(repo_root: Path) -> list[str]:
                 errs.append(perr or f"{rel}: parse failed")
                 continue
             for lineno, root_pkg, full_mod in _iter_imported_names(tree):
-                if root_pkg in ("devloop", "loop"):
+                parts = full_mod.split(".")
+                if root_pkg in ("devloop", "loop") or any(p in ("devloop", "loop") for p in parts):
                     errs.append(f"{rel}:{lineno}: probe module must stay decoupled from `{full_mod}`")
     return errs
 
@@ -185,14 +191,18 @@ def check_py39_compat(repo_root: Path, *, run_py39_import: bool = True) -> list[
     if run_py39_import and Path("/usr/bin/python3").is_file():
         probe_cmd = [
             "/usr/bin/python3", "-c",
-            "import sys; sys.path.insert(0, sys.argv[1]); "
-            "import devloop.kernel, devloop.policy, devloop.ledger, devloop.quota, loop, lint_repo",
+            "import ast, pathlib, sys; "
+            "sdir = pathlib.Path(sys.argv[1]); "
+            "[ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for p in sorted(sdir.rglob('*.py')) if '__pycache__' not in p.parts]; "
+            "sys.path.insert(0, str(sdir)); "
+            "sys.path.insert(0, str(sdir / 'probe')); "
+            "import devloop.kernel, devloop.policy, devloop.ledger, devloop.quota, devloop_probe, loop, lint_repo",
             str(scripts_dir),
         ]
         res = subprocess.run(probe_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout).strip().splitlines()[-1:] or ["unknown error"]
-            errs.append(f"/usr/bin/python3 import check failed: {detail[0]}")
+            errs.append(f"/usr/bin/python3 syntax/import check failed: {detail[0]}")
     return errs
 
 
@@ -303,15 +313,40 @@ def check_manifest_schema(repo_root: Path) -> list[str]:
         m = json.loads(mpath.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return [f".devloop/manifest.json: invalid JSON ({exc})"]
-    if not isinstance(m, dict) or m.get("schema") != 1:
+    if not isinstance(m, dict):
+        return [".devloop/manifest.json: root must be a JSON object"]
+    if m.get("schema") != 1:
         errs.append(".devloop/manifest.json: schema must be 1")
     gates = m.get("gate")
     if not isinstance(gates, list) or not gates:
         errs.append(".devloop/manifest.json: gate must be a non-empty list")
     else:
+        seen_gates: set[str] = set()
         for idx, g in enumerate(gates):
             if not isinstance(g, dict) or not str(g.get("name") or "").strip() or not str(g.get("cmd") or "").strip():
                 errs.append(f".devloop/manifest.json: gate[{idx}] requires non-empty name and cmd")
+                continue
+            gname = str(g["name"]).strip()
+            if gname in seen_gates:
+                errs.append(f".devloop/manifest.json: duplicate gate name `{gname}`")
+            seen_gates.add(gname)
+    raw_verify = m.get("verify")
+    if raw_verify is not None:
+        if not isinstance(raw_verify, list):
+            errs.append(".devloop/manifest.json: verify must be a list")
+        else:
+            seen_verify: set[str] = set()
+            for idx, v in enumerate(raw_verify):
+                if not isinstance(v, dict) or not str(v.get("name") or "").strip() or not str(v.get("cmd") or "").strip():
+                    errs.append(f".devloop/manifest.json: verify[{idx}] requires non-empty name and cmd")
+                    continue
+                vname = str(v["name"]).strip()
+                if vname in seen_verify:
+                    errs.append(f".devloop/manifest.json: duplicate verify name `{vname}`")
+                seen_verify.add(vname)
+                covers = v.get("covers")
+                if not isinstance(covers, list) or not covers or any(not isinstance(c, str) or not c.strip() for c in covers):
+                    errs.append(f".devloop/manifest.json: verify[{idx}] requires non-empty string list `covers`")
     for p in m.get("protect") or []:
         if not isinstance(p, str) or not p.strip():
             errs.append(".devloop/manifest.json: protect entries must be non-empty strings")
@@ -466,7 +501,8 @@ def check_cli_and_skill_sync(repo_root: Path, sub_flags: dict[str, set[str]]) ->
                 errs.append(f"SKILL.md:{lineno}: unknown loop.py subcommand `{cmd}`")
                 continue
             valid = sub_flags[cmd]
-            for flag in CLI_FLAG_RE.findall(rest):
+            unquoted = QUOTED_STR_RE.sub("", rest)
+            for flag in CLI_FLAG_RE.findall(unquoted):
                 if flag not in valid:
                     errs.append(f"SKILL.md:{lineno}: unknown flag `{flag}` for `loop.py {cmd}`")
     return errs
