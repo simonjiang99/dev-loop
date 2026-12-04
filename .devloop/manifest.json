@@ -2,6 +2,7 @@
   "schema": 1,
   "gate": [
     {"name": "py39-compile", "cmd": "/usr/bin/python3 -m compileall -f -q scripts"},
+    {"name": "repo-lint", "cmd": "/usr/bin/python3 scripts/lint_repo.py"},
     {"name": "unit", "cmd": "python3 -m unittest discover -s scripts -q"}
   ],
   "protect": ["roles.json", "scripts/devloop/kernel.py"],

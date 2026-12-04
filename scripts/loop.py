@@ -3885,6 +3885,23 @@ def rework_context_block(state: dict[str, Any], job: dict[str, Any]) -> str:
             )
     return _guard_non_required_block("\n## Rework & Impact Context\n" + "\n".join(rows) + "\n", allow_first_line=False)
 
+V4_BLOCK_PLACEHOLDERS = frozenset({
+    "{{decisions_block}}", "{{checklist_block}}", "{{inline_diff_block}}",
+    "{{acceptance_tests_block}}", "{{rework_context_block}}", "{{task_docs_note}}",
+})
+IMPLEMENTER_PLACEHOLDERS = frozenset({
+    "{{implement_phase}}", "{{task_dir}}", "{{task_docs_note}}", "{{base_sha}}",
+    "{{user_request_block}}", "{{base_review_md_block}}", "{{decisions_block}}",
+    "{{gates_and_boundaries_block}}", "{{hotspot_block}}", "{{work_items_block}}",
+})
+JOB_PLACEHOLDERS = frozenset({
+    "{{review_job_id}}", "{{slot}}", "{{round}}", "{{review_scope}}", "{{task_dir}}", "{{base_sha}}",
+    "{{max_rounds}}", "{{candidate_tree}}", "{{diff_command}}", "{{verification_summary}}",
+    "{{contract_drift_notice}}", "{{base_review_md_block}}", "{{required_findings_block}}", "{{taste_block}}",
+    "{{json_skeleton}}", "{{user_request_block}}", "{{suppression_block}}", "{{shortcut_block}}",
+}) | V4_BLOCK_PLACEHOLDERS
+
+
 def render_v4_blocks(repo: Path, state: dict[str, Any], job: dict[str, Any]) -> dict[str, str]:
     task = state["task"]
     out = {
@@ -8987,7 +9004,7 @@ def cmd_correct_report(args: argparse.Namespace) -> None:
         },
     })
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="loop.py", description="dev-loop v4 deterministic control engine")
     sub = p.add_subparsers(dest="cmd", required=True)
     cli_specs: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = [
@@ -9026,7 +9043,11 @@ def main() -> None:
         sp = sub.add_parser(name)
         for flag, kw in flags:
             sp.add_argument(flag, **kw)
-    args = p.parse_args()
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
     {
         "start": cmd_start, "next": cmd_next, "snapshot": cmd_snapshot, "ingest": cmd_ingest,
         "dispute": cmd_dispute, "approve": cmd_approve, "wake": cmd_wake,
