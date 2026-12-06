@@ -363,6 +363,74 @@ def validate_disposition(action: str, reason: str | None, note: str | None) -> s
     return None
 
 
+def eval_family_quota_ok(
+    family_cfg: dict[str, Any],
+    raw_entries: list[Any],
+    quota_policy: dict[str, Any],
+    *,
+    parse_balance_fn: Any,
+) -> tuple[bool, str]:
+    """Pure quota floor check for one reviewer family using existing role_floors / balance_floors."""
+    sources = [s for s in (family_cfg.get("quota_sources") or []) if isinstance(s, dict)]
+    if not sources or not raw_entries:
+        return True, "unmetered"
+    ignored = {str(w).lower() for w in (quota_policy.get("ignored_windows") or [])}
+    rfl = (quota_policy.get("role_floors") or {}).get("reviewer") or {"5h": 10.0, "7d": 8.0}
+    f5 = float(rfl.get("5h", 10.0))
+    f7 = float(rfl.get("7d", 8.0))
+    bfloors = quota_policy.get("balance_floors") or {}
+
+    for src in sources:
+        prov = str(src.get("provider") or "").strip()
+        kind = str(src.get("kind") or "subscription").strip()
+        pool_filter = src.get("pool")
+        user_filter = src.get("user")
+        matches = [
+            e for e in raw_entries
+            if isinstance(e, dict)
+            and e.get("provider") == prov
+            and (not user_filter or e.get("user") == user_filter)
+            and (
+                (kind == "subscription" and e.get("kind") in ("subscription", "plan", None))
+                or e.get("kind") == kind
+            )
+        ]
+        if not matches:
+            return False, f"provider `{prov}` missing from quota snapshot"
+        for entry in matches:
+            if entry.get("error"):
+                return False, f"{prov}: {entry['error']}"
+            if kind == "balance":
+                if entry.get("balance") is None:
+                    continue
+                amt, cur = parse_balance_fn(entry.get("balance"))
+                if amt is None or cur is None:
+                    return False, f"{prov}: unparseable balance"
+                fl = float(src.get("floor", bfloors.get(cur, bfloors.get("default", 0.0))))
+                if amt <= fl:
+                    return False, f"{prov}: balance {amt} <= floor {fl} {cur}"
+                continue
+            for w in entry.get("windows") or []:
+                if not isinstance(w, dict):
+                    continue
+                wn = str(w.get("name") or "")
+                if wn.lower() in ignored or w.get("unlimited") is True:
+                    continue
+                if pool_filter:
+                    wp = w.get("pool")
+                    if (wp is not None and wp != pool_filter) or (wp is None and str(pool_filter).lower() not in wn.lower()):
+                        continue
+                rem = w.get("remaining")
+                if not isinstance(rem, (int, float)) or isinstance(rem, bool):
+                    continue
+                low_w = wn.lower()
+                floor = f5 if ("5h" in low_w or "5 hour" in low_w) else f7 if ("7d" in low_w or "7 day" in low_w or "week" in low_w) else max(f5, f7)
+                if float(rem) < floor:
+                    resets = w.get("resetsAt") or "unknown"
+                    return False, f"{prov}/{wn}: {rem:.1f}% < {floor:.1f}% (resets {resets})"
+    return True, "ok"
+
+
 # ---------------------------------------------------------------------------
 # Diff hunk parser & whole-file suppression scanner (Python + JS/TS + audit)
 # ---------------------------------------------------------------------------

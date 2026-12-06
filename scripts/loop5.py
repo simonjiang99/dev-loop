@@ -20,7 +20,7 @@ _REPO_DEFAULT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from devloop5 import policy, review, state as st, store, verify as verify_mod
+from devloop5 import policy, review, runner, state as st, store, verify as verify_mod
 
 
 def _load_roles(repo: Path) -> dict[str, Any]:
@@ -186,14 +186,17 @@ def cmd_verify(repo: Path, args: argparse.Namespace) -> int:
 
 
 def cmd_review(repo: Path, args: argparse.Namespace) -> int:
-    return _emit(
-        {
-            "status": "HALT",
-            "reason": "REVIEW_NOT_YET_IMPLEMENTED_IN_S1",
-            "hint": "S2 wires the detached snapshot-worktree review runner into `review`.",
-        },
-        rc=20,
+    roles = _load_roles(repo)
+    res = runner.run_review(
+        repo,
+        roles,
+        phase=args.phase,
+        mode=args.mode,
+        wait_s=int(args.wait),
+        force=bool(args.force),
     )
+    rc = 0 if res.get("status") in ("OK", "RUNNING", "EXTERNAL_PENDING") else 20
+    return _emit(res, rc=rc)
 
 
 def cmd_decide(repo: Path, args: argparse.Namespace) -> int:
@@ -307,7 +310,7 @@ def cmd_finish(repo: Path, args: argparse.Namespace) -> int:
         report_path = store.slice_artifacts_dir(repo, str(slice_state["slice_id"])) / "report.md"
         store.atomic_write(report_path, report_md)
         arch = store.archive_slice_state(repo, slice_state)
-        store.append_stats_rows(repo, [{
+        stats_rows: list[dict[str, Any]] = [{
             "ts": store.utc_now_iso(),
             "schema_version": 5,
             "row": "slice",
@@ -320,7 +323,29 @@ def cmd_finish(repo: Path, args: argparse.Namespace) -> int:
             "review_jobs": int((slice_state.get("cost") or {}).get("review_jobs", 0)),
             "reviewer_seconds": float((slice_state.get("cost") or {}).get("reviewer_seconds", 0.0)),
             "findings_total": len((slice_state.get("review") or {}).get("findings") or []),
-        }])
+        }]
+        disps = slice_state.get("dispositions") or {}
+        rev_findings = (slice_state.get("review") or {}).get("findings") or []
+        for slot, rinfo in sorted(((slice_state.get("review") or {}).get("reviewers") or {}).items()):
+            slot_f = [f for f in rev_findings if f.get("reviewer") == slot]
+            adopted_n = sum(1 for f in slot_f if (disps.get(str(f.get("id"))) or {}).get("action") == "adopt")
+            stats_rows.append({
+                "ts": store.utc_now_iso(),
+                "schema_version": 5,
+                "row": "reviewer",
+                "slice_id": slice_state["slice_id"],
+                "branch": branch,
+                "slot": slot,
+                "family": rinfo.get("family"),
+                "model": rinfo.get("model"),
+                "status": rinfo.get("status"),
+                "jobs": 1,
+                "raised": len(slot_f),
+                "fixed": adopted_n,
+                "deferred_or_rejected": len(slot_f) - adopted_n,
+                "elapsed_s": float(rinfo.get("elapsed_s", 0.0)),
+            })
+        store.append_stats_rows(repo, stats_rows)
         return _emit(
             {
                 "status": "OK",
@@ -378,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument("--phase", choices=("plan", "code"), default="code", help="Review phase.")
     p_review.add_argument("--mode", choices=("cli", "external"), default="cli", help="Execution mode.")
     p_review.add_argument("--wait", type=int, default=300, help="Bounded wait seconds before returning RUNNING.")
+    p_review.add_argument("--force", action="store_true", help="Force optional review on smoke (L0) or re-run.")
 
     p_decide = sub.add_parser("decide", help="Record structured disposition for a review finding or deleted test.")
     p_decide.add_argument("--finding", default="", help="Finding ID (e.g. F1).")
