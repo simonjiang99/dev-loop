@@ -17,14 +17,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+DEVLOOP_SDK_FORBIDDEN_IMPORTS = frozenset({
+    "requests", "httpx", "anthropic", "openai", "google", "litellm", "pexpect",
+})
 DEVLOOP_FORBIDDEN_IMPORTS = frozenset({
     "subprocess", "shutil", "http", "socket", "ftplib", "ssl", "multiprocessing",
     "ctypes", "pty", "pexpect", "webbrowser", "requests", "httpx",
     "anthropic", "openai", "google", "litellm",
 })
 DEVLOOP_FORBIDDEN_SUBMODULES = frozenset({"urllib.request", "urllib.error"})
-DEVLOOP_IO_MODULES = frozenset({"ledger.py"})
-PURE_FORBIDDEN_IMPORTS = frozenset({"os", "pathlib", "tempfile", "glob", "sys", "time", "random"})
+DEVLOOP_IO_MODULES = frozenset({"ledger.py", "store.py", "verify.py", "runner.py"})
+PURE_FORBIDDEN_IMPORTS = frozenset({"os", "pathlib", "tempfile", "glob", "sys", "time", "random", "fcntl", "signal"})
 PURE_FORBIDDEN_BUILTINS = frozenset({"open", "print", "input", "eval", "exec", "__import__"})
 PURE_FORBIDDEN_ATTR_CALLS = frozenset({"now", "utcnow", "today", "system", "popen"})
 
@@ -106,31 +109,37 @@ def _iter_imported_names(tree: ast.Module) -> list[tuple[int, str, str]]:
 
 def check_devloop_purity(repo_root: Path) -> list[str]:
     errs: list[str] = []
-    devloop_dir = repo_root / "scripts" / "devloop"
-    if not devloop_dir.is_dir():
-        return [f"missing directory: {devloop_dir.relative_to(repo_root)}"]
+    pkg_dirs = [repo_root / "scripts" / "devloop"]
+    v5_dir = repo_root / "scripts" / "devloop5"
+    if v5_dir.is_dir():
+        pkg_dirs.append(v5_dir)
+    if not pkg_dirs[0].is_dir():
+        return [f"missing directory: {pkg_dirs[0].relative_to(repo_root)}"]
 
-    for path in sorted(devloop_dir.glob("*.py")):
-        rel = path.relative_to(repo_root).as_posix()
-        tree, perr = _parse_py(path)
-        if perr or tree is None:
-            errs.append(perr or f"{rel}: parse failed")
-            continue
-        is_pure = path.name not in DEVLOOP_IO_MODULES
-        for lineno, root_pkg, full_mod in _iter_imported_names(tree):
-            if root_pkg in DEVLOOP_FORBIDDEN_IMPORTS or full_mod in DEVLOOP_FORBIDDEN_SUBMODULES:
-                errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in scripts/devloop/")
-            if is_pure and root_pkg in PURE_FORBIDDEN_IMPORTS:
-                errs.append(f"{rel}:{lineno}: pure module cannot import `{full_mod}`")
-        if not is_pure:
-            continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
+    for devloop_dir in pkg_dirs:
+        for path in sorted(devloop_dir.glob("*.py")):
+            rel = path.relative_to(repo_root).as_posix()
+            tree, perr = _parse_py(path)
+            if perr or tree is None:
+                errs.append(perr or f"{rel}: parse failed")
                 continue
-            if isinstance(node.func, ast.Name) and node.func.id in PURE_FORBIDDEN_BUILTINS:
-                errs.append(f"{rel}:{node.lineno}: pure module cannot call `{node.func.id}()`")
-            if isinstance(node.func, ast.Attribute) and node.func.attr in PURE_FORBIDDEN_ATTR_CALLS:
-                errs.append(f"{rel}:{node.lineno}: pure module cannot call `.{node.func.attr}()`")
+            is_pure = path.name not in DEVLOOP_IO_MODULES
+            for lineno, root_pkg, full_mod in _iter_imported_names(tree):
+                if root_pkg in DEVLOOP_SDK_FORBIDDEN_IMPORTS:
+                    errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in {devloop_dir.relative_to(repo_root).as_posix()}/")
+                elif is_pure and (root_pkg in DEVLOOP_FORBIDDEN_IMPORTS or full_mod in DEVLOOP_FORBIDDEN_SUBMODULES):
+                    errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in {devloop_dir.relative_to(repo_root).as_posix()}/")
+                if is_pure and root_pkg in PURE_FORBIDDEN_IMPORTS:
+                    errs.append(f"{rel}:{lineno}: pure module cannot import `{full_mod}`")
+            if not is_pure:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Name) and node.func.id in PURE_FORBIDDEN_BUILTINS:
+                    errs.append(f"{rel}:{node.lineno}: pure module cannot call `{node.func.id}()`")
+                if isinstance(node.func, ast.Attribute) and node.func.attr in PURE_FORBIDDEN_ATTR_CALLS:
+                    errs.append(f"{rel}:{node.lineno}: pure module cannot call `.{node.func.attr}()`")
 
     probe_dir = repo_root / "scripts" / "probe"
     if probe_dir.is_dir():
@@ -476,7 +485,7 @@ def check_cli_and_skill_sync(repo_root: Path, sub_flags: dict[str, set[str]]) ->
     return errs
 
 
-LOCAL_SCRIPT_MODULES = frozenset({"devloop", "loop", "lint_repo", "test_loop"})
+LOCAL_SCRIPT_MODULES = frozenset({"devloop", "devloop5", "loop", "loop5", "lint_repo", "test_loop"})
 REQUIRED_START_HELP_FLAGS = ("--goal", "--risk", "--ephemeral", "--accept", "--task-dir")
 
 
