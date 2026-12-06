@@ -15,20 +15,21 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any, Iterable
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from devloop.store import SNAP_EXCLUDE_PATHS
 
 EX_TEMPFAIL = 75
 DEFAULT_EVIDENCE_ROOT = Path.home() / ".local" / "state" / "devloop" / "evidence"
 VALID_TIERS = ("A", "B")
 VALID_DRIVERS = ("ego-browser", "orca-browser", "playwright", "curl", "wechatide", "agent-desktop")
 REQUIRED_HEADINGS = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup", "Gotchas", "Ideas")
-SNAP_EXCLUDE_PATHS = (
-    ".trellis/decisions.jsonl",
-    ".devloop/decisions.jsonl",
-    ".devloop/.runtime",
-    ".trellis/workspace/.devloop",
-)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _H2_RE = re.compile(r"^##\s+(.+?)\s*#*\s*$")

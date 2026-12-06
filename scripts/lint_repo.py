@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic repository architecture, compatibility, suppression, and contract linter.
+"""Deterministic repository architecture, compatibility, suppression, and contract linter (v5).
 
 Replaces unenforceable prose rules with AST, schema, runtime-import, and contract checks.
 Runs cleanly under Python 3.9+ with stdlib only.
@@ -26,7 +26,7 @@ DEVLOOP_FORBIDDEN_IMPORTS = frozenset({
     "anthropic", "openai", "google", "litellm",
 })
 DEVLOOP_FORBIDDEN_SUBMODULES = frozenset({"urllib.request", "urllib.error"})
-DEVLOOP_IO_MODULES = frozenset({"ledger.py", "store.py", "verify.py", "runner.py"})
+DEVLOOP_IO_MODULES = frozenset({"store.py", "verify.py", "runner.py"})
 PURE_FORBIDDEN_IMPORTS = frozenset({"os", "pathlib", "tempfile", "glob", "sys", "time", "random", "fcntl", "signal"})
 PURE_FORBIDDEN_BUILTINS = frozenset({"open", "print", "input", "eval", "exec", "__import__"})
 PURE_FORBIDDEN_ATTR_CALLS = frozenset({"now", "utcnow", "today", "system", "popen"})
@@ -36,13 +36,17 @@ PY310_TYPING_NAMES = frozenset({
     "TypeGuard", "ParamSpec", "Concatenate", "Unpack", "TypeVarTuple",
 })
 VERSIONED_MODEL_RE = re.compile(
-    r"\b(?:claude-(?:opus|sonnet|haiku)-\d|gemini-\d+(?:\.\d+)?-(?:neon|carbon|pro|flash)|gpt-\d+\.\d+-[a-z0-9]+)\b",
+    r"\b(?:claude-(?:opus|sonnet|haiku|fable)-\d|gemini-\d+(?:\.\d+)?-(?:neon|carbon|hydrogen|pro|flash)|gpt-\d+(?:\.\d+)?-[a-z0-9]+)\b",
     re.I,
 )
 PLACEHOLDER_RE = re.compile(r"\{\{[a-z0-9_]+\}\}")
 SKILL_CLI_RE = re.compile(r"`(?:python3\s+\S+/)?loop\.py\s+([a-z][a-z0-9-]*)([^`]*)`")
 CLI_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]+)")
 QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'')
+
+LOCAL_SCRIPT_MODULES = frozenset({"devloop", "loop", "lint_repo", "verify_report", "lessons_hook"})
+REQUIRED_START_HELP_FLAGS = ("--goal", "--profile", "--accept", "--non-goal", "--mechanism")
+MAX_SKILL_BYTES = 2600
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -92,7 +96,6 @@ def _has_type_annotations(tree: ast.Module) -> bool:
 
 
 def _iter_imported_names(tree: ast.Module) -> list[tuple[int, str, str]]:
-    """Return (lineno, root_pkg, full_module) for every import statement."""
     out: list[tuple[int, str, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -109,60 +112,40 @@ def _iter_imported_names(tree: ast.Module) -> list[tuple[int, str, str]]:
 
 def check_devloop_purity(repo_root: Path) -> list[str]:
     errs: list[str] = []
-    pkg_dirs = [repo_root / "scripts" / "devloop"]
-    v5_dir = repo_root / "scripts" / "devloop5"
-    if v5_dir.is_dir():
-        pkg_dirs.append(v5_dir)
-    if not pkg_dirs[0].is_dir():
-        return [f"missing directory: {pkg_dirs[0].relative_to(repo_root)}"]
+    devloop_dir = repo_root / "scripts" / "devloop"
+    if not devloop_dir.is_dir():
+        return [f"missing directory: {devloop_dir.relative_to(repo_root)}"]
 
-    for devloop_dir in pkg_dirs:
-        for path in sorted(devloop_dir.glob("*.py")):
-            rel = path.relative_to(repo_root).as_posix()
-            tree, perr = _parse_py(path)
-            if perr or tree is None:
-                errs.append(perr or f"{rel}: parse failed")
+    for path in sorted(devloop_dir.glob("*.py")):
+        rel = path.relative_to(repo_root).as_posix()
+        tree, perr = _parse_py(path)
+        if perr or tree is None:
+            errs.append(perr or f"{rel}: parse failed")
+            continue
+        is_pure = path.name not in DEVLOOP_IO_MODULES
+        for lineno, root_pkg, full_mod in _iter_imported_names(tree):
+            if root_pkg in DEVLOOP_SDK_FORBIDDEN_IMPORTS:
+                errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in scripts/devloop/")
+            elif is_pure and (root_pkg in DEVLOOP_FORBIDDEN_IMPORTS or full_mod in DEVLOOP_FORBIDDEN_SUBMODULES):
+                errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in scripts/devloop/")
+            if is_pure and root_pkg in PURE_FORBIDDEN_IMPORTS:
+                errs.append(f"{rel}:{lineno}: pure module cannot import `{full_mod}`")
+        if not is_pure:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
                 continue
-            is_pure = path.name not in DEVLOOP_IO_MODULES
-            for lineno, root_pkg, full_mod in _iter_imported_names(tree):
-                if root_pkg in DEVLOOP_SDK_FORBIDDEN_IMPORTS:
-                    errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in {devloop_dir.relative_to(repo_root).as_posix()}/")
-                elif is_pure and (root_pkg in DEVLOOP_FORBIDDEN_IMPORTS or full_mod in DEVLOOP_FORBIDDEN_SUBMODULES):
-                    errs.append(f"{rel}:{lineno}: forbidden impure import `{full_mod}` in {devloop_dir.relative_to(repo_root).as_posix()}/")
-                if is_pure and root_pkg in PURE_FORBIDDEN_IMPORTS:
-                    errs.append(f"{rel}:{lineno}: pure module cannot import `{full_mod}`")
-            if not is_pure:
-                continue
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                if isinstance(node.func, ast.Name) and node.func.id in PURE_FORBIDDEN_BUILTINS:
-                    errs.append(f"{rel}:{node.lineno}: pure module cannot call `{node.func.id}()`")
-                if isinstance(node.func, ast.Attribute) and node.func.attr in PURE_FORBIDDEN_ATTR_CALLS:
-                    errs.append(f"{rel}:{node.lineno}: pure module cannot call `.{node.func.attr}()`")
-
-    probe_dir = repo_root / "scripts" / "probe"
-    if probe_dir.is_dir():
-        for path in sorted(probe_dir.glob("*.py")):
-            rel = path.relative_to(repo_root).as_posix()
-            tree, perr = _parse_py(path)
-            if perr or tree is None:
-                errs.append(perr or f"{rel}: parse failed")
-                continue
-            for lineno, root_pkg, full_mod in _iter_imported_names(tree):
-                parts = full_mod.split(".")
-                if root_pkg in ("devloop", "loop") or any(p in ("devloop", "loop") for p in parts):
-                    errs.append(f"{rel}:{lineno}: probe module must stay decoupled from `{full_mod}`")
+            if isinstance(node.func, ast.Name) and node.func.id in PURE_FORBIDDEN_BUILTINS:
+                errs.append(f"{rel}:{node.lineno}: pure module cannot call `{node.func.id}()`")
+            if isinstance(node.func, ast.Attribute) and node.func.attr in PURE_FORBIDDEN_ATTR_CALLS:
+                errs.append(f"{rel}:{node.lineno}: pure module cannot call `.{node.func.attr}()`")
     return errs
 
 
 def check_py39_compat(repo_root: Path, *, run_py39_import: bool = True) -> list[str]:
     errs: list[str] = []
     scripts_dir = repo_root / "scripts"
-    py_files = sorted(
-        p for p in scripts_dir.rglob("*.py")
-        if "__pycache__" not in p.parts
-    )
+    py_files = sorted(p for p in scripts_dir.rglob("*.py") if "__pycache__" not in p.parts)
     for path in py_files:
         rel = path.relative_to(repo_root).as_posix()
         tree, perr = _parse_py(path)
@@ -204,8 +187,7 @@ def check_py39_compat(repo_root: Path, *, run_py39_import: bool = True) -> list[
             "sdir = pathlib.Path(sys.argv[1]); "
             "[ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for p in sorted(sdir.rglob('*.py')) if '__pycache__' not in p.parts]; "
             "sys.path.insert(0, str(sdir)); "
-            "sys.path.insert(0, str(sdir / 'probe')); "
-            "import devloop.kernel, devloop.policy, devloop.ledger, devloop.quota, devloop_probe, loop, lint_repo",
+            "import devloop.state, devloop.policy, devloop.review, devloop.quota, devloop.store, devloop.verify, devloop.runner, loop, lint_repo, verify_report, lessons_hook",
             str(scripts_dir),
         ]
         res = subprocess.run(probe_cmd, capture_output=True, text=True)
@@ -226,8 +208,8 @@ def check_roles_schema(repo_root: Path) -> list[str]:
         return [f"roles.json: invalid JSON ({exc})"]
     if not isinstance(data, dict):
         return ["roles.json: root must be a JSON object"]
-    if data.get("schema_version") not in (3, 4):
-        errs.append(f"roles.json: unsupported schema_version={data.get('schema_version')!r}")
+    if data.get("schema_version") != 5:
+        errs.append(f"roles.json: unsupported schema_version={data.get('schema_version')!r} (expected 5)")
     fams = data.get("families")
     if not isinstance(fams, dict) or not fams:
         errs.append("roles.json: families must be a non-empty object")
@@ -236,9 +218,17 @@ def check_roles_schema(repo_root: Path) -> list[str]:
         if not isinstance(cfg, dict):
             errs.append(f"roles.json: family `{fname}` must be an object")
             continue
-        tgt = cfg.get("t3_target")
-        if not isinstance(tgt, dict) or not str(tgt.get("model") or "").strip() or not str(tgt.get("providerInstanceId") or "").strip():
-            errs.append(f"roles.json: family `{fname}` t3_target requires model and providerInstanceId")
+        cli = cfg.get("cli")
+        if not isinstance(cli, dict):
+            errs.append(f"roles.json: family `{fname}` requires `cli` object")
+        else:
+            cmd = cli.get("cmd")
+            if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) and x.strip() for x in cmd)):
+                errs.append(f"roles.json: family `{fname}` cli.cmd must be a non-empty list of strings")
+            if not str(cli.get("model") or "").strip():
+                errs.append(f"roles.json: family `{fname}` cli.model must be non-empty")
+            if cli.get("output_mode", "stdout") not in ("stdout", "file"):
+                errs.append(f"roles.json: family `{fname}` invalid cli.output_mode={cli.get('output_mode')!r}")
         qsrcs = cfg.get("quota_sources")
         if not isinstance(qsrcs, list) or not qsrcs:
             errs.append(f"roles.json: family `{fname}` requires non-empty quota_sources")
@@ -281,21 +271,19 @@ def check_no_hardcoded_models_or_hosts(repo_root: Path) -> list[str]:
         for fam in (roles.get("families") or {}).values():
             if not isinstance(fam, dict):
                 continue
-            for val in fam.values():
-                if not isinstance(val, dict):
-                    continue
-                if isinstance(val.get("model"), str) and val["model"].strip():
-                    forbidden_literals.add(val["model"].strip())
-                pid = val.get("providerInstanceId")
-                if isinstance(pid, str) and (len(pid) > 8 or "_" in pid or any(c.isupper() for c in pid)):
-                    forbidden_literals.add(pid.strip())
+            cli = fam.get("cli") or {}
+            if isinstance(cli, dict):
+                for key in ("model", "strict_model"):
+                    val = cli.get(key)
+                    if isinstance(val, str) and val.strip():
+                        forbidden_literals.add(val.strip())
 
     scan_paths: list[Path] = []
     for sub in ("scripts/loop.py", "SKILL.md", "AGENTS.md"):
         p = repo_root / sub
         if p.is_file():
             scan_paths.append(p)
-    for folder, pat in (("scripts/devloop", "*.py"), ("scripts/probe", "*.py"), ("prompts", "*.md")):
+    for folder, pat in (("scripts/devloop", "*.py"), ("prompts", "*.md")):
         d = repo_root / folder
         if d.is_dir():
             scan_paths.extend(sorted(d.glob(pat)))
@@ -306,7 +294,7 @@ def check_no_hardcoded_models_or_hosts(repo_root: Path) -> list[str]:
         for lineno, line in enumerate(txt.splitlines(), 1):
             for lit in sorted(forbidden_literals):
                 if lit in line:
-                    errs.append(f"{rel}:{lineno}: hardcoded model/host literal `{lit}` (drive via roles.json)")
+                    errs.append(f"{rel}:{lineno}: hardcoded model literal `{lit}` (drive via roles.json)")
             if m := VERSIONED_MODEL_RE.search(line):
                 if m.group(0) not in forbidden_literals:
                     errs.append(f"{rel}:{lineno}: hardcoded model version `{m.group(0)}` (drive via roles.json)")
@@ -374,7 +362,7 @@ def check_repo_suppressions(repo_root: Path) -> list[str]:
     return errs
 
 
-def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], dict[str, dict[str, str]], frozenset[str], frozenset[str], list[str]]:
+def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], dict[str, dict[str, str]], frozenset[str], list[str]]:
     scripts_dir = str((repo_root / "scripts").resolve())
     added = scripts_dir not in sys.path
     if added:
@@ -382,7 +370,7 @@ def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], dict[str
     try:
         loop_mod = _load_module("_lint_loop", repo_root / "scripts" / "loop.py")
     except Exception as exc:
-        return {}, {}, frozenset(), frozenset(), [f"scripts/loop.py: failed to load ({exc})"]
+        return {}, {}, frozenset(), [f"scripts/loop.py: failed to load ({exc})"]
     finally:
         if added and scripts_dir in sys.path:
             sys.path.remove(scripts_dir)
@@ -402,23 +390,17 @@ def _load_loop_contracts(repo_root: Path) -> tuple[dict[str, set[str]], dict[str
                             helps[opt] = str(sub_act.help or "")
                 sub_flags[cmd_name] = flags
                 sub_helps[cmd_name] = helps
-    imp_ph = frozenset(getattr(loop_mod, "IMPLEMENTER_PLACEHOLDERS", ()))
-    job_ph = frozenset(getattr(loop_mod, "JOB_PLACEHOLDERS", ()))
-    return sub_flags, sub_helps, imp_ph, job_ph, []
+    rev_ph = frozenset(getattr(loop_mod, "REVIEW_PLACEHOLDERS", ()))
+    return sub_flags, sub_helps, rev_ph, []
 
 
-def check_prompt_templates(
-    repo_root: Path,
-    imp_placeholders: frozenset[str],
-    job_placeholders: frozenset[str],
-) -> list[str]:
+def check_prompt_templates(repo_root: Path, allowed_placeholders: frozenset[str]) -> list[str]:
     errs: list[str] = []
     pdir = repo_root / "prompts"
     if not pdir.is_dir():
         return ["missing prompts/ directory"]
 
-    required_templates = ("implement.md", "review.md", "plan-review.md", "council.md", "taste.md")
-    for fname in required_templates:
+    for fname in ("review.md", "plan-review.md"):
         fpath = pdir / fname
         if not fpath.is_file():
             errs.append(f"missing prompts/{fname}")
@@ -426,40 +408,25 @@ def check_prompt_templates(
         txt = fpath.read_text(encoding="utf-8")
         rel = f"prompts/{fname}"
         used = set(PLACEHOLDER_RE.findall(txt))
-        if fname == "taste.md":
-            if used:
-                errs.append(f"{rel}: taste.md must not contain placeholders {sorted(used)}")
-            continue
-        allowed = imp_placeholders if fname == "implement.md" else job_placeholders
-        if unknown := sorted(used - allowed):
+        if unknown := sorted(used - allowed_placeholders):
             errs.append(f"{rel}: unknown template placeholder(s) {unknown}")
 
-        # KV-Cache static-prefix order: static boundary -> Frozen Task -> dynamic Job/Work Items
-        boundary_tok = "EXECUTION BOUNDARY" if fname == "implement.md" else "READ-ONLY BOUNDARY"
+        boundary_tok = "READ-ONLY BOUNDARY"
         frozen_tok = "## Frozen Task & Base Contract"
-        dynamic_tok = "## Actionable Work Items" if fname == "implement.md" else "## Job &"
-        for tok in (boundary_tok, frozen_tok, dynamic_tok):
-            if tok not in txt:
-                errs.append(f"{rel}: missing required structural marker `{tok}`")
-        if boundary_tok in txt and frozen_tok in txt and dynamic_tok in txt:
-            if not (txt.index(boundary_tok) < txt.index(frozen_tok) < txt.index(dynamic_tok)):
-                errs.append(f"{rel}: KV-cache prefix order violated (must be `{boundary_tok}` < `{frozen_tok}` < `{dynamic_tok}`)")
-
-        if fname == "implement.md":
-            continue
-        # Attention tail-focus order for reviewer/juror templates
-        req_tok = "{{required_findings_block}}"
+        dynamic_tok = "## Job &"
         out_tok = "## Output Format"
         skel_tok = "{{json_skeleton}}"
-        for tok in (req_tok, out_tok, skel_tok):
+        for tok in (boundary_tok, frozen_tok, dynamic_tok, out_tok, skel_tok):
             if tok not in txt:
-                errs.append(f"{rel}: missing required tail marker `{tok}`")
-        if dynamic_tok in txt and req_tok in txt and out_tok in txt and skel_tok in txt:
-            if not (txt.index(dynamic_tok) < txt.index(req_tok) < txt.index(out_tok) < txt.index(skel_tok)):
-                errs.append(f"{rel}: attention tail order violated (must be `{dynamic_tok}` < `{req_tok}` < `{out_tok}` < `{skel_tok}`)")
+                errs.append(f"{rel}: missing required structural marker `{tok}`")
+        if all(t in txt for t in (boundary_tok, frozen_tok, dynamic_tok)):
+            if not (txt.index(boundary_tok) < txt.index(frozen_tok) < txt.index(dynamic_tok)):
+                errs.append(f"{rel}: KV-cache prefix order violated (must be `{boundary_tok}` < `{frozen_tok}` < `{dynamic_tok}`)")
+        if all(t in txt for t in (dynamic_tok, out_tok, skel_tok)):
+            if not (txt.index(dynamic_tok) < txt.index(out_tok) < txt.index(skel_tok)):
+                errs.append(f"{rel}: attention tail order violated (must be `{dynamic_tok}` < `{out_tok}` < `{skel_tok}`)")
         if out_tok in txt:
-            before_out = txt.split(out_tok, 1)[0]
-            tail_window = before_out[-450:].lower()
+            tail_window = txt.split(out_tok, 1)[0][-450:].lower()
             if not re.search(r"final (?:severity|judgment) check|severity follows real impact|disproportionate", tail_window):
                 errs.append(f"{rel}: missing tail calibration anchor immediately before `{out_tok}`")
     return errs
@@ -470,7 +437,10 @@ def check_cli_and_skill_sync(repo_root: Path, sub_flags: dict[str, set[str]]) ->
     skill_path = repo_root / "SKILL.md"
     if not skill_path.is_file():
         return errs
-    txt = skill_path.read_text(encoding="utf-8")
+    raw_bytes = skill_path.read_bytes()
+    if len(raw_bytes) > MAX_SKILL_BYTES:
+        errs.append(f"SKILL.md: size {len(raw_bytes)}B exceeds {MAX_SKILL_BYTES}B budget")
+    txt = raw_bytes.decode("utf-8")
     for lineno, line in enumerate(txt.splitlines(), 1):
         for m in SKILL_CLI_RE.finditer(line):
             cmd, rest = m.group(1), m.group(2)
@@ -485,12 +455,7 @@ def check_cli_and_skill_sync(repo_root: Path, sub_flags: dict[str, set[str]]) ->
     return errs
 
 
-LOCAL_SCRIPT_MODULES = frozenset({"devloop", "devloop5", "loop", "loop5", "lint_repo", "test_loop"})
-REQUIRED_START_HELP_FLAGS = ("--goal", "--risk", "--ephemeral", "--accept", "--task-dir")
-
-
 def check_test_standalone_import(repo_root: Path) -> list[str]:
-    """Ensure every scripts/test_*.py importing local scripts/ modules bootstraps sys.path first."""
     errs: list[str] = []
     scripts_dir = repo_root / "scripts"
     for path in sorted(scripts_dir.glob("test_*.py")):
@@ -525,9 +490,9 @@ def check_cli_help_completeness(sub_helps: dict[str, dict[str, str]]) -> list[st
         if not start_helps.get(flag, "").strip():
             errs.append(f"scripts/loop.py: `start {flag}` must define a non-empty argparse help string")
     goal_help = start_helps.get("--goal", "")
-    for tok in ("Goal:", "Req:", "Non-goal:"):
+    for tok in ("Goal:", "Mechanism:", "Non-goal:"):
         if tok not in goal_help:
-            errs.append(f"scripts/loop.py: `start --goal` help must document `{tok}` atomic clause format")
+            errs.append(f"scripts/loop.py: `start --goal` help must document `{tok}` contract clause format")
     return errs
 
 
@@ -540,17 +505,17 @@ def lint_all(repo_root: Path, *, run_py39_import: bool = True) -> list[str]:
     errs.extend(check_manifest_schema(repo_root))
     errs.extend(check_repo_suppressions(repo_root))
     errs.extend(check_test_standalone_import(repo_root))
-    sub_flags, sub_helps, imp_ph, job_ph, load_errs = _load_loop_contracts(repo_root)
+    sub_flags, sub_helps, rev_ph, load_errs = _load_loop_contracts(repo_root)
     errs.extend(load_errs)
     if not load_errs:
-        errs.extend(check_prompt_templates(repo_root, imp_ph, job_ph))
+        errs.extend(check_prompt_templates(repo_root, rev_ph))
         errs.extend(check_cli_and_skill_sync(repo_root, sub_flags))
         errs.extend(check_cli_help_completeness(sub_helps))
     return errs
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Deterministic repository invariant linter for dev-loop")
+    ap = argparse.ArgumentParser(description="Deterministic repository invariant linter for dev-loop v5")
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent), help="Repository root path")
     ap.add_argument("--skip-py39-import", action="store_true", help="Skip /usr/bin/python3 runtime import probe")
     args = ap.parse_args()

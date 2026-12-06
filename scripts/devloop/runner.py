@@ -20,9 +20,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from devloop import quota as quota_mod
-
-from . import policy, review, state as st, store
+from . import policy, quota as quota_mod, review, state as st, store
 
 DEFAULT_JOB_TIMEOUT_S = 900
 DEFAULT_RETRY_BACKOFF_S = 5.0
@@ -381,7 +379,7 @@ def _spawn_supervisor(meta_path: Path, snap_dir: Path) -> int:
     prev_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{scripts_dir}:{prev_pp}" if prev_pp else scripts_dir
     proc = subprocess.Popen(
-        [sys.executable, "-m", "devloop5.runner", "--supervise", str(meta_path)],
+        [sys.executable, "-m", "devloop.runner", "--supervise", str(meta_path)],
         cwd=str(snap_dir),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -660,7 +658,7 @@ def run_review(
                     }
                     for s, info in sorted(watch_slots.items())
                 ],
-                "command": f"python3 scripts/loop5.py review --phase {phase} --mode external",
+                "command": f"python3 scripts/loop.py review --phase {phase} --mode external",
             }
     else:
         deadline = time.monotonic() + max(0, int(wait_s))
@@ -682,7 +680,7 @@ def run_review(
                     "phase": phase,
                     "pending_slots": sorted(pending),
                     "completed_slots": sorted(s for s in watch_slots if s not in pending),
-                    "command": f"python3 scripts/loop5.py review --phase {phase}",
+                    "command": f"python3 scripts/loop.py review --phase {phase}",
                 }
             time.sleep(0.2)
 

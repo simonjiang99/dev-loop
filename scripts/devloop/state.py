@@ -233,29 +233,29 @@ def can_finish(
         return False, "SLICE_ALREADY_CLOSED", {"phase": state.get("phase")}
     verify = state.get("verify")
     if not verify or not verify.get("passed"):
-        return False, "VERIFY_REQUIRED", {"hint": "Run `loop5.py verify` before finishing."}
+        return False, "VERIFY_REQUIRED", {"hint": "Run `loop.py verify` before finishing."}
     if verify.get("tree_sha") != current_tree or verify.get("manifest_hash") != manifest_hash:
         return False, "VERIFY_STALE", {
             "verified_tree": verify.get("tree_sha"),
             "current_tree": current_tree,
-            "hint": "Working tree or manifest changed; re-run `loop5.py verify`.",
+            "hint": "Working tree or manifest changed; re-run `loop.py verify`.",
         }
     if prot := unresolved_protect_hits(state):
         return False, "PROTECT_APPROVAL_REQUIRED", {
             "paths": prot,
-            "hint": "Approve protected paths via `loop5.py approve --kind protect --target <path> --user-said \"...\"`.",
+            "hint": "Approve protected paths via `loop.py approve --kind protect --target <path> --user-said \"...\"`.",
         }
     if del_tests := unresolved_deleted_tests(state):
         return False, "DELETED_TEST_REASON_REQUIRED", {
             "paths": del_tests,
-            "hint": "Record a reason for each deleted existing test via `loop5.py decide --deleted-test <path> --note \"...\"`.",
+            "hint": "Record a reason for each deleted existing test via `loop.py decide --deleted-test <path> --note \"...\"`.",
         }
     if require_review and review_required(state):
         rev = state.get("review") or {}
         if rev.get("status") not in ("COMPLETED", "SKIPPED_QUOTA"):
             return False, "REVIEW_REQUIRED", {
                 "review_status": rev.get("status"),
-                "hint": "Run `loop5.py review` before finishing.",
+                "hint": "Run `loop.py review` before finishing.",
             }
         if rev.get("status") == "COMPLETED" and rev.get("tree_sha") != current_tree:
             # L1 accepted risk: fixes applied after review do NOT require another review round;
@@ -272,12 +272,12 @@ def can_finish(
                 }
                 for b in blockers
             ],
-            "hint": "Strict (L2) rejected/unaddressed Blocker(s) require human approval via `loop5.py approve --kind strict_blocker --target <id> --user-said \"...\"` or fix + `decide --action adopt`.",
+            "hint": "Strict (L2) rejected/unaddressed Blocker(s) require human approval via `loop.py approve --kind strict_blocker --target <id> --user-said \"...\"` or fix + `decide --action adopt`.",
         }
     return True, None, {}
 
 
-def next_step(state: dict[str, Any], *, cli_name: str = "loop5.py") -> dict[str, Any]:
+def next_step(state: dict[str, Any], *, cli_name: str = "loop.py") -> dict[str, Any]:
     """Compute the deterministic next command and concise handoff guidance."""
     phase = state.get("phase")
     if phase in ("DONE", "ABORTED"):

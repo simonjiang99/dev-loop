@@ -430,7 +430,7 @@ def render_status_handoff(
     slice_state: dict[str, Any],
     branch_budget: dict[str, Any],
     *,
-    cli_name: str = "loop5.py",
+    cli_name: str = "loop.py",
 ) -> dict[str, Any]:
     """Build compact status + handoff payload for `status` (replaces separate `handoff` command)."""
     contract = slice_state.get("contract") or {}

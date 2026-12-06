@@ -1,86 +1,74 @@
-"""Pure v4 review policy: artifact classification, P2/P4 blocking rules, round funnel, impact gate, council table.
+"""Pure v5.1 policy: manifest validation, suppression scanning, examiner disclosure, K-cap, and contract parsing.
 
-Every function here is deterministic and side-effect free; git/file lookups are injected as callables.
+Deterministic and side-effect free: stdlib only, zero file/subprocess/clock I/O.
 """
 
 from __future__ import annotations
 
 import ast
-from decimal import Decimal, InvalidOperation
-import difflib
 import hashlib
 import io
 import json
-import posixpath
 import re
+import shlex
 import tokenize
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
-CLASSES = {
-    "irreversible", "contract_conflict", "untestable_acceptance", "correctness", "security", "regression",
-    "scope_split", "test_gap", "doc_sync", "style_nit", "performance", "process_meta",
-}
-CLASS_ALIASES = {
-    "irreversible_risk": "irreversible", "data_loss": "irreversible", "contract": "contract_conflict",
-    "conflict": "contract_conflict", "untestable": "untestable_acceptance", "acceptance": "untestable_acceptance",
-    "bug": "correctness", "logic": "correctness", "sec": "security", "split": "scope_split", "scope": "scope_split",
-    "test": "test_gap", "tests": "test_gap", "doc": "doc_sync", "docs": "doc_sync", "style": "style_nit",
-    "nit": "style_nit", "perf": "performance", "process": "process_meta", "meta": "process_meta",
-}
-P2_CONTRACT_DOCS = ("prd.md", "design.md", "check.jsonl")
-P2_ADVICE_DOCS = ("implement.md", "implement.jsonl")
-TASK_ROOTS = (".devloop/tasks", ".trellis/tasks")
-EPHEMERAL_ROOT = ".devloop/.runtime/tasks"
-ALL_TASK_ROOTS = (*TASK_ROOTS, EPHEMERAL_ROOT)
-P2_R1_CLASSES = {"irreversible", "contract_conflict", "untestable_acceptance"}
-P2_R2_CLASSES = {"irreversible", "contract_conflict"}
-# Files whose main purpose is lint/type/test configuration: changing them can silently weaken a gate.
-HARNESS_GLOBS = [
-    "**/eslint.config.*", "**/.eslintrc*", "**/biome.json*", "**/ruff.toml", "**/.ruff.toml", "**/.flake8", "**/mypy.ini",
-    "**/pyrightconfig.json", "**/.pylintrc", "**/pytest.ini", "**/tox.ini", "**/conftest.py", "**/jest.config.*",
-    "**/vitest.config.*", "**/.golangci.y*ml", "**/.swiftlint.yml", "**/.pre-commit-config.yaml", "**/tsconfig*.json",
-    "**/jsconfig*.json", "**/.npmrc", "**/.yarnrc*", "**/pnpm-workspace.yaml",
-]
-TEST_GLOBS = ["**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*"]
-RULE_GLOBS = ["REVIEW.md", ".trellis/spec/**", ".devloop/**", "AGENTS.md", "CLAUDE.md", *HARNESS_GLOBS]
-RULE_EXCLUDE = [".devloop/tasks/**", ".devloop/decisions.jsonl"]  # `.devloop/**` would otherwise match task docs
-RULE_TEST_GLOBS = RULE_GLOBS + TEST_GLOBS
-LEGACY_RULE_TEST_GLOBS = ["REVIEW.md", ".trellis/spec/**", *TEST_GLOBS]  # v3 runs keep the v3 drift set
-SPEC_PROSE_GLOBS = [".trellis/spec/**"]
-MIGRATION_GLOBS = ["**/migrations/**", "**/migration/**"]
-LINE_TOLERANCE = 2  # a finding may cite a line adjacent to the edited hunk
-VOTES = {"uphold": "uphold", "upheld": "uphold", "keep": "uphold", "dismiss": "dismiss", "dismissed": "dismiss",
-         "withdraw": "dismiss", "withdrawn": "dismiss", "defer": "defer", "deferred": "defer"}
+HARNESS_CONFIG_GLOBS = (
+    "**/eslint.config.*", "**/.eslintrc*", "**/biome.json*", "**/ruff.toml", "**/.ruff.toml",
+    "**/.flake8", "**/mypy.ini", "**/pyrightconfig.json", "**/.pylintrc", "**/pytest.ini",
+    "**/tox.ini", "**/conftest.py", "**/jest.config.*", "**/vitest.config.*",
+    "**/.golangci.y*ml", "**/.swiftlint.yml", "**/.pre-commit-config.yaml",
+    "**/tsconfig*.json", "**/jsconfig*.json", "**/.npmrc", "**/.yarnrc*",
+    "**/pnpm-workspace.yaml", ".devloop/manifest.json",
+)
+
+_TEST_PATH_RX = re.compile(
+    r"(?:^|/)(?:tests?|specs?|__tests__|conftest\.py)(?:/|$)"
+    r"|(?:^|/)test_[^/]+$"
+    r"|_test\.[^/]+$"
+    r"|\.(?:test|spec)\.[^/]+$",
+    re.I,
+)
 
 _GLOB_TOK = re.compile(r"\*\*/|/\*\*|\*\*|\*|\?|[^*?]+")
 _GLOB_MAP = {"**/": "(?:^|.*/)", "/**": "(?:/.*)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 
+DEFAULT_PYTEST = ["python3", "-m", "pytest"]
+MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify", "repro", "examiner_configs"}
+TOKEN_KINDS = {
+    "noqa", "file-noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover",
+    "ts-ignore", "ts-nocheck", "ts-expect-error", "eslint-disable-next-line", "eslint-disable-line",
+    "eslint-disable-block", "biome-ignore", "cov-ignore", "test-skip", "excuse-comment", "silent-except",
+}
 
-def match_globs(files: Iterable[str], globs: Iterable[str]) -> list[str]:
-    rxs = [
-        re.compile("^" + _GLOB_TOK.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), g.replace("\\", "/")) + "$")
-        for g in globs
-    ]
-    return sorted({f.replace("\\", "/") for f in files if any(rx.match(f.replace("\\", "/")) for rx in rxs)})
-
-
-def rule_test_hits(files: Iterable[str]) -> list[str]:
-    fs = list(files)
-    return sorted(set(match_globs(fs, RULE_TEST_GLOBS)) - set(match_globs(fs, RULE_EXCLUDE)))
-
-
-def is_under_any(rel_path: str, allowed_dirs: Iterable[str]) -> bool:
-    norm = rel_path.replace("\\", "/").strip("/")
-    return any(norm == (dn := d.replace("\\", "/").strip("/")) or norm.startswith(dn + "/") for d in allowed_dirs)
-
-
-def normalize_class(raw: Any) -> str | None:
-    s = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
-    return s if s in CLASSES else CLASS_ALIASES.get(s)
+PY_EXT = {".py", ".pyi"}
+JS_EXT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
+AUDIT_EXT = {
+    ".go", ".rs", ".swift", ".kt", ".java", ".rb", ".php",
+    ".c", ".cc", ".cpp", ".h", ".m", ".mm", ".cs", ".scala", ".sh",
+}
+TEST_SKIP_NAMES = {
+    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "pytest.skip", "pytest.xfail",
+    "pytest.importorskip", "unittest.skip", "unittest.skipIf", "unittest.skipUnless",
+    "unittest.expectedFailure", "self.skipTest",
+}
+_AUDIT_RX = re.compile(
+    r"nolint|NOLINT|#\[allow\(|#\[ignore\]|swiftlint:disable|@SuppressWarnings\(|t\.Skip\(|@Ignore\b|@Disabled\b|shellcheck disable"
+)
+_SHORTCUT_RX = re.compile(r"^(?:#|//)\s*(shortcut|ponytail):\s*(.+)$")
+_EXCUSE_COMMENT_RX = re.compile(
+    r"\b(?:FIXME|HACK|XXX)\b"
+    r"|(?i:\b(?:workaround|quick[\s-]*fix|temp(?:orary)?\s+(?:fix|hack|workaround|bypass)|for\s+now\s*,?\s+(?:just|we|use|skip|bypass))\b)"
+    r"|(?:临时(?:特判|绕过|修复|方案|处理|兜底|hack)|权宜之计|先(?:特判|绕过|硬编码|糊弄)|后续再(?:统一)?(?:修|改|重构))"
+)
+_JS_SKIP_RX = re.compile(
+    r"^(?:(?:it|test|describe|context)\.(?:skip|only|todo)|x(?:it|describe|test)|f(?:it|describe))\s*\("
+)
+_GIT_C_ESC = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
 
 
 def norm_path(raw: Any) -> str:
-    """Repo-relative path with any trailing `:line[-line]` anchor removed."""
     p = str(raw or "").strip().strip("`").replace("\\", "/")
     p = re.sub(r":\d+(?:[-:]\d+)?$", "", p)
     while p.startswith("./"):
@@ -88,1584 +76,14 @@ def norm_path(raw: Any) -> str:
     return p
 
 
-def line_of(raw_line: Any) -> int | None:
-    m = re.match(r"\s*(\d+)", str(raw_line if raw_line is not None else ""))
-    return int(m.group(1)) if m else None
+def match_globs(files: Iterable[str], globs: Iterable[str]) -> list[str]:
+    rxs = [
+        re.compile("^" + _GLOB_TOK.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), g.replace("\\", "/")) + "$")
+        for g in globs
+        if g
+    ]
+    return sorted({norm_path(f) for f in files if any(rx.match(norm_path(f)) for rx in rxs)})
 
-
-def ref_line(raw_ref: Any) -> int | None:
-    m = re.search(r":(\d+)(?:[-:]\d+)?$", str(raw_ref or "").strip().strip("`"))
-    return int(m.group(1)) if m else None
-
-
-def near(line: int | None, lines: set[int] | None) -> bool:
-    """File-level when no line or no hunk info; otherwise within LINE_TOLERANCE of an edited line."""
-    return line is None or not lines or any(abs(line - c) <= LINE_TOLERANCE for c in lines)
-
-
-_SHELL_GROUP_OPEN = {"{": "}", "if": "fi", "while": "done", "until": "done", "for": "done", "case": "esac"}
-_SHELL_GROUP_CLOSE = {"}", "fi", "done", "esac"}
-
-
-def _shell_tokens_scoped(cmd: str) -> list[tuple[str, Any]]:
-    """POSIX-sh tokenizer preserving subshells `( ... )`, compound groups, pipelines `|`, `&&`/`||`, `&`, and `;`/`\\n`."""
-    tokens: list[tuple[str, Any]] = []
-    cur: list[list[tuple[str, bool]]] = []
-    buf: list[tuple[str, bool]] = []
-    in_word, quote, i, n = False, "", 0, len(cmd)
-
-    def _flush_word() -> None:
-        nonlocal buf, in_word
-        if in_word:
-            cur.append(buf)
-            buf, in_word = [], False
-
-    def _emit_words(words: list[list[tuple[str, bool]]]) -> None:
-        idx = 0
-        while idx < len(words):
-            w0, q0 = _tok_str(words[idx]), _tok_quoted(words[idx])
-            if (not q0 and w0 in {"!", "then", "else", "elif", "do"} and idx + 1 < len(words)
-                    and not _tok_quoted(words[idx + 1]) and _tok_str(words[idx + 1]) in (_SHELL_GROUP_OPEN.keys() | _SHELL_GROUP_CLOSE)):
-                idx += 1
-                continue
-            if not q0 and w0 in _SHELL_GROUP_CLOSE:
-                tokens.append(("close_group", w0))
-                idx += 1
-                continue
-            if not q0 and w0 in _SHELL_GROUP_OPEN:
-                tokens.append(("open_group", _SHELL_GROUP_OPEN[w0]))
-                if w0 == "{":
-                    idx += 1
-                    continue
-            tokens.append(("seg", words[idx:]))
-            return
-
-    def _flush_seg() -> None:
-        nonlocal cur
-        _flush_word()
-        if cur:
-            words = cur
-            cur = []
-            _emit_words(words)
-
-    while i < n:
-        ch = cmd[i]
-        if quote == "'":
-            if ch == "'":
-                quote = ""
-            else:
-                buf.append((ch, True))
-            i += 1
-        elif quote == '"':
-            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`", "\n"):
-                if cmd[i + 1] != "\n":
-                    buf.append((cmd[i + 1], True))
-                i += 2
-            elif ch == '"':
-                quote = ""
-                i += 1
-            else:
-                buf.append((ch, True))
-                i += 1
-        else:
-            if ch == "#" and not in_word:
-                nl = cmd.find("\n", i)
-                _flush_seg()
-                if nl != -1:
-                    tokens.append(("nl", "\n"))
-                i = n if nl == -1 else nl + 1
-            elif ch == "\\" and i + 1 < n:
-                if cmd[i + 1] != "\n":
-                    buf.append((cmd[i + 1], True))
-                    in_word = True
-                i += 2
-            elif ch in ("'", '"'):
-                quote, in_word = ch, True
-                i += 1
-            elif ch in ("<", ">"):
-                _flush_word()
-                i += 2 if (i + 1 < n and cmd[i + 1] == "&") else 1
-            elif ch == "&" and i + 1 < n and cmd[i + 1] == ">":
-                _flush_word()
-                i += 2
-            elif ch in " \t\r":
-                _flush_word()
-                i += 1
-            elif ch == "(":
-                _flush_seg()
-                tokens.append(("lparen", "("))
-                i += 1
-            elif ch == ")":
-                _flush_seg()
-                tokens.append(("rparen", ")"))
-                i += 1
-            elif ch in ("&", "|"):
-                _flush_seg()
-                if i + 1 < n and cmd[i + 1] == ch:
-                    tokens.append(("and_or", ch * 2))
-                    i += 2
-                elif ch == "|" and i + 1 < n and cmd[i + 1] == "&":
-                    tokens.append(("pipe", "|&"))
-                    i += 2
-                else:
-                    tokens.append(("pipe" if ch == "|" else "bg", ch))
-                    i += 1
-            elif ch == "\n":
-                _flush_seg()
-                tokens.append(("nl", "\n"))
-                i += 1
-            elif ch == ";":
-                _flush_seg()
-                tokens.append(("seq", ";"))
-                i += 1
-            else:
-                buf.append((ch, False))
-                in_word = True
-                i += 1
-    _flush_seg()
-    return tokens
-
-
-def _shell_segments_meta(cmd: str) -> list[list[list[tuple[str, bool]]]]:
-    """Minimal POSIX-sh command splitter returning per-character `(char, quoted)` lists for each word in each segment."""
-    return [seg for kind, seg in _shell_tokens_scoped(cmd) if kind == "seg"]
-
-
-def _tok_str(tok: list[tuple[str, bool]]) -> str:
-    return "".join(ch for ch, _ in tok)
-
-
-def _tok_quoted(tok: list[tuple[str, bool]]) -> bool:
-    return any(q for _, q in tok)
-
-
-def _tok_has_unquoted_glob(tok: list[tuple[str, bool]]) -> bool:
-    for i, (ch, q) in enumerate(tok):
-        if q:
-            continue
-        if ch in ("*", "?"):
-            return True
-        if ch == "[" and any(c == "]" and not q2 for c, q2 in tok[i + 1:]):
-            return True
-    return False
-
-
-def _shell_segments(cmd: str) -> list[list[str]]:
-    return [[_tok_str(t) for t in seg] for seg in _shell_segments_meta(cmd)]
-
-
-def _shell_words(cmd: str) -> list[str]:
-    return [w for seg in _shell_segments(cmd) for w in seg]
-
-
-def registered_paths(checks: Iterable[str]) -> set[str]:
-    """Exact path tokens of registered check commands (so `check.py` never matches `check.py.bak`)."""
-    out: set[str] = set()
-    for c in checks:
-        out.update(norm_path(t.split("::", 1)[0]) for t in _shell_words(c) if t.strip())  # pytest `file::node` -> file
-    return out
-
-
-_ENV_ASSIGN_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_PY_INTERP_RX = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
-_SH_INTERPS = {"sh", "bash", "zsh"}
-_OTHER_INTERPS = {"node", "bun", "deno", "tsx", "ruby", "perl"}
-_LONG_CONFIG_FLAGS = {"--config", "--config-file", "--file", "--settings"}
-_TIMEOUT_VAL_FLAGS = {"-k", "--kill-after", "-s", "--signal"}
-_STDBUF_VAL_FLAGS = {"-i", "--input", "-o", "--output", "-e", "--error"}
-_SHELL_PREFIX_KW = {"if", "elif", "then", "else", "do", "while", "until", "!", "{"}
-_SHELL_CLOSE_KW = {"fi", "done", "esac", "}"}
-
-
-def _join_cwd(cwd: str, rel: str) -> str:
-    if not cwd or rel.startswith("/"):
-        return rel
-    joined = posixpath.normpath(posixpath.join(cwd, rel))
-    return "" if joined == "." else joined
-
-
-def _env_split_string(s: str) -> list[list[tuple[str, bool]]]:
-    """Split an `env -S` string into literal argv tokens (quoted=True: `env -S` never shell-globs)."""
-    toks: list[list[tuple[str, bool]]] = []
-    buf: list[tuple[str, bool]] = []
-    in_word = False
-    quote = ""
-    i, n = 0, len(s)
-    while i < n:
-        ch = s[i]
-        if quote == "'":
-            if ch == "'":
-                quote = ""
-            else:
-                buf.append((ch, True))
-            i += 1
-        elif quote == '"':
-            if ch == "\\" and i + 1 < n:
-                nx = s[i + 1]
-                buf.append(({"t": "\t", "n": "\n", "r": "\r", "_": " "}.get(nx, nx), True))
-                i += 2
-            elif ch == '"':
-                quote = ""
-                i += 1
-            else:
-                buf.append((ch, True))
-                i += 1
-        else:
-            if ch == "#" and not in_word:
-                break
-            elif ch == "\\" and i + 1 < n:
-                nx = s[i + 1]
-                if nx == "_":
-                    if in_word:
-                        toks.append(buf)
-                        buf, in_word = [], False
-                else:
-                    buf.append(({"t": "\t", "n": "\n", "r": "\r"}.get(nx, nx), True))
-                    in_word = True
-                i += 2
-            elif ch in ("'", '"'):
-                quote, in_word = ch, True
-                i += 1
-            elif ch in " \t\r\n":
-                if in_word:
-                    toks.append(buf)
-                    buf, in_word = [], False
-                i += 1
-            else:
-                buf.append((ch, True))
-                in_word = True
-                i += 1
-    if in_word:
-        toks.append(buf)
-    return toks
-
-
-def _unwrap_segment(seg: list[list[tuple[str, bool]]]) -> tuple[list[tuple[str, bool]], list[list[tuple[str, bool]]], str] | None:
-    """Strip compound-shell keywords, VAR=val assignments, and wrappers (`env` incl. `-C`/`-S`, `command`, `exec`,
-    `time`, `nohup`, `nice`, `timeout`, `stdbuf`). Returns `(exe_tok, arg_toks, cwd_prefix)`."""
-    toks = list(seg)
-    cwd = ""
-    i = 0
-    while i < len(toks):
-        tok = toks[i]
-        w, any_q = _tok_str(tok), _tok_quoted(tok)
-        if not any_q and w in _SHELL_PREFIX_KW:
-            i += 1
-            continue
-        if not any_q and w in _SHELL_CLOSE_KW:
-            return None
-        if _ENV_ASSIGN_RX.match(w):
-            i += 1
-            continue
-        base = w.rsplit("/", 1)[-1]
-        if base == "env":
-            i += 1
-            while i < len(toks):
-                aw = _tok_str(toks[i])
-                if aw == "--":
-                    i += 1
-                    break
-                if aw in ("-C", "--chdir") and i + 1 < len(toks):
-                    cwd = _join_cwd(cwd, _tok_str(toks[i + 1]))
-                    i += 2
-                    continue
-                if aw.startswith("-C") and len(aw) > 2:
-                    cwd = _join_cwd(cwd, aw[2:])
-                    i += 1
-                    continue
-                if aw.startswith("--chdir="):
-                    cwd = _join_cwd(cwd, aw.split("=", 1)[1])
-                    i += 1
-                    continue
-                if aw in ("-S", "--split-string") and i + 1 < len(toks):
-                    spliced = _env_split_string(_tok_str(toks[i + 1]))
-                    toks = toks[:i] + spliced + toks[i + 2:]
-                    continue
-                if aw.startswith("-S") and len(aw) > 2:
-                    spliced = _env_split_string(aw[2:])
-                    toks = toks[:i] + spliced + toks[i + 1:]
-                    continue
-                if aw.startswith("--split-string="):
-                    spliced = _env_split_string(aw.split("=", 1)[1])
-                    toks = toks[:i] + spliced + toks[i + 1:]
-                    continue
-                if aw in ("-u", "--unset"):
-                    i += 2
-                    continue
-                if aw.startswith("-") or _ENV_ASSIGN_RX.match(aw):
-                    i += 1
-                    continue
-                break
-            continue
-        if base == "command":
-            i += 1
-            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
-                aw = _tok_str(toks[i])
-                if aw == "--":
-                    i += 1
-                    break
-                if any(c in aw[1:] for c in "vV"):
-                    return None
-                i += 1
-            continue
-        if base == "exec":
-            i += 1
-            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
-                aw = _tok_str(toks[i])
-                if aw == "--":
-                    i += 1
-                    break
-                i += 2 if aw == "-a" else 1
-            continue
-        if base in ("time", "nohup"):
-            i += 1
-            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
-                aw = _tok_str(toks[i])
-                i += 1
-                if aw == "--":
-                    break
-            continue
-        if base == "nice":
-            i += 1
-            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
-                aw = _tok_str(toks[i])
-                if aw == "--":
-                    i += 1
-                    break
-                i += 2 if aw in ("-n", "--adjustment") else 1
-            continue
-        if base == "timeout":
-            i += 1
-            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
-                aw = _tok_str(toks[i])
-                if aw == "--":
-                    i += 1
-                    break
-                i += 2 if aw in _TIMEOUT_VAL_FLAGS else 1
-            if i < len(toks):
-                i += 1
-            continue
-        if base == "stdbuf":
-            i += 1
-            while i < len(toks) and _tok_str(toks[i]).startswith("-"):
-                aw = _tok_str(toks[i])
-                if aw == "--":
-                    i += 1
-                    break
-                i += 2 if aw in _STDBUF_VAL_FLAGS else 1
-            continue
-        return tok, toks[i + 1:], cwd
-    return None
-
-
-def command_executables(checks: Iterable[str]) -> set[str]:
-    """Lowercase basenames of effective executables across all segments incl. nested sh -c (handles compound statements & wrappers)."""
-    out: set[str] = set()
-    for cmd in checks:
-        for seg, _sh_cwd in _flatten_segments_with_cwd(cmd):
-            if unwrapped := _unwrap_segment(seg):
-                out.add(_tok_str(unwrapped[0]).rsplit("/", 1)[-1].lower())
-    return out
-
-
-def _interpreter_kind(exe: str) -> str | None:
-    base = exe.rsplit("/", 1)[-1].lower()
-    if _PY_INTERP_RX.match(base):
-        return "python"
-    if base in _SH_INTERPS:
-        return "sh"
-    if base in _OTHER_INTERPS:
-        return base
-    return None
-
-
-def _repo_rel(raw: str, cwd: str = "") -> str | None:
-    if not raw or raw.startswith("/"):
-        return None
-    base_raw = raw.split("::", 1)[0]
-    p = norm_path(_join_cwd(cwd, base_raw))
-    if not p or p.startswith("/") or ".." in p.split("/"):
-        return None
-    return p
-
-
-def _tok_base(tok: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
-    """Strip pytest `::node` suffix and leading `./` segments without prepending `env -C` cwd."""
-    cut = len(tok)
-    for idx in range(len(tok) - 1):
-        if tok[idx][0] == ":" and tok[idx + 1][0] == ":":
-            cut = idx
-            break
-    parts = list(tok[:cut])
-    while len(parts) >= 2 and parts[0][0] == "." and parts[1][0] == "/":
-        parts = parts[2:]
-    return parts
-
-
-def _esc_cls(c: str) -> str:
-    return re.escape(c) if c in "\\[]^-" else c
-
-
-def _shell_glob_to_rx(parts: list[tuple[str, bool]]) -> re.Pattern[str]:
-    out = ["^"]
-    i, n = 0, len(parts)
-    while i < n:
-        ch, q = parts[i]
-        if q:
-            out.append(re.escape(ch))
-            i += 1
-        elif ch == "*":
-            if i + 1 < n and parts[i + 1] == ("*", False):
-                if i + 2 < n and parts[i + 2] == ("/", False):
-                    out.append("(?:^|.*/)")
-                    i += 3
-                else:
-                    out.append(".*")
-                    i += 2
-            else:
-                out.append("[^/]*")
-                i += 1
-        elif ch == "?":
-            out.append("[^/]")
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and parts[j][0] in ("!", "^") and not parts[j][1]:
-                j += 1
-            if j < n and parts[j][0] == "]" and not parts[j][1]:
-                j += 1
-            while j < n and not (parts[j][0] == "]" and not parts[j][1]):
-                j += 1
-            if j < n:
-                neg = i + 1 < j and parts[i + 1][0] in ("!", "^") and not parts[i + 1][1]
-                body = parts[(i + 2 if neg else i + 1):j]
-                cls_parts: list[str] = []
-                k = 0
-                while k < len(body):
-                    c, _ = body[k]
-                    if k + 2 < len(body) and body[k + 1] == ("-", False):
-                        end_c = body[k + 2][0]
-                        if ord(c) <= ord(end_c):
-                            cls_parts.append(f"{_esc_cls(c)}-{_esc_cls(end_c)}")
-                        k += 3
-                    else:
-                        cls_parts.append(_esc_cls(c))
-                        k += 1
-                inner = "".join(cls_parts)
-                if not inner:
-                    out.append("[^/]" if neg else "(?!)")
-                else:
-                    out.append(f"[^{inner}/]" if neg else f"(?!/)([{inner}])")
-                i = j + 1
-            else:
-                out.append(re.escape("["))
-                i += 1
-        else:
-            out.append(re.escape(ch))
-            i += 1
-    out.append("$")
-    return re.compile("".join(out))
-
-
-def _is_excluded_test_path(p: str) -> bool:
-    return bool(match_globs([p], TEST_GLOBS)) and not bool(match_globs([p], HARNESS_GLOBS))
-
-
-def _collect_harness_specs(
-    checks: Iterable[str], *, include_tests: bool = True, package_script: bool = False,
-) -> tuple[set[str], dict[tuple[tuple[tuple[str, bool], ...], str, str, bool, bool], tuple[str, re.Pattern[str], str, str, bool, bool]]]:
-    exact: set[str] = set()
-    globs: dict[tuple[tuple[tuple[str, bool], ...], str, str, bool, bool], tuple[str, re.Pattern[str], str, str, bool, bool]] = {}
-    arg_globs = (HARNESS_GLOBS + TEST_GLOBS) if include_tests else HARNESS_GLOBS
-
-    def add_tok(
-        tok: list[tuple[str, bool]], sh_cwd: str, env_cwd: str, *,
-        allow_test_exclusion: bool = True, filter_expanded: bool = False,
-    ) -> None:
-        raw = _tok_str(tok)
-        btok = _tok_base(tok)
-        eff_cwd = _join_cwd(sh_cwd, env_cwd)
-        if _tok_has_unquoted_glob(btok):
-            # Outer shell expands unquoted globs in `sh_cwd` (after any prior `cd`) BEFORE `env -C` (`env_cwd`) chdirs;
-            # each expanded relative argument is then resolved from `eff_cwd`.
-            pref_tok = ([(ch, True) for ch in (sh_cwd.rstrip("/") + "/")] + btok) if sh_cwd and not raw.startswith("/") else btok
-            exec_pat = _repo_rel(raw, eff_cwd) or _repo_rel(raw, sh_cwd)
-            if exec_pat:
-                globs.setdefault(
-                    (tuple(pref_tok), sh_cwd, eff_cwd, allow_test_exclusion, filter_expanded),
-                    (exec_pat, _shell_glob_to_rx(pref_tok), sh_cwd, eff_cwd, allow_test_exclusion, filter_expanded),
-                )
-        elif p := _repo_rel(raw, eff_cwd):
-            if not include_tests and allow_test_exclusion and _is_excluded_test_path(p):
-                return
-            exact.add(p)
-
-    for cmd in checks:
-        for seg, sh_cwd in _flatten_segments_with_cwd(cmd):
-            unwrapped = _unwrap_segment(seg)
-            if not unwrapped:
-                continue
-            exe_tok, args, env_cwd = unwrapped
-            exe = _tok_str(exe_tok)
-            cwd = _join_cwd(sh_cwd, env_cwd)
-            if cwd.startswith("/") or sh_cwd.startswith("/"):
-                continue  # command runs outside repo
-            if exe == "cd":
-                continue
-            # (1) Executable script itself (repo-relative path)
-            if "/" in exe and not exe.startswith("/"):
-                add_tok(exe_tok, sh_cwd, env_cwd, allow_test_exclusion=True)
-            # (2) Positional script arg(s) to an interpreter (when not running -c/-m/-e)
-            interp = _interpreter_kind(exe)
-            py_mod_idx: int | None = None
-            py_mod_name: str | None = None
-            script_arg_start: int | None = None
-            saw_test_runner = False
-            if interp:
-                j = 0
-                while j < len(args):
-                    a = _tok_str(args[j])
-                    if a == "--":
-                        j += 1
-                        if j < len(args):
-                            if saw_test_runner:
-                                script_arg_start = j
-                                for k in range(j, len(args)):
-                                    add_tok(args[k], sh_cwd, env_cwd, allow_test_exclusion=True)
-                            else:
-                                add_tok(args[j], sh_cwd, env_cwd, allow_test_exclusion=True)
-                                script_arg_start = j + 1
-                        break
-                    if interp == "python":
-                        if a == "-m" or (a.startswith("-") and not a.startswith("--") and "m" in a[1:]):
-                            if j + 1 < len(args):
-                                py_mod_name, py_mod_idx = _tok_str(args[j + 1]), j + 2
-                            break
-                        if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                            break
-                        if a in ("-W", "-X", "--check-hash-based-pycs"):
-                            j += 2
-                            continue
-                        if a.startswith("-"):
-                            j += 1
-                            continue
-                    elif interp == "sh":
-                        if a in ("-c", "-s") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "cs")):
-                            break
-                        if a in ("-o", "+o") or (a.startswith("-") and not a.startswith("--") and a.endswith("o")):
-                            j += 2
-                            continue
-                        if a.startswith(("-", "+")):
-                            j += 1
-                            continue
-                    else:
-                        if a in ("-e", "--eval", "-p", "--print", "-c", "--check") or (
-                                a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "ec")):
-                            break
-                        if a in ("-r", "--require", "--loader", "--import", "-I"):
-                            j += 2
-                            continue
-                        if a == "--test" and interp in ("node", "bun", "deno", "tsx"):
-                            saw_test_runner = True
-                            j += 1
-                            continue
-                        if a.startswith("-"):
-                            j += 1
-                            continue
-                    if saw_test_runner:
-                        script_arg_start = j
-                        k = j
-                        while k < len(args):
-                            ak = _tok_str(args[k])
-                            if ak == "--":
-                                for m in range(k + 1, len(args)):
-                                    add_tok(args[m], sh_cwd, env_cwd, allow_test_exclusion=True)
-                                break
-                            if ak in ("-r", "--require", "--loader", "--import", "-I", "-c", "-f") or ak in _LONG_CONFIG_FLAGS:
-                                k += 2
-                                continue
-                            if ak.startswith("-"):
-                                k += 1
-                                continue
-                            add_tok(args[k], sh_cwd, env_cwd, allow_test_exclusion=True)
-                            k += 1
-                        break
-                    add_tok(args[j], sh_cwd, env_cwd, allow_test_exclusion=True)
-                    script_arg_start = j + 1
-                    break
-            # (3) Explicit config flag values (-c/--config/--config-file/-f/--file/--settings)
-            package_tool = package_script and exe.rsplit("/", 1)[-1].lower() in _BENIGN_PATH_ARG_TOOLS
-            # The package script classifier handles -f as a path or builtin for these tools.
-            short_config_flags = ("-c",) if package_tool else ("-c", "-f")
-            short_ok = (not interp) or (script_arg_start is not None) or (py_mod_idx is not None and py_mod_name not in ("compileall", "py_compile"))
-            short_start = 0 if not interp else (script_arg_start if script_arg_start is not None else (py_mod_idx if py_mod_idx is not None else len(args)))
-            j = 0
-            while j < len(args):
-                a = _tok_str(args[j])
-                if package_tool and a == "--":
-                    break
-                if "=" in a:
-                    eq_i = a.index("=")
-                    if a[:eq_i] in _LONG_CONFIG_FLAGS:
-                        add_tok(args[j][eq_i + 1:], sh_cwd, env_cwd, allow_test_exclusion=False)
-                elif a in _LONG_CONFIG_FLAGS or (short_ok and j >= short_start and a in short_config_flags):
-                    if j + 1 < len(args) and not _tok_str(args[j + 1]).startswith("-"):
-                        add_tok(args[j + 1], sh_cwd, env_cwd, allow_test_exclusion=False)
-                        j += 1
-                j += 1
-            # (4) File arguments matching HARNESS_GLOBS (+ TEST_GLOBS for repo-level gates; skip pytest `-k`/`-m` filter expressions)
-            skip_next = False
-            for j, tok in enumerate(args):
-                a = _tok_str(tok)
-                if skip_next:
-                    skip_next = False
-                    continue
-                if a in ("-k", "-m") and (not interp or (py_mod_idx is not None and j >= py_mod_idx)):
-                    skip_next = True
-                    continue
-                if not a.startswith("-") and (p := _repo_rel(a, cwd)):
-                    if _tok_has_unquoted_glob(_tok_base(tok)):
-                        add_tok(
-                            tok, sh_cwd, env_cwd, allow_test_exclusion=True,
-                            filter_expanded=not (include_tests and bool(match_globs([p], HARNESS_GLOBS + TEST_GLOBS))),
-                        )
-                    elif match_globs([p], arg_globs):
-                        add_tok(tok, sh_cwd, env_cwd, allow_test_exclusion=True)
-    return exact, globs
-
-
-def harness_command_specs(checks: Iterable[str], *, include_tests: bool = True) -> tuple[set[str], set[str]]:
-    """Return `(exact_paths, unquoted_glob_patterns)` for harness/config/test files referenced by check commands."""
-    exact, globs = _collect_harness_specs(checks, include_tests=include_tests)
-    return exact, {exec_pat for exec_pat, *_ in globs.values()}
-
-
-def expand_harness_globs(checks: Iterable[str], base_blobs: Iterable[str], *, include_tests: bool = True) -> set[str]:
-    """Expand outer-shell unquoted globs (including `[a-z]` ranges and partial quotes) in `sh_cwd`,
-    convert matched paths back to `sh_cwd`-relative argv tokens, and resolve them in `eff_cwd`."""
-    _, globs = _collect_harness_specs(checks, include_tests=include_tests)
-    if not globs:
-        return set()
-    arg_globs = (HARNESS_GLOBS + TEST_GLOBS) if include_tests else HARNESS_GLOBS
-    blobs = list(base_blobs)
-    out: set[str] = set()
-    for _, rx, sh_cwd, eff_cwd, allow_excl, filter_exp in globs.values():
-        for p in blobs:
-            if rx.match(p):
-                arg_rel = posixpath.relpath(p, sh_cwd) if sh_cwd else p
-                if resolved := _repo_rel(arg_rel, eff_cwd):
-                    if filter_exp and not match_globs([resolved], arg_globs):
-                        continue
-                    if not include_tests and allow_excl and _is_excluded_test_path(resolved):
-                        continue
-                    out.add(resolved)
-    return out
-
-
-def harness_command_paths(checks: Iterable[str], *, include_tests: bool = True) -> set[str]:
-    exact, globs = harness_command_specs(checks, include_tests=include_tests)
-    return exact | globs
-
-
-_SH_ALL_INTERPS = {"sh", "bash", "zsh", "dash", "ksh"}
-_NPM_LIFECYCLE_EXACT = {
-    "install", "preinstall", "postinstall", "prepare", "prepublish", "prepublishOnly",
-    "prepack", "postpack", "dependencies", "version", "preversion", "postversion",
-    "publish", "postpublish", "restart", "prerestart", "postrestart",
-    "start", "prestart", "poststart", "stop", "prestop", "poststop",
-    "test", "pretest", "posttest", "shrinkwrap", "preshrinkwrap", "postshrinkwrap",
-}
-_NPM_BUILTIN_TARGETS = {"install", "pack", "publish", "restart", "shrinkwrap", "start", "stop", "test", "version"}
-_DYN_PKG_RUNNERS = {"npm-run-all", "run-s", "run-p", "wsrun", "lerna", "turbo", "make", "gmake"}
-_PKG_MANAGERS = {"npm", "pnpm", "yarn", "npx", "pnpx", "bun"}
-_PKG_WS_FLAGS = {"-r", "--recursive", "--workspaces", "-w", "--workspace", "--filter", "foreach"}
-
-
-_SCRIPT_FILE_EXTS = (
-    ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx",
-    ".py", ".sh", ".bash", ".zsh", ".rb", ".pl",
-)
-_PKG_EXEC_RUNNERS = {"npx", "pnpx", "bunx", "ts-node", "vite-node", "jiti"}
-_PKG_VAL_FLAGS = {
-    "--cwd", "--dir", "-C", "--prefix", "--package", "-p", "--rcfile",
-    "--mutex", "--modules-folder", "--cache-folder", "--registry",
-    "--loglevel", "--reporter", "--network-timeout", "--workspace", "-w", "--filter",
-}
-_NODE_LOADER_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
-_SETUP_HOOK_FLAGS = {
-    *_NODE_LOADER_FLAGS,
-    "--preload", "--file", "--setupfiles", "--setupfilesafterenv",
-    "--globalsetup", "--globalteardown", "--testsequencer", "--sequencer",
-    "--resolver", "--transform", "--reporters",
-}
-_PKG_CODE_PATH_FLAGS = {
-    "--rulesdir", "--rules-dir", "--resolve-plugins-relative-to", "--plugin", "--plugins",
-    "-c", "--config", "--config-file", "--config-basedir", "--hooks", "--compiler",
-    "--compilers", "--runner", "--testrunner", "--moduleloader", "--watchplugins",
-    "--snapshotresolver", "--prettierpath", "--custom-syntax", "--custom-formatter",
-}
-_PKG_PATH_OR_BUILTIN_FLAGS = {
-    "-f", "--format", "--formatter", "--reporter", "--parser", "--environment", "--testenvironment",
-}
-_BENIGN_PATH_ARG_TOOLS = {
-    "vitest", "jest", "mocha", "ava", "uvu", "tap", "playwright", "cypress",
-    "eslint", "biome", "oxlint", "prettier", "stylelint",
-    "tsc", "vue-tsc", "svelte-check", "pyright", "mypy", "ruff", "flake8", "black", "isort", "pytest",
-}
-
-
-def _flatten_segments_with_cwd(
-    cmd: str, start_cwd: str = "", _depth: int = 0,
-) -> list[tuple[list[list[tuple[str, bool]]], str]]:
-    """Flatten segments including nested `sh -c` bodies with POSIX subshell `( ... )`, pipeline `|`, and `&` cwd scoping."""
-    tokens = _shell_tokens_scoped(cmd)
-    ntok = len(tokens)
-    pos = 0
-
-    def _parse_list(paren_depth: int = 0, close_kw: str | None = None, nest: int = 0) -> tuple[str, Any]:
-        nonlocal pos
-        items: list[tuple[str, Any]] = []
-        while pos < ntok:
-            k, v = tokens[pos]
-            if k == "rparen" and paren_depth > 0:
-                break
-            if k == "close_group" and close_kw is not None and v == close_kw:
-                break
-            if k in ("seq", "nl", "and_or", "pipe", "bg") or (k == "rparen" and paren_depth == 0) or k == "close_group":
-                pos += 1
-                continue
-            before = pos
-            ao = _parse_and_or(paren_depth, close_kw, nest)
-            is_bg = False
-            if pos < ntok and tokens[pos][0] == "bg":
-                is_bg = True
-                pos += 1
-            elif pos < ntok and tokens[pos][0] in ("seq", "nl"):
-                pos += 1
-            if ao is not None:
-                items.append(("bg" if is_bg else "fg", ao))
-            if pos == before:
-                pos += 1
-        return ("list", items)
-
-    def _parse_and_or(paren_depth: int, close_kw: str | None, nest: int) -> tuple[str, Any] | None:
-        nonlocal pos
-        first = _parse_pipeline(paren_depth, close_kw, nest)
-        if first is None:
-            return None
-        pipes = [first]
-        while pos < ntok and tokens[pos][0] == "and_or":
-            pos += 1
-            while pos < ntok and tokens[pos][0] == "nl":
-                pos += 1
-            nxt = _parse_pipeline(paren_depth, close_kw, nest)
-            if nxt is not None:
-                pipes.append(nxt)
-        return pipes[0] if len(pipes) == 1 else ("and_or", pipes)
-
-    def _parse_pipeline(paren_depth: int, close_kw: str | None, nest: int) -> tuple[str, Any] | None:
-        nonlocal pos
-        first = _parse_atom(paren_depth, close_kw, nest)
-        if first is None:
-            return None
-        stages = [first]
-        while pos < ntok and tokens[pos][0] == "pipe":
-            pos += 1
-            while pos < ntok and tokens[pos][0] == "nl":
-                pos += 1
-            nxt = _parse_atom(paren_depth, close_kw, nest)
-            if nxt is not None:
-                stages.append(nxt)
-            else:
-                stages.append(("noop", None))
-        return stages[0] if len(stages) == 1 else ("pipe", stages)
-
-    def _parse_single_atom(paren_depth: int, close_kw: str | None, nest: int) -> tuple[str, Any] | None:
-        nonlocal pos
-        if pos >= ntok:
-            return None
-        k, v = tokens[pos]
-        if k == "seg":
-            pos += 1
-            return ("cmd", v)
-        if k == "lparen":
-            pos += 1
-            body = _parse_list(paren_depth + 1, None, nest + 1) if nest < 32 else ("noop", None)
-            if pos < ntok and tokens[pos][0] == "rparen":
-                pos += 1
-            return ("subshell", body)
-        if k == "open_group":
-            pos += 1
-            sub_pdepth = 0 if str(v) == "esac" else paren_depth
-            body = _parse_list(sub_pdepth, str(v), nest + 1) if nest < 32 else ("noop", None)
-            if pos < ntok and tokens[pos][0] == "close_group" and tokens[pos][1] == v:
-                pos += 1
-            return ("group", body)
-        return None
-
-    def _parse_atom(paren_depth: int, close_kw: str | None, nest: int) -> tuple[str, Any] | None:
-        first = _parse_single_atom(paren_depth, close_kw, nest)
-        if first is None:
-            return None
-        parts = [first]
-        # Absorb inline command substitutions `cmd $(...) arg` and negated groups within the same pipeline stage.
-        while pos < ntok and tokens[pos][0] in ("lparen", "open_group", "seg") and (
-            parts[-1][0] in ("subshell", "group") or tokens[pos][0] in ("lparen", "open_group")
-        ):
-            nxt = _parse_single_atom(paren_depth, close_kw, nest)
-            if nxt is None:
-                break
-            parts.append(nxt)
-        return parts[0] if len(parts) == 1 else ("seq_atoms", parts)
-
-    ast_root = _parse_list()
-    out: list[tuple[list[list[tuple[str, bool]]], str]] = []
-
-    def _eval(node: tuple[str, Any], st: tuple[str, str]) -> tuple[str, str]:
-        kind, payload = node
-        if kind == "noop":
-            return st
-        if kind == "cmd":
-            seg = payload
-            cur_cwd, cur_old = st
-            out.append((seg, cur_cwd))
-            unwrapped = _unwrap_segment(seg)
-            if not unwrapped:
-                return st
-            exe_tok, args, env_cwd = unwrapped
-            exe = _tok_str(exe_tok)
-            if exe == "cd":
-                cd_args = [_tok_str(a) for a in args if not _tok_str(a).startswith("-")]
-                if not cd_args:
-                    return ("", cur_cwd)
-                if cd_args[0] == "-":
-                    return (cur_old, cur_cwd)
-                if cd_args[0].startswith("/"):
-                    return (cd_args[0], cur_cwd)
-                return (_join_cwd(cur_cwd, cd_args[0]), cur_cwd)
-            if _depth < 4 and exe.rsplit("/", 1)[-1].lower() in _SH_ALL_INTERPS:
-                inner_cwd = _join_cwd(cur_cwd, env_cwd)
-                j = 0
-                while j < len(args):
-                    a = _tok_str(args[j])
-                    if a == "--":
-                        break
-                    if a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]):
-                        if j + 1 < len(args):
-                            out.extend(_flatten_segments_with_cwd(_tok_str(args[j + 1]), inner_cwd, _depth + 1))
-                        break
-                    if a in ("-o", "+o") or (a.startswith("-") and not a.startswith("--") and a.endswith("o")):
-                        j += 2
-                        continue
-                    if a.startswith(("-", "+")):
-                        j += 1
-                        continue
-                    break
-            return st
-        if kind == "subshell" or kind == "bg":
-            _eval(payload, st)
-            return st
-        if kind == "fg" or kind == "group":
-            return _eval(payload, st)
-        if kind == "pipe":
-            for stage in payload:
-                _eval(stage, st)
-            return st
-        if kind in ("list", "and_or", "seq_atoms"):
-            cur_st = st
-            for child in payload:
-                cur_st = _eval(child, cur_st)
-            return cur_st
-        return st
-
-    _eval(ast_root, (start_cwd, ""))
-    return out
-
-
-def _flatten_segments_meta(cmd: str, _depth: int = 0) -> list[list[list[tuple[str, bool]]]]:
-    return [seg for seg, _ in _flatten_segments_with_cwd(cmd, "", _depth)]
-
-
-def shell_script_entries(checks: Iterable[str], start_cwd: str = "") -> list[tuple[str, str]]:
-    """`(repo_rel_script_path, exec_cwd)` for shell scripts executed directly or via sh/bash/zsh/dash/ksh."""
-    out: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for cmd in checks:
-        for seg, sh_cwd in _flatten_segments_with_cwd(cmd, start_cwd):
-            unwrapped = _unwrap_segment(seg)
-            if not unwrapped:
-                continue
-            exe_tok, args, env_cwd = unwrapped
-            exe = _tok_str(exe_tok)
-            if exe == "cd":
-                continue
-            eff_cwd = _join_cwd(sh_cwd, env_cwd)
-            if eff_cwd.startswith("/") or sh_cwd.startswith("/"):
-                continue
-            exe_base = exe.rsplit("/", 1)[-1].lower()
-            if exe_base in _SH_ALL_INTERPS:
-                j = 0
-                while j < len(args):
-                    a = _tok_str(args[j])
-                    if a == "--":
-                        if j + 1 < len(args) and (p := _repo_rel(_tok_str(args[j + 1]), eff_cwd)):
-                            if (p, eff_cwd) not in seen:
-                                seen.add((p, eff_cwd))
-                                out.append((p, eff_cwd))
-                        break
-                    if a in ("-c", "-s") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "cs")):
-                        break
-                    if a in ("-o", "+o") or (a.startswith("-") and not a.startswith("--") and a.endswith("o")):
-                        j += 2
-                        continue
-                    if a.startswith(("-", "+")):
-                        j += 1
-                        continue
-                    if p := _repo_rel(a, eff_cwd):
-                        if (p, eff_cwd) not in seen:
-                            seen.add((p, eff_cwd))
-                            out.append((p, eff_cwd))
-                    break
-            elif "/" in exe and not exe.startswith("/") and _interpreter_kind(exe) is None:
-                if (p := _repo_rel(exe, eff_cwd)) and (p.endswith((".sh", ".bash", ".zsh")) or "." not in p.rsplit("/", 1)[-1]):
-                    if (p, eff_cwd) not in seen:
-                        seen.add((p, eff_cwd))
-                        out.append((p, eff_cwd))
-    return out
-
-
-def shell_script_paths(checks: Iterable[str], start_cwd: str = "") -> set[str]:
-    """Repo-relative shell scripts executed directly or via sh/bash/zsh/dash/ksh (excludes pytest/config args)."""
-    return {p for p, _ in shell_script_entries(checks, start_cwd)}
-
-
-def _load_strict_json_dict(raw: bytes | None) -> dict[str, Any] | None:
-    if raw is None or not raw or raw.startswith(b"\xef\xbb\xbf"):
-        return None
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        obj: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in obj:
-                raise ValueError(f"duplicate key {k!r}")
-            obj[k] = v
-        return obj
-
-    def _bad_const(val: str) -> Any:
-        raise ValueError(f"non-standard JSON constant {val!r}")
-
-    try:
-        parsed = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_bad_const, parse_float=Decimal)
-    except (ValueError, TypeError, InvalidOperation, ArithmeticError, RecursionError):
-        return None
-    return parsed if type(parsed) is dict else None
-
-
-def _strict_json_equal(a: Any, b: Any) -> bool:
-    if type(a) is not type(b):
-        return False
-    if type(a) is dict:
-        return set(a) == set(b) and all(_strict_json_equal(a[k], b[k]) for k in a)
-    if type(a) is list:
-        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
-    return bool(a == b)
-
-
-def _has_dynamic_pkg_dispatch(cmd: str) -> bool:
-    for seg in _flatten_segments_meta(cmd):
-        unwrapped = _unwrap_segment(seg)
-        all_toks = [*seg, *([unwrapped[0], *unwrapped[1]] if unwrapped else [])]
-        for t in all_toks:
-            w = _tok_str(t)
-            if "package.json" in w or w.startswith("npm:") or w.rsplit("/", 1)[-1].lower() in _DYN_PKG_RUNNERS:
-                return True
-        if not unwrapped:
-            continue
-        exe_base = _tok_str(unwrapped[0]).rsplit("/", 1)[-1].lower()
-        if exe_base in _PKG_MANAGERS:
-            for atok in unwrapped[1]:
-                aw = _tok_str(atok)
-                if aw == "--":
-                    break
-                if aw in _PKG_WS_FLAGS or aw.startswith(("--workspace=", "--filter=")) or "*" in aw or "$" in aw:
-                    return True
-    return False
-
-
-def _cmd_word_tokens(cmd: str) -> list[str]:
-    out: list[str] = []
-    for seg in _flatten_segments_meta(cmd):
-        unwrapped = _unwrap_segment(seg)
-        tok_stream = [*seg, *([unwrapped[0], *unwrapped[1]] if unwrapped else [])]
-        for t in tok_stream:
-            w = _tok_str(t)
-            if not w:
-                continue
-            out.append(w)
-            if w.startswith("npm:") and len(w) > 4:
-                out.append(w[4:])
-            if "=" in w:
-                out.append(w.split("=", 1)[1])
-    return out
-
-
-def _pkg_script_executes_repo_file(body: str) -> bool:
-    if shell_script_paths([body]) or any(_collect_harness_specs([body], include_tests=False, package_script=True)):
-        return True
-    for seg, sh_cwd in _flatten_segments_with_cwd(body):
-        unwrapped = _unwrap_segment(seg)
-        if not unwrapped:
-            continue
-        exe_tok, arg_toks, env_cwd = unwrapped
-        eff_cwd = _join_cwd(sh_cwd, env_cwd)
-        exe_str = _tok_str(exe_tok)
-        exe_base = exe_str.rsplit("/", 1)[-1].lower()
-        arg_strs = [_tok_str(a) for a in arg_toks]
-        if exe_base in _PKG_EXEC_RUNNERS:
-            return True
-        if exe_base in ("npm", "pnpm", "yarn"):
-            k = 0
-            while k < len(arg_strs):
-                aw = arg_strs[k]
-                if aw == "--":
-                    k += 1
-                    break
-                if aw in _PKG_VAL_FLAGS:
-                    k += 2
-                    continue
-                if aw.startswith("-"):
-                    k += 1
-                    continue
-                break
-            if k < len(arg_strs) and arg_strs[k] in ("dlx", "exec"):
-                return True
-        if "/" in exe_str and not exe_str.startswith("/"):
-            rp_exe = _repo_rel(exe_str, eff_cwd)
-            if rp_exe and not _is_excluded_test_path(rp_exe):
-                return True
-        allow_dir_args = exe_base in _BENIGN_PATH_ARG_TOOLS
-        code_path_flags = _PKG_CODE_PATH_FLAGS if allow_dir_args else set()
-        path_or_builtin_flags = _PKG_PATH_OR_BUILTIN_FLAGS if allow_dir_args else set()
-        value_flags = _SETUP_HOOK_FLAGS | code_path_flags | path_or_builtin_flags
-        attached_flags = ("-r", "-c", "-f") if allow_dir_args else ("-r",)
-        parse_options = True
-        idx = 0
-        while idx < len(arg_strs):
-            raw_w = arg_strs[idx]
-            idx += 1
-            if allow_dir_args and raw_w == "--":
-                parse_options = False
-                continue
-            flag = ""
-            cand_w = raw_w
-            is_opt_val = False
-            if parse_options and raw_w.startswith("-"):
-                option, equals, value = raw_w.partition("=")
-                flag = option.lower()
-                if len(option) > 2 and option[:2] in attached_flags:
-                    flag, cand_w = option[:2], raw_w[2:]
-                elif equals:
-                    cand_w = value
-                    is_opt_val = True
-                elif flag in value_flags:
-                    cand_w = ""
-                    if idx < len(arg_strs) and not arg_strs[idx].startswith("-"):
-                        cand_w = arg_strs[idx]
-                        idx += 1
-            if flag in _SETUP_HOOK_FLAGS:
-                rp = _repo_rel(cand_w, eff_cwd)
-                if rp and not _is_excluded_test_path(rp):
-                    return True
-                continue
-            if flag in code_path_flags or flag in path_or_builtin_flags:
-                path_like = (
-                    "/" in cand_w or "\\" in cand_w or cand_w in (".", "..")
-                    or cand_w.lower().endswith(_SCRIPT_FILE_EXTS)
-                )
-                if cand_w and (flag in code_path_flags or path_like):
-                    path = posixpath.normpath(posixpath.join(eff_cwd, cand_w))
-                    if _repo_rel(path):
-                        return True
-                continue
-            if cand_w and not cand_w.startswith("-"):
-                rp = _repo_rel(cand_w, eff_cwd)
-                if rp and not _is_excluded_test_path(rp):
-                    if rp.lower().endswith(_SCRIPT_FILE_EXTS):
-                        return True
-                    if "/" in cand_w and (not allow_dir_args or is_opt_val):
-                        return True
-    return False
-
-
-def package_json_harness_equal(base_bytes: bytes | None, cand_bytes: bytes | None, cmds: Iterable[str]) -> bool:
-    """True iff candidate package.json differs from base solely by benign, unreferenced, non-lifecycle additive scripts."""
-    base_obj = _load_strict_json_dict(base_bytes)
-    cand_obj = _load_strict_json_dict(cand_bytes)
-    if base_obj is None or cand_obj is None:
-        return False
-    if "scripts" in base_obj and "scripts" not in cand_obj:
-        return False
-    for obj in (base_obj, cand_obj):
-        if "scripts" in obj:
-            sc = obj["scripts"]
-            if type(sc) is not dict or not all(type(k) is str and type(v) is str for k, v in sc.items()):
-                return False
-    base_rest = {k: v for k, v in base_obj.items() if k != "scripts"}
-    cand_rest = {k: v for k, v in cand_obj.items() if k != "scripts"}
-    if not _strict_json_equal(base_rest, cand_rest):
-        return False
-    base_scripts: dict[str, str] = base_obj.get("scripts") or {}
-    cand_scripts: dict[str, str] = cand_obj.get("scripts") or {}
-    if not all(k in cand_scripts and cand_scripts[k] == v for k, v in base_scripts.items()):
-        return False
-    added = set(cand_scripts) - set(base_scripts)
-    if not added:
-        return True
-    cmd_list = list(cmds)
-    if any(_has_dynamic_pkg_dispatch(c) for c in cmd_list):
-        return False
-    seed_words = {w for c in cmd_list for w in _cmd_word_tokens(c)}
-    queue: list[str] = []
-    seen_scripts: set[str] = set()
-
-    def _enqueue(name: str) -> None:
-        for cand_name in (name, f"pre{name}", f"post{name}"):
-            if cand_name in base_scripts and cand_name not in seen_scripts:
-                seen_scripts.add(cand_name)
-                queue.append(cand_name)
-
-    for k in base_scripts:
-        if k in seed_words:
-            _enqueue(k)
-    if seed_words & {"test", "tst", "t"}:
-        _enqueue("test")
-    if seed_words & {"install", "i", "ci", "add"}:
-        for hook in ("preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "dependencies"):
-            _enqueue(hook)
-    for bt in _NPM_BUILTIN_TARGETS:
-        if bt in seed_words:
-            _enqueue(bt)
-    while queue:
-        cur_s = queue.pop(0)
-        body = base_scripts[cur_s]
-        if _has_dynamic_pkg_dispatch(body) or _pkg_script_executes_repo_file(body):
-            return False
-        for w in _cmd_word_tokens(body):
-            if w in base_scripts:
-                _enqueue(w)
-
-    all_ref_words = {w for src in [*cmd_list, *base_scripts.values()] for w in _cmd_word_tokens(src)}
-    glob_pats = [w for w in all_ref_words if "*" in w or "?" in w]
-    for k in added:
-        if k in _NPM_LIFECYCLE_EXACT:
-            return False
-        if k.startswith("pre") and (k[3:] in cand_scripts or k[3:] in _NPM_BUILTIN_TARGETS):
-            return False
-        if k.startswith("post") and (k[4:] in cand_scripts or k[4:] in _NPM_BUILTIN_TARGETS):
-            return False
-        if k in all_ref_words or (glob_pats and bool(match_globs([k], glob_pats))):
-            return False
-    return True
-
-
-def scope_covers(path: str, globs: list[str]) -> bool:
-    # Migrations are pre-authorized only by an exact path, never by a wildcard like `db/**`.
-    return path in globs if match_globs([path], MIGRATION_GLOBS) else bool(match_globs([path], globs))
-
-
-# ---------------------------------------------------------------------------
-# P2 Risk Gate
-# ---------------------------------------------------------------------------
-
-def resolve_plan_path(raw: Any, task_dir: str) -> str:
-    p = norm_path(raw)
-    if p and "/" not in p and p in P2_CONTRACT_DOCS + P2_ADVICE_DOCS:
-        return f"{task_dir}/{p}"
-    return p
-
-
-def classify_plan_artifact(path: str, task_dir: str) -> str:
-    """contract | advice_doc | task_other | out_of_scope | request | repo | none."""
-    if not path:
-        return "none"
-    if path == "user_request":
-        return "request"
-    if is_under_any(path, [task_dir]):
-        rel = path[len(task_dir.rstrip("/")) + 1:]
-        return "contract" if rel in P2_CONTRACT_DOCS else "advice_doc" if rel in P2_ADVICE_DOCS else "task_other"
-    if any(path.startswith(r + "/") for r in ALL_TASK_ROOTS) or path.startswith(".devloop/.runtime/"):
-        return "out_of_scope"
-    return "repo"
-
-
-def p2_decide(
-    f: dict[str, Any], *, task_dir: str, rnd: int, base_has: Callable[[str], bool],
-    changed: dict[str, set[int]] | None = None, request_lines: int = 0,
-) -> tuple[str, str]:
-    """Return (blocking|advice|out_of_scope, reason) for one P2 finding.
-
-    Each anchor keeps its own line: `file` uses `line`, `evidence_ref` uses its `path:line` suffix.
-    `changed` maps contract paths changed since the R1 snapshot to their changed line numbers (R2 only).
-    `user_request:<n>` anchors resolve against the frozen kickoff request (1 <= n <= request_lines).
-    """
-    anchors = []
-    if f.get("file"):
-        p = resolve_plan_path(f["file"], task_dir)
-        anchors.append((p, ref_line(f["file"]) if p == "user_request" else line_of(f.get("line"))))
-    if f.get("evidence_ref"):
-        anchors.append((resolve_plan_path(f["evidence_ref"], task_dir), ref_line(f["evidence_ref"])))
-    kinds = {a: classify_plan_artifact(a, task_dir) for a, _ in anchors}
-    if anchors and all(k == "out_of_scope" for k in kinds.values()):
-        return "out_of_scope", "unauthorized_task_dir"
-    if anchors and kinds[anchors[0][0]] == "advice_doc":
-        return "advice", "implement_doc_advice"  # implementer notes never block, whatever they cite
-    classes = P2_R1_CLASSES if rnd <= 1 else P2_R2_CLASSES
-    if not (f.get("class") in classes or f.get("severity") == "blocker"):
-        return "advice", "class_not_blocking"
-    resolved = [(a, ln) for a, ln in anchors if kinds[a] == "contract" or (kinds[a] == "repo" and base_has(a))
-                or (kinds[a] == "request" and ln is not None and 1 <= ln <= request_lines)]
-    if not resolved:
-        return "advice", "implement_doc_advice" if "advice_doc" in kinds.values() else "unresolved_evidence"
-    if not str(f.get("failure_scenario") or "").strip():
-        return "advice", "missing_failure_scenario"
-    # irreversible risk blocks wherever it is found; a late conflict with the frozen kickoff goal is never "outside the delta"
-    request_conflict = f.get("class") == "contract_conflict" and any(kinds[a] == "request" for a, _ in resolved)
-    if rnd >= 2 and f.get("class") != "irreversible" and not request_conflict:
-        ch = changed or {}
-        if not any(a in ch and near(ln, ch[a]) for a, ln in resolved):
-            return "advice", "outside_r2_delta"
-    return "blocking", "p2_risk_gate"
-
-
-def is_locked(f: dict[str, Any]) -> bool:
-    """P2_LOCKED: never deferrable to P4 by any entry point."""
-    return f.get("severity") == "blocker" or f.get("class") in ("irreversible", "contract_conflict")
-
-
-def is_deferrable(f: dict[str, Any]) -> bool:
-    return f.get("class") == "untestable_acceptance" and f.get("severity") != "blocker"
-
-
-def p2_residual(f: dict[str, Any]) -> str:
-    """Disposition for a P2 finding still open after R2: defer | council | decide (a human card, never a loop)."""
-    if is_deferrable(f):
-        return "defer" if str(f.get("verify_by") or "").strip() else "decide"
-    return "council" if is_locked(f) and not f.get("council_ran") else "decide"
-
-
-def p2_can_carry_to_p4(
-    f: dict[str, Any],
-    *,
-    task_dir: str,
-    request_lines: int = 0,
-    risk: str = "normal",
-    split_recommended: bool = False,
-    allow_split_carry: bool = False,
-) -> tuple[bool, str]:
-    """True iff a post-cap open P2 finding is a technical obligation safe to carry into P3/P4."""
-    _ = request_lines
-    if split_recommended:
-        return False, "split_recommended"
-    if f.get("mode") != "plan" or f.get("status") != "open":
-        return False, "not_open_plan_finding"
-    is_split = bool(f.get("council_split") or f.get("needs_decision") == "council_split")
-    if is_split and not allow_split_carry:
-        return False, "council_split"
-    cls = f.get("class")
-    if cls in ("irreversible", "untestable_acceptance"):
-        return False, f"excluded_class:{cls}"
-    for raw_anchor in (f.get("file"), f.get("evidence_ref")):
-        if not raw_anchor:
-            continue
-        raw_s = str(raw_anchor).strip().strip("`")
-        resolved_p = resolve_plan_path(raw_anchor, task_dir)
-        if raw_s == "user_request" or raw_s.startswith("user_request:") or classify_plan_artifact(resolved_p, task_dir) == "request":
-            return False, "user_request_conflict"
-    if f.get("council_ran"):
-        raw_votes = list((f.get("council_votes") or {}).values())
-        if not raw_votes:
-            return False, "empty_council_votes"
-        norm_votes: list[str] = []
-        raw_norm_votes: list[str] = []
-        for rv in raw_votes:
-            nv = normalize_vote(rv.get("vote") if isinstance(rv, dict) else rv)
-            if nv is None:
-                return False, "invalid_council_vote"
-            raw_norm_votes.append(nv)
-            if nv == "defer" and cls == "contract_conflict":
-                nv = "uphold"
-            norm_votes.append(nv)
-        if not is_split and all(v == "uphold" for v in norm_votes):
-            return True, "consensus_technical_obligation"
-        if (
-            allow_split_carry
-            and f.get("severity") != "blocker"
-            and cls == "contract_conflict"
-            and f.get("council_trigger") == "p2_residual"
-            and len(raw_norm_votes) == 2
-            and raw_norm_votes.count("uphold") == 1
-            and raw_norm_votes.count("dismiss") == 1
-        ):
-            return True, "split_technical_obligation"
-        return False, "council_split" if is_split else "non_unanimous_council"
-    if is_split:
-        return False, "council_split"
-    if risk != "high" and f.get("residual_error") == "INSUFFICIENT_COUNCIL_QUORUM":
-        return True, "single_reviewer_quorum_carry"
-    return False, "not_consensus_upheld"
-
-
-def changed_lines(old: str, new: str) -> set[int]:
-    """1-based line numbers in `new` touched by the edit (a pure deletion marks the line now at that spot)."""
-    a, b = old.splitlines(), new.splitlines()
-    out: set[int] = set()
-    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if tag == "equal":
-            continue
-        if j2 > j1:
-            out.update(range(j1 + 1, j2 + 1))
-        elif b:
-            out.add(max(1, min(j1 + 1, len(b))))
-    return out
-
-
-def validate_split(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
-    if not isinstance(raw, dict):
-        return None, "split must be an object"
-    slices = raw.get("slices")
-    if not str(raw.get("reason") or "").strip():
-        return None, "split.reason required"
-    if not isinstance(slices, list) or not 2 <= len(slices) <= 3:
-        return None, "split.slices must list 2-3 slices"
-    clean = []
-    for s in slices:
-        if not isinstance(s, dict) or not str(s.get("name") or "").strip() or not str(s.get("acceptance") or "").strip():
-            return None, "each slice needs name and acceptance"
-        clean.append({"name": str(s["name"]).strip(), "acceptance": str(s["acceptance"]).strip()})
-    return {"reason": str(raw["reason"]).strip(), "slices": clean}, None
-
-
-# ---------------------------------------------------------------------------
-# P4 artifact boundary + monotonic round funnel
-# ---------------------------------------------------------------------------
-
-def p4_decide(
-    f: dict[str, Any], *, rnd: int, scope: str, product_diff: set[str], rework_changed: set[str] | None,
-    task_dirs: list[str], registered_checks: list[str], cand_has: Callable[[str], bool],
-) -> tuple[str, str, str]:
-    """Return (blocking|advice|out_of_scope, effective_severity, reason) for one new code finding.
-
-    `rework_changed` is the set of rework-changed files (None = unknown diff, fails closed).
-    """
-    sev, path, caller = f.get("severity"), norm_path(f.get("file")), norm_path(f.get("caller_of"))
-    if scope in ("recheck", "council"):
-        return "advice", sev, "scope_rejects_new"
-    if sev == "blocker" and match_globs([path], SPEC_PROSE_GLOBS):
-        sev = "important"
-    if is_under_any(path, task_dirs):  # checked first: caller_of cannot smuggle a task-dir scratch file in
-        if path not in registered_paths(registered_checks):
-            return "out_of_scope", sev, "task_artifact"
-        anchors = [path]
-    elif path in product_diff:
-        anchors = [path] + ([caller] if caller and caller in product_diff else [])
-    elif caller and caller in product_diff and cand_has(path):
-        anchors = [path, caller]
-    else:
-        return "advice", sev, "outside_product_diff"
-    if rnd <= 1:
-        return "blocking", sev, "round1_full"
-    # File-level, not hunk-level: replay showed a real rework-induced bug ~20 lines from the edited hunk
-    # (postArchive.ts:114 after a fix at :95). Later rounds narrow by severity, never by line distance.
-    in_rework = rework_changed is None or any(a in rework_changed for a in anchors)
-    if rnd == 2 and (sev == "blocker" or in_rework):
-        return "blocking", sev, "round2_funnel"
-    if rnd >= 3 and sev == "blocker":  # a late Blocker outside the rework files still blocks (and is counted)
-        return "blocking", sev, "round3_funnel" if in_rework else "round3_late_blocker"
-    return "advice", sev, "round_funnel"
-
-
-def _stem(path: str) -> str:
-    return re.sub(r"\.[^.]+$", "", path.rsplit("/", 1)[-1]).lower()
-
-
-def impact_triggers(
-    rework_files: list[str] | None, line_delta: int | None, open_files: Iterable[str],
-    sensitive_globs: list[str], threshold: int, diff_err: str | None,
-) -> list[str]:
-    """Reasons a clean slot must re-review rework it did not request (empty list = inherit coverage)."""
-    if diff_err or rework_files is None or line_delta is None:
-        return [f"diff_failed: {diff_err or 'unknown'}"]
-    opened = {norm_path(p) for p in open_files if p}
-    stems = {_stem(p) for p in opened}
-    tests = set(match_globs(rework_files, TEST_GLOBS))
-    # Tests named exactly after an open-finding file are the rework's own regression tests, not new surface.
-    own_tests = {t for t in tests if re.sub(r"^test_|(?:[._-]test|[._-]spec)$", "", _stem(t)) in stems}
-    out: list[str] = []
-    if extra := sorted(set(rework_files) - opened - own_tests):
-        out.append(f"outside_open_findings: {extra[:5]}")
-    if hits := sorted(set(match_globs(rework_files, sensitive_globs)) | (set(rule_test_hits(rework_files)) - own_tests)):
-        out.append(f"sensitive_or_rule_test: {hits[:5]}")
-    if line_delta > threshold:
-        out.append(f"lines_changed {line_delta} > {threshold}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Council decision table
-# ---------------------------------------------------------------------------
-
-def normalize_vote(raw: Any) -> str | None:
-    return VOTES.get(str(raw or "").strip().lower().replace("-", "_"))
-
-
-def council_decide(
-    severity: str, cls: str | None, votes: list[str], phase: str = "code", *, carried: bool = False,
-    filer_retracted: bool = False,
-) -> str:
-    """blocking | upheld | split | withdrawn | deferred. A Blocker is withdrawn by council only on unanimous
-    dismiss (quorum >= 2) including the original filer; a mixed vote with any uphold is its own `split` outcome."""
-    if not votes:
-        return "blocking"  # no jurors is never consensus
-    if carried or cls == "irreversible" or (phase == "plan" and cls == "contract_conflict"):
-        votes = ["uphold" if v == "defer" else v for v in votes]  # non-deferrable class / carried obligation: "defer" means "real"
-    ups = votes.count("uphold")
-    if votes.count("dismiss") == len(votes) and (severity != "blocker" or (filer_retracted and len(votes) >= 2)):
-        return "withdrawn"
-    if severity == "blocker" or (cls == "irreversible" and ups):
-        return "blocking"
-    if ups == len(votes):
-        return "upheld"
-    if ups:
-        return "split"
-    return "deferred"
-
-
-def p4_auto_round_ok(
-    findings: list[dict[str, Any]],
-    rnd: int,
-    round_open_counts: dict[str, int] | None = None,
-    *,
-    candidate_tree: str | None = None,
-    base_rounds: int = 3,
-    max_auto_rounds: int = 4,
-    auto_rounds_used: int = 0,
-) -> tuple[bool, str]:
-    """True iff P4 at `rnd` made strict, non-churning reviewer-verified progress warranting an autonomous round."""
-    if rnd < base_rounds:
-        return False, "below_base_rounds"
-    if auto_rounds_used >= max(0, max_auto_rounds - base_rounds):
-        return False, "auto_round_cap_reached"
-    open_f = [f for f in findings if f.get("status") == "open"]
-    if not open_f:
-        return False, "no_open_findings"
-    if not any(f.get("severity") == "blocker" or bool(f.get("carry_to_p4")) for f in open_f):
-        return False, "no_blocker_or_carried_obligation"
-    if any(f.get("status") in ("recheck_failed", "ledger_reopened") for f in findings):
-        return False, "pending_dispute_or_reopen"
-    if any(f.get("needs_decision") or f.get("council_split") or f.get("needs_stop") for f in open_f):
-        return False, "human_gated_open_finding"
-
-    # Spin Guard 1: reject if any open finding stayed `still_open` across two consecutive P4 rounds.
-    for f in open_f:
-        sor = sorted({int(x) for x in (f.get("still_open_rounds") or [])})
-        if any(b - a == 1 for a, b in zip(sor, sor[1:])):
-            return False, "finding_still_open_consecutive"
-
-    # Spin Guard 2: require at least one explicit non-recheck P4 closure in `rnd` and strict open-count reduction.
-    def _closed_by_p4_round(f: dict[str, Any]) -> bool:
-        if f.get("status") not in ("closed", "withdrawn"):
-            return False
-        if f.get("mode") == "code" and int(f.get("round") or 0) >= rnd:
-            return False
-        if f.get("closed_in_code_round") != rnd:
-            return False
-        if candidate_tree and f.get("closed_on_tree") != candidate_tree:
-            return False
-        return True
-
-    closed_prior = [f for f in findings if _closed_by_p4_round(f)]
-    if not closed_prior:
-        return False, "no_p4_reviewer_closure"
-    waived_in_rnd = sum(
-        1 for f in findings
-        if f.get("status") == "accepted_dispute" and f.get("waived_in_code_round") == rnd
-    )
-    eff_open_now = len(open_f) + waived_in_rnd
-    if round_open_counts and str(rnd - 1) in round_open_counts:
-        prev_cnt = int(round_open_counts[str(rnd - 1)])
-    else:
-        open_prior = sum(1 for f in open_f if f.get("mode") != "code" or int(f.get("round") or 0) < rnd)
-        waived_prior = sum(
-            1 for f in findings
-            if f.get("status") == "accepted_dispute"
-            and f.get("waived_in_code_round") == rnd
-            and (f.get("mode") != "code" or int(f.get("round") or 0) < rnd)
-        )
-        prev_cnt = len(closed_prior) + open_prior + waived_prior
-    if eff_open_now >= prev_cnt:
-        return False, "non_decreasing_open_count"
-
-    # Spin Guard 3: reject 3-round whack-a-mole churn on the same `(file, class)` pair.
-    if rnd >= 3:
-        by_fc: dict[tuple[str, str | None], set[int]] = {}
-        for f in findings:
-            if f.get("mode") == "code":
-                fp = norm_path(f.get("file"))
-                if fp:
-                    by_fc.setdefault((fp, f.get("class")), set()).add(int(f.get("round") or 0))
-        target_seq = {rnd - 2, rnd - 1, rnd}
-        if any(target_seq <= rnds for rnds in by_fc.values()):
-            return False, "hotspot_churn"
-
-    return True, "monotonic_progress"
-
-
-def p4_hotspots(findings: list[dict[str, Any]], rnd: int) -> list[dict[str, Any]]:
-    """Flag recurring `(file, class)` or multi-round file hotspots that still have an `open` finding."""
-    by_fc: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
-    by_file: dict[str, list[dict[str, Any]]] = {}
-    for f in findings:
-        if f.get("mode") != "code":
-            continue
-        fr = int(f.get("round") or 0)
-        if fr <= 0 or fr > rnd:
-            continue
-        fp = norm_path(f.get("file"))
-        if not fp:
-            continue
-        by_fc.setdefault((fp, f.get("class")), []).append(f)
-        by_file.setdefault(fp, []).append(f)
-    out: list[dict[str, Any]] = []
-    seen_files: set[str] = set()
-    for (fp, cls), fs in sorted(by_fc.items(), key=lambda x: (x[0][0], str(x[0][1] or ""))):
-        rnds = sorted({int(x.get("round") or 0) for x in fs})
-        open_ids = [x["id"] for x in fs if x.get("status") == "open" and x.get("id")]
-        if len(rnds) >= 2 and open_ids:
-            out.append({
-                "file": fp, "class": cls, "rounds": rnds,
-                "total_findings": len(fs), "open_ids": open_ids,
-            })
-            seen_files.add(fp)
-    for fp, fs in sorted(by_file.items()):
-        if fp in seen_files:
-            continue
-        rnds = sorted({int(x.get("round") or 0) for x in fs})
-        open_ids = [x["id"] for x in fs if x.get("status") == "open" and x.get("id")]
-        if len(fs) >= 3 and len(rnds) >= 2 and open_ids:
-            out.append({
-                "file": fp, "class": None, "rounds": rnds,
-                "total_findings": len(fs), "open_ids": open_ids,
-            })
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Plan-time pre-authorized sensitive scope
-# ---------------------------------------------------------------------------
 
 def validate_scope_glob(g: str) -> str | None:
     s = g.strip()
@@ -1673,7 +91,7 @@ def validate_scope_glob(g: str) -> str | None:
         return "empty glob"
     if s.startswith("/") or ".." in s.split("/"):
         return f"{s!r}: must be a repo-relative path"
-    if any(c in s.split("/", 1)[0] for c in "*?["):  # `**`, `*/x/**`, `?*/**`, `*.py`: no anchor directory
+    if any(c in s.split("/", 1)[0] for c in "*?["):
         return f"{s!r}: unanchored wildcard is too broad to pre-authorize"
     if "[" in s or "]" in s:
         return f"{s!r}: character classes [...] are not supported in globs"
@@ -1682,122 +100,22 @@ def validate_scope_glob(g: str) -> str | None:
     return None
 
 
-def parse_sensitive_scope(text: str) -> list[str]:
-    """Globs from a ```sensitive_scope fenced block or a YAML `sensitive_scope:` list."""
-    out: list[str] = []
-    for m in re.finditer(r"```sensitive_scope[^\n]*\n(.*?)```", text, re.S):
-        out += [ln.strip().lstrip("-").strip().strip("'\"") for ln in m.group(1).splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    for m in re.finditer(r"(?m)^sensitive_scope:[ \t]*(\[[^\]\n]*\])?[ \t]*\n?((?:[ \t]*-[^\n]*\n?)*)", text):
-        if m.group(1):
-            out += [x.strip().strip("'\"") for x in m.group(1)[1:-1].split(",") if x.strip()]
-        out += [ln.strip()[1:].strip().strip("'\"") for ln in m.group(2).splitlines() if ln.strip().startswith("-")]
-    return list(dict.fromkeys(g for g in out if g))
-
-
-# ---------------------------------------------------------------------------
-# Acceptance (red-at-base) and the pytest probe verdict
-# ---------------------------------------------------------------------------
-
-def fenced_blocks(text: str, name: str) -> list[str]:
-    return [m.group(1) for m in re.finditer(r"(?ms)^```" + re.escape(name) + r"[ \t]*\n(.*?)^```", text or "")]
-
-
-def block_digest(text: str, name: str = "acceptance") -> str:
-    """sha256 of the normalized fenced block text (stripped non-empty lines): the non-approvable freeze."""
-    norm = "\n".join(ln.strip() for b in fenced_blocks(text, name) for ln in b.splitlines() if ln.strip())
-    return hashlib.sha256(norm.encode()).hexdigest()
-
-
-def parse_acceptance(text: str) -> tuple[list[dict[str, Any]], list[str]]:
-    """```acceptance lines: `red: <pytest nodeid>...` (each `file::node`, no shell) | `pass: <sh cmd>` | `# comment`."""
-    items: list[dict[str, Any]] = []
-    errors: list[str] = []
-    for block in fenced_blocks(text, "acceptance"):
-        for raw in block.splitlines():
-            ln = raw.strip()
-            if not ln or ln.startswith("#"):
-                continue
-            key, sep, rest = ln.partition(":")
-            rest = rest.strip()
-            if key.strip() == "red" and sep:
-                nodeids = []
-                for x in rest.split():
-                    while x.startswith("./"):
-                        x = x[2:]
-                    nodeids.append(x)
-                file_ok = all("::" in x and x.split("::", 1)[0] and not x.startswith("/") and ".." not in x.split("::", 1)[0].split("/") for x in nodeids)
-                if nodeids and file_ok:
-                    items.append({"kind": "red", "nodeids": nodeids})
-                else:
-                    errors.append(f"acceptance: `{ln}` needs one or more repo-relative pytest nodeids `path::test`")
-            elif key.strip() == "pass" and sep and rest:
-                items.append({"kind": "pass", "cmd": rest})
-            else:
-                errors.append(f"acceptance: `{ln}` is neither `red: <nodeids>` nor `pass: <cmd>`")
-    for i, it in enumerate(items, 1):
-        it["i"] = i
-    return items, errors
-
-
-def classify_probe(records: list[dict[str, Any]], nodeids: list[str], rc: int) -> tuple[str, dict[str, str]]:
-    """(red|green|exec_error, per-node verdict). Call-phase assertion failures and missing repo symbols
-    (AttributeError, NotImplementedError, or ImportError from an existing repo module/package) count as red;
-    broken environments, missing third-party packages, syntax/setup/teardown errors, skips, or xfails are exec_error."""
-    per = {n: "exec_error" for n in nodeids}
-    if rc not in (0, 1, 2, 4) or not records:
-        return "exec_error", per
-    collect_errs = {r.get("nodeid"): r for r in records if r.get("kind") == "collect_error"}
-    collect_excs = {r.get("nodeid"): r for r in records if r.get("kind") == "exc" and r.get("when") == "collect"}
-    if any(not (collect_excs.get(cid) or {}).get("missing_symbol") for cid in collect_errs):
-        return "exec_error", per
-    for n in nodeids:
-        ph = {r.get("when"): r for r in records if r.get("kind") == "phase" and r.get("nodeid") == n}
-        exc = {r.get("when"): r for r in records if r.get("kind") == "exc" and r.get("nodeid") == n}
-        setup, call, td = ph.get("setup"), ph.get("call"), ph.get("teardown")
-        if setup and call and td and not any(p.get("wasxfail") for p in ph.values()):
-            if setup.get("outcome") != "passed" or td.get("outcome") != "passed":
-                continue
-            if call.get("outcome") == "passed":
-                per[n] = "green"
-            elif call.get("outcome") == "failed":
-                ce = exc.get("call") or {}
-                if ce.get("assertion") is True or ce.get("missing_symbol") is True:
-                    per[n] = "red"
-            continue
-        f = n.split("::", 1)[0]
-        cexc = collect_excs.get(f) or {}
-        if f in collect_errs and cexc.get("missing_symbol") is True and n.split("[", 1)[0] in (cexc.get("defined_nodes") or []):
-            per[n] = "red"
-    vals = set(per.values())
-    overall = vals.pop() if len(vals) == 1 else "exec_error"
-    if overall == "green" and (rc != 0 or collect_errs):
-        overall = "exec_error"
-    elif overall == "red" and (rc not in (1, 2, 4) if collect_errs else rc != 1):
-        overall = "exec_error"  # the exit code must agree with the per-phase record
-    return overall, per
-
-
-# ---------------------------------------------------------------------------
-# Base manifest (.devloop/manifest.json, read only from base_sha)
-# ---------------------------------------------------------------------------
-
-DEFAULT_PYTEST = ["python3", "-m", "pytest"]
-MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify", "repro"}
-TOKEN_KINDS = {
-    "noqa", "file-noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover", "ts-ignore", "ts-nocheck",
-    "ts-expect-error", "eslint-disable-next-line", "eslint-disable-line", "eslint-disable-block", "biome-ignore",
-    "cov-ignore", "test-skip", "excuse-comment", "silent-except",
-}
-
-
 def is_blanket(token: str) -> bool:
-    """Whole-scope, excuse, bare-except, or test-weakening tokens can never be allow-listed (`@ts-expect-error` errors when unused)."""
     return (token.endswith(":*") or token.startswith("test-skip:") or token == "silent-except:bare") and token != "ts-expect-error:*"
 
 
 def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
     if obj is None:
-        return {"schema": 1, "gate": [], "protect": [], "pytest": list(DEFAULT_PYTEST), "suppressions": {"allow": []}, "verify": [], "repro": {}}, []
+        return {
+            "schema": 1,
+            "gate": [],
+            "protect": [],
+            "pytest": list(DEFAULT_PYTEST),
+            "suppressions": {"allow": []},
+            "verify": [],
+            "repro": {},
+            "examiner_configs": [],
+        }, []
     if not isinstance(obj, dict):
         return None, ["manifest must be a JSON object"]
     errs: list[str] = []
@@ -1827,7 +145,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
     sup = obj.get("suppressions", {"allow": []})
     allow = sup.get("allow", []) if isinstance(sup, dict) else None
     if not isinstance(allow, list) or (isinstance(sup, dict) and set(sup) - {"allow"}):
-        errs.append("suppressions must be {\"allow\": [...]}")
+        errs.append('suppressions must be {"allow": [...]}')
         allow = []
     for a in allow:
         rule = a.get("rule") if isinstance(a, dict) else None
@@ -1865,9 +183,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
             errs.append(f"verify entry {vname or '<unnamed>'!r} needs a non-empty list of covers globs")
         else:
             for c in vcovers_raw:
-                cg = c.strip().replace("\\", "/")
-                while cg.startswith("./"):
-                    cg = cg[2:]
+                cg = norm_path(c)
                 if ce := validate_scope_glob(cg):
                     errs.append(f"verify covers: {ce}")
                 elif cg not in vcovers:
@@ -1879,35 +195,39 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
         else:
             for a in varts_raw:
                 ca = a.strip()
-                if (not ca or "\\" in ca or ca.startswith("/")
-                        or any(seg in ("", ".", "..") for seg in ca.split("/"))
-                        or any(ch in ca for ch in "*?[")):
-                    errs.append(f"verify artifact {a!r} must be a normalized relative file path inside DEVLOOP_ARTIFACT_DIR")
+                if not ca or "\\" in ca or ca.startswith("/") or any(seg in ("", ".", "..") for seg in ca.split("/")) or any(ch in ca for ch in "*?["):
+                    errs.append(f"verify artifact {a!r} must be a normalized relative file path")
                 elif ca not in varts:
                     varts.append(ca)
         if vname and vcmd and vcovers:
             verify_out.append({"name": vname, "cmd": vcmd, "covers": vcovers, "artifacts": varts})
+    ex_cfg = obj.get("examiner_configs", [])
+    if not (isinstance(ex_cfg, list) and all(isinstance(x, str) and x.strip() for x in ex_cfg)):
+        errs.append("examiner_configs must be a list of glob strings")
+        ex_cfg = []
     if errs:
         return None, errs
-    return {"schema": 1, "gate": [{"name": g["name"], "cmd": g["cmd"]} for g in gate], "protect": list(protect),
-            "pytest": list(runner), "suppressions": {"allow": allow}, "verify": verify_out, "repro": obj.get("repro", {})}, []
+    return {
+        "schema": 1,
+        "gate": [{"name": g["name"].strip(), "cmd": g["cmd"].strip()} for g in gate],
+        "protect": list(protect),
+        "pytest": list(runner),
+        "suppressions": {"allow": allow},
+        "verify": verify_out,
+        "repro": obj.get("repro", {}),
+        "examiner_configs": list(ex_cfg),
+    }, []
 
 
 def select_verify_rules(verify_rules: Iterable[dict[str, Any]], changed_files: Iterable[str]) -> list[dict[str, Any]]:
-    """Return activated `manifest.verify` entries whose `covers` globs match `changed_files`."""
     files = list(changed_files)
     out: list[dict[str, Any]] = []
     for v in verify_rules:
-        norm_covers: list[str] = []
-        for raw_g in v.get("covers") or []:
-            cg = str(raw_g).strip().replace("\\", "/")
-            while cg.startswith("./"):
-                cg = cg[2:]
-            if cg and cg not in norm_covers:
-                norm_covers.append(cg)
+        norm_covers = list(dict.fromkeys(norm_path(c) for c in (v.get("covers") or []) if str(c).strip()))
         if matched := match_globs(files, norm_covers):
             out.append({
-                "name": v["name"], "cmd": v["cmd"],
+                "name": v["name"],
+                "cmd": v["cmd"],
                 "covers": norm_covers,
                 "artifacts": list(v.get("artifacts") or []),
                 "matched": matched,
@@ -1915,32 +235,207 @@ def select_verify_rules(verify_rules: Iterable[dict[str, Any]], changed_files: I
     return out
 
 
+def check_protect_hits(changed_files: Iterable[str], manifest_protect: Iterable[str]) -> list[str]:
+    """Always treat .devloop/manifest.json as self-protected alongside explicit manifest.protect globs."""
+    globs = list(dict.fromkeys([".devloop/manifest.json", *manifest_protect]))
+    return match_globs(changed_files, globs)
+
+
+def classify_examiner_changes(
+    status_entries: Iterable[tuple[str, str]],
+    gate_cmds: Iterable[str],
+    repo_files: Iterable[str],
+    extra_config_globs: Iterable[str] = (),
+) -> dict[str, list[str]]:
+    """Heuristic examiner disclosure (~30 lines): warn-only, NEVER halts.
+
+    Only flags Modified ('M'), Deleted ('D'), or Renamed ('R') EXISTING test/config/gate-referenced
+    files. Newly added ('A') tests stay noise-free.
+    """
+    repo_set = {norm_path(p) for p in repo_files if p}
+    gate_files: set[str] = set()
+    for cmd in gate_cmds:
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+        for tok in tokens:
+            cand = norm_path(tok.split("=", 1)[-1] if "=" in tok else tok)
+            if cand in repo_set:
+                gate_files.add(cand)
+    config_globs = list(HARNESS_CONFIG_GLOBS) + list(extra_config_globs)
+    modified_or_renamed: list[str] = []
+    deleted_tests: list[str] = []
+    config_changed: list[str] = []
+    for raw_code, raw_path in status_entries:
+        code = raw_code.strip().upper()[:1]
+        if code not in ("M", "D", "R"):
+            continue
+        path = norm_path(raw_path)
+        is_cfg = bool(match_globs([path], config_globs)) or path in gate_files
+        is_test = bool(_TEST_PATH_RX.search(path))
+        if is_cfg:
+            config_changed.append(path)
+        if is_test:
+            if code == "D":
+                deleted_tests.append(path)
+            else:
+                modified_or_renamed.append(path)
+    return {
+        "modified_or_renamed": sorted(set(modified_or_renamed)),
+        "deleted_tests": sorted(set(deleted_tests)),
+        "config_changed": sorted(set(config_changed)),
+    }
+
+
+def parse_acceptance_specs(raw_items: Iterable[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse language-agnostic acceptance items: `pass: <cmd>`, `red: <cmd>`, `show: <cmd>`."""
+    items: list[dict[str, Any]] = []
+    errs: list[str] = []
+    for idx, raw in enumerate(raw_items, 1):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        m = re.match(r"^(pass|red|show)\s*:\s*(.+)$", s, re.I)
+        if m:
+            kind = m.group(1).lower()
+            cmd = m.group(2).strip()
+        else:
+            kind = "pass"
+            cmd = s
+        if not cmd:
+            errs.append(f"acceptance[{idx}]: empty command")
+            continue
+        items.append({"id": f"A{idx}", "kind": kind, "cmd": cmd})
+    return items, errs
+
+
+def parse_contract_goal(raw_goal: str, extra_non_goals: Iterable[str] = (), mechanism: str = "") -> dict[str, Any]:
+    """Extract Goal, Mechanism, and Non-goal clauses from --goal text + explicit flags."""
+    goal_lines: list[str] = []
+    non_goals: list[str] = [ng.strip() for ng in extra_non_goals if str(ng).strip()]
+    mech = mechanism.strip()
+    for line in (raw_goal or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if m := re.match(r"^non-goal\s*:\s*(.+)$", s, re.I):
+            non_goals.append(m.group(1).strip())
+        elif m := re.match(r"^mechanism\s*:\s*(.+)$", s, re.I):
+            if not mech:
+                mech = m.group(1).strip()
+        elif m := re.match(r"^goal\s*:\s*(.+)$", s, re.I):
+            goal_lines.append(m.group(1).strip())
+        else:
+            goal_lines.append(s)
+    return {
+        "goal": "\n".join(goal_lines).strip() or (raw_goal or "").strip(),
+        "mechanism": mech,
+        "non_goals": list(dict.fromkeys(ng for ng in non_goals if ng)),
+    }
+
+
+def truncate_findings(findings: list[dict[str, Any]], max_items: int) -> tuple[list[dict[str, Any]], int]:
+    """Deterministically rank findings by severity and truncate to K."""
+    rank = {"blocker": 0, "high": 1, "important": 2, "medium": 3, "low": 4}
+    ordered = sorted(
+        findings,
+        key=lambda f: (
+            rank.get(str(f.get("severity") or "low").lower(), 9),
+            str(f.get("file") or ""),
+            int(f.get("line") or 0),
+            str(f.get("summary") or ""),
+        ),
+    )
+    if len(ordered) <= max_items:
+        return ordered, 0
+    return ordered[:max_items], len(ordered) - max_items
+
+
+def validate_disposition(action: str, reason: str | None, note: str | None) -> str | None:
+    if action not in ("adopt", "defer", "reject"):
+        return f"invalid disposition action {action!r}; expected adopt|defer|reject"
+    if action == "reject":
+        if reason not in ("false_positive", "out_of_scope", "disproportionate", "wont_fix"):
+            return f"reject requires --reason in false_positive|out_of_scope|disproportionate|wont_fix (got {reason!r})"
+        if not str(note or "").strip():
+            return "reject requires a one-line --note explaining why"
+    return None
+
+
+def eval_family_quota_ok(
+    family_cfg: dict[str, Any],
+    raw_entries: list[Any],
+    quota_policy: dict[str, Any],
+    *,
+    parse_balance_fn: Any,
+) -> tuple[bool, str]:
+    """Pure quota floor check for one reviewer family using existing role_floors / balance_floors."""
+    sources = [s for s in (family_cfg.get("quota_sources") or []) if isinstance(s, dict)]
+    if not sources or not raw_entries:
+        return True, "unmetered"
+    ignored = {str(w).lower() for w in (quota_policy.get("ignored_windows") or [])}
+    rfl = (quota_policy.get("role_floors") or {}).get("reviewer") or {"5h": 10.0, "7d": 8.0}
+    f5 = float(rfl.get("5h", 10.0))
+    f7 = float(rfl.get("7d", 8.0))
+    bfloors = quota_policy.get("balance_floors") or {}
+
+    for src in sources:
+        prov = str(src.get("provider") or "").strip()
+        kind = str(src.get("kind") or "subscription").strip()
+        pool_filter = src.get("pool")
+        user_filter = src.get("user")
+        matches = [
+            e for e in raw_entries
+            if isinstance(e, dict)
+            and e.get("provider") == prov
+            and (not user_filter or e.get("user") == user_filter)
+            and (
+                (kind == "subscription" and e.get("kind") in ("subscription", "plan", None))
+                or e.get("kind") == kind
+            )
+        ]
+        if not matches:
+            return False, f"provider `{prov}` missing from quota snapshot"
+        for entry in matches:
+            if entry.get("error"):
+                return False, f"{prov}: {entry['error']}"
+            if kind == "balance":
+                if entry.get("balance") is None:
+                    continue
+                amt, cur = parse_balance_fn(entry.get("balance"))
+                if amt is None or cur is None:
+                    return False, f"{prov}: unparseable balance"
+                fl = float(src.get("floor", bfloors.get(cur, bfloors.get("default", 0.0))))
+                if amt <= fl:
+                    return False, f"{prov}: balance {amt} <= floor {fl} {cur}"
+                continue
+            for w in entry.get("windows") or []:
+                if not isinstance(w, dict):
+                    continue
+                wn = str(w.get("name") or "")
+                if wn.lower() in ignored or w.get("unlimited") is True:
+                    continue
+                if pool_filter:
+                    wp = w.get("pool")
+                    if (wp is not None and wp != pool_filter) or (wp is None and str(pool_filter).lower() not in wn.lower()):
+                        continue
+                rem = w.get("remaining")
+                if not isinstance(rem, (int, float)) or isinstance(rem, bool):
+                    continue
+                low_w = wn.lower()
+                floor = f5 if ("5h" in low_w or "5 hour" in low_w) else f7 if ("7d" in low_w or "7 day" in low_w or "week" in low_w) else max(f5, f7)
+                if float(rem) < floor:
+                    resets = w.get("resetsAt") or "unknown"
+                    return False, f"{prov}/{wn}: {rem:.1f}% < {floor:.1f}% (resets {resets})"
+    return True, "ok"
+
+
 # ---------------------------------------------------------------------------
-# Suppression markers (exact tokens, per (file, token) net count) and `shortcut:` notes
+# Diff hunk parser & whole-file suppression scanner (Python + JS/TS + audit)
 # ---------------------------------------------------------------------------
-
-PY_EXT = {".py", ".pyi"}
-JS_EXT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
-AUDIT_EXT = {".go", ".rs", ".swift", ".kt", ".java", ".rb", ".php", ".c", ".cc", ".cpp", ".h", ".m", ".mm", ".cs", ".scala", ".sh"}
-TEST_SKIP_NAMES = {
-    "pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "pytest.skip", "pytest.xfail", "pytest.importorskip",
-    "unittest.skip", "unittest.skipIf", "unittest.skipUnless", "unittest.expectedFailure", "self.skipTest",
-}
-_AUDIT_RX = re.compile(r"nolint|NOLINT|#\[allow\(|#\[ignore\]|swiftlint:disable|@SuppressWarnings\(|t\.Skip\(|@Ignore\b|@Disabled\b|shellcheck disable")
-_SHORTCUT_RX = re.compile(r"^(?:#|//)\s*(shortcut|ponytail):\s*(.+)$")
-_EXCUSE_COMMENT_RX = re.compile(
-    r"\b(?:FIXME|HACK|XXX)\b"
-    r"|(?i:\b(?:workaround|quick[\s-]*fix|temp(?:orary)?\s+(?:fix|hack|workaround|bypass)|for\s+now\s*,?\s+(?:just|we|use|skip|bypass))\b)"
-    r"|(?:临时(?:特判|绕过|修复|方案|处理|兜底|hack)|权宜之计|先(?:特判|绕过|硬编码|糊弄)|后续再(?:统一)?(?:修|改|重构))"
-)
-_JS_SKIP_RX = re.compile(r"^(?:(?:it|test|describe|context)\.(?:skip|only|todo)|x(?:it|describe|test)|f(?:it|describe))\s*\(")
-
-
-_GIT_C_ESC = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
-
 
 def _parse_diff_path(raw: str) -> str:
-    """Decode one `--- ` or `+++ ` patch path (strips trailing `\\t...`, decodes Git C-quotes, strips `a/`/`b/`)."""
     if raw == "/dev/null":
         return raw
     if raw.startswith('"'):
@@ -1967,10 +462,6 @@ def _parse_diff_path(raw: str) -> str:
 
 
 def hunk_lines(diff: str) -> dict[str, tuple[set[int], set[int]]]:
-    """`git diff -U0` -> {path: (removed base line numbers, added candidate line numbers)}.
-
-    Splits strictly on LF (not `splitlines()`) so legal Unicode filename chars like U+0085 never split headers.
-    """
     out: dict[str, tuple[set[int], set[int]]] = {}
     path, old, header = None, None, False
     for raw_line in diff.split("\n"):
@@ -2004,7 +495,6 @@ def _py_comment_tokens(comment: str) -> list[str]:
     for seg in comment.split("#")[1:]:
         s = seg.strip()
         if m := re.match(r"(?i)((?:ruff|flake8)\s*:\s*)?noqa\b(?:\s*:\s*([A-Z]+[0-9]+(?:[\s,]+[A-Z]+[0-9]+)*))?", s):
-            # File-level (`ruff: noqa` / `flake8: noqa`) has broader scope than line-level `noqa` and never cancels with it.
             toks += _codes(m.group(2), "file-noqa" if m.group(1) else "noqa", upper=True)
         elif m := re.match(r"type:\s*ignore\b(?:\[([^\]]*)\])?", s):
             toks += _codes(m.group(1), "type-ignore")
@@ -2034,7 +524,6 @@ def _is_trivial_except_body(body: list[ast.stmt]) -> bool:
 
 
 def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
-    """Extract all effective Python suppressions/excuses/silent-excepts across the whole file plus shortcut comments on `shortcut_lines`."""
     toks: dict[str, list[int]] = {}
     comments: list[tuple[int, str]] = []
     stream = list(tokenize.generate_tokens(io.StringIO(text).readline))
@@ -2055,7 +544,7 @@ def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
         while k + 2 < len(code) and code[k + 1].string == "." and code[k + 2].type == tokenize.NAME:
             parts.append(code[k + 2].string)
             k += 2
-        dotted = ".".join(parts)  # dotted names compare exactly: `skipUnless` is never a prefix match
+        dotted = ".".join(parts)
         if dotted in TEST_SKIP_NAMES:
             toks.setdefault(f"test-skip:{dotted}", []).append(t.start[0])
     try:
@@ -2073,7 +562,7 @@ def _py_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
 
 
 def _js_rules(kind: str, rest: str) -> list[str]:
-    rest = re.split(r"\s--|:", rest.replace("*/", ""), maxsplit=1)[0]  # drop `-- reason` / `: reason` tails
+    rest = re.split(r"\s--|:", rest.replace("*/", ""), maxsplit=1)[0]
     return _codes(rest.replace(",", " "), kind)
 
 
@@ -2108,16 +597,13 @@ _JS_NON_LF_LT_RX = re.compile(r"[\r\u2028\u2029]")
 
 
 def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int]], list[tuple[int, str]]]:
-    """Whole-file stateful JS/TS lexer: tracks strings (with escapes), template literals (with `${...}`),
-    block-vs-object braces and control parens for regex-vs-division (`if (true) /[/*]/` vs `{...} / 2`),
-    and multi-line comments."""
     toks: dict[str, list[int]] = {}
     line_comments: list[tuple[int, str]] = []
     state = "code"
-    brace_stack: list[str] = []   # "stmt" | "expr" | "tmpl"
+    brace_stack: list[str] = []
     catch_body_stack: list[int | None] = []
     catch_stage: tuple[Any, ...] | None = None
-    paren_stack: list[str] = []   # "ctrl" | "stmt_fn" | "expr_fn" | "expr"
+    paren_stack: list[str] = []
     bracket_depth = 0
     ternary_stack: list[int] = [0]
     class_stack: list[list[str]] = [[]]
@@ -2148,16 +634,16 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 line_start_state[ln] = "code"
                 i += 1
                 continue
-            elif ch in ("\r", "\u2028", "\u2029"):
+            if ch in ("\r", "\u2028", "\u2029"):
                 seen_nl = True
                 if ch != "\r" or i + 1 >= n or text[i + 1] != "\n":
                     line_has_code = False
                 i += 1
                 continue
-            elif ch in " \t":
+            if ch in " \t":
                 i += 1
                 continue
-            elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
                 m_end = _JS_LT_RX.search(text, i + 2)
                 end = m_end.start() if m_end else n
                 body = text[i + 2:end]
@@ -2170,7 +656,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     toks.setdefault("excuse-comment:*", []).append(ln)
                 i = end
                 continue
-            elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
                 start_ln, start_has_code = ln, line_has_code
                 end = text.find("*/", i + 2)
                 raw = text[i + 2:end if end != -1 else n]
@@ -2200,39 +686,26 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     catch_stage = None
             if ch in ("'", '"'):
                 state = "sq" if ch == "'" else "dq"
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = ch
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, ch
                 i += 1
             elif ch == "`":
                 state = "tmpl"
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = "`"
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "`"
                 i += 1
             elif ch == "=" and i + 1 < n and text[i + 1] == ">":
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = "=>"
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "=>"
                 i += 2
             elif ch in ("+", "-") and i + 1 < n and text[i + 1] == ch:
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = ch * 2
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, ch * 2
                 i += 2
             elif ch == "?" and i + 1 < n and text[i + 1] == "." and not (i + 2 < n and text[i + 2].isdigit()):
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = "."
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "."
                 i += 2
             elif ch == "?" and i + 1 < n and text[i + 1] == "?":
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = "??"
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "??"
                 i += 2
             elif ch == "?":
-                line_has_code, seen_nl = True, False
-                pending_fn = None
+                line_has_code, seen_nl, pending_fn = True, False, None
                 k = i + 1
                 while k < n and text[k] in " \t\r\n":
                     k += 1
@@ -2241,8 +714,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 last_tok = "?"
                 i += 1
             elif ch == ":":
-                line_has_code, seen_nl = True, False
-                pending_fn = None
+                line_has_code, seen_nl, pending_fn = True, False, None
                 if ternary_stack[-1] > 0:
                     ternary_stack[-1] -= 1
                     colon_is_stmt = False
@@ -2263,8 +735,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     paren_stack.append("expr")
                 ternary_stack.append(0)
                 class_stack.append([])
-                line_has_code, seen_nl = True, False
-                last_tok = "("
+                line_has_code, seen_nl, last_tok = True, False, "("
                 i += 1
             elif ch == ")":
                 pk = paren_stack.pop() if paren_stack else "expr"
@@ -2274,17 +745,14 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     ternary_stack.pop()
                 if len(class_stack) > 1:
                     class_stack.pop()
-                line_has_code, seen_nl = True, False
-                pending_fn = None
+                line_has_code, seen_nl, pending_fn = True, False, None
                 last_tok = ")stmt" if pk == "ctrl" else ")fnexpr" if pk == "expr_fn" else ")fndecl" if pk == "stmt_fn" else ")"
                 i += 1
             elif ch == "[":
                 bracket_depth += 1
                 ternary_stack.append(0)
                 class_stack.append([])
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = "["
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "["
                 i += 1
             elif ch == "]":
                 bracket_depth = max(0, bracket_depth - 1)
@@ -2292,9 +760,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     ternary_stack.pop()
                 if len(class_stack) > 1:
                     class_stack.pop()
-                line_has_code, seen_nl = True, False
-                pending_fn = None
-                last_tok = "]"
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "]"
                 i += 1
             elif ch == "{":
                 if class_stack[-1]:
@@ -2324,9 +790,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     catch_body_stack.append(None)
                 ternary_stack.append(0)
                 class_stack.append([])
-                pending_fn = None
-                line_has_code, seen_nl = True, False
-                last_tok = "{"
+                line_has_code, seen_nl, pending_fn, last_tok = True, False, None, "{"
                 i += 1
             elif ch == "}":
                 bkind = brace_stack.pop() if brace_stack else "stmt"
@@ -2337,17 +801,14 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     ternary_stack.pop()
                 if len(class_stack) > 1:
                     class_stack.pop()
-                pending_fn = None
-                line_has_code, seen_nl = True, False
+                pending_fn, line_has_code, seen_nl = None, True, False
                 if bkind == "tmpl":
-                    state = "tmpl"
-                    last_tok = "`"
+                    state, last_tok = "tmpl", "`"
                 else:
                     last_tok = "}stmt" if bkind == "stmt" else "}expr"
                 i += 1
             elif ch == "/":
-                line_has_code, seen_nl = True, False
-                pending_fn = None
+                line_has_code, seen_nl, pending_fn = True, False, None
                 if last_tok in ("", ")stmt", "}stmt") or last_tok in _JS_REGEX_PREV or last_tok in _JS_REGEX_KW:
                     state, in_regex_cls = "regex", False
                 else:
@@ -2359,14 +820,12 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     j += 1
                 word = text[i:j]
                 if last_tok == ".":
-                    last_tok = "prop"
-                    pending_fn = None
+                    last_tok, pending_fn = "prop", None
                 else:
                     if word == "catch":
                         catch_stage = ("kw", ln)
                     if word == "async":
-                        async_expr = _in_expr()
-                        pending_fn = None
+                        async_expr, pending_fn = _in_expr(), None
                     elif word == "function":
                         is_expr = async_expr if (last_tok == "async" and not seen_nl) else _in_expr()
                         pending_fn = "expr_fn" if is_expr else "stmt_fn"
@@ -2385,8 +844,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                     ternary_stack[-1] = 0
                 elif ch != "*":
                     pending_fn = None
-                line_has_code, seen_nl = True, False
-                last_tok = ch
+                line_has_code, seen_nl, last_tok = True, False, ch
                 i += 1
         elif state in ("sq", "dq"):
             q = "'" if state == "sq" else '"'
@@ -2397,9 +855,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 2
             elif ch == "\n":
                 ln += 1
-                state = "code"
-                line_has_code = False
-                seen_nl = True
+                state, line_has_code, seen_nl = "code", False, True
                 line_start_state[ln] = "code"
                 i += 1
             elif ch == q:
@@ -2422,13 +878,10 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 catch_body_stack.append(None)
                 ternary_stack.append(0)
                 class_stack.append([])
-                state = "code"
-                seen_nl = False
-                last_tok = "${"
+                state, seen_nl, last_tok = "code", False, "${"
                 i += 2
             elif ch == "`":
-                state = "code"
-                last_tok = "`"
+                state, last_tok = "code", "`"
                 i += 1
             else:
                 i += 1
@@ -2437,9 +890,7 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 i += 2
             elif ch == "\n":
                 ln += 1
-                state = "code"
-                line_has_code = False
-                seen_nl = True
+                state, line_has_code, seen_nl = "code", False, True
                 line_start_state[ln] = "code"
                 i += 1
             elif ch == "[":
@@ -2449,24 +900,19 @@ def _js_markers(text: str, shortcut_lines: set[int]) -> tuple[dict[str, list[int
                 in_regex_cls = False
                 i += 1
             elif ch == "/" and not in_regex_cls:
-                state = "code"
-                last_tok = "regex"
+                state, last_tok = "code", "regex"
                 i += 1
             else:
                 i += 1
     for n_ln, raw_ln in enumerate(text.split("\n"), 1):
-        if line_start_state.get(n_ln) == "code":
-            if _JS_SKIP_RX.match(raw_ln.lstrip()):
-                toks.setdefault("test-skip:*", []).append(n_ln)
+        if line_start_state.get(n_ln) == "code" and _JS_SKIP_RX.match(raw_ln.lstrip()):
+            toks.setdefault("test-skip:*", []).append(n_ln)
     return toks, line_comments
 
 
-def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], added: set[int]) -> tuple[dict[str, dict[str, list[int]]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """({"removed": {token: lines}, "added": {token: lines}}, shortcuts, audit) for one changed file.
-
-    Python and JS/TS compute whole-file effective suppressions on base vs candidate so lexical boundary changes
-    outside the Git hunk (e.g. closing a template literal or triple-quoted string) cannot smuggle suppressions in.
-    """
+def scan_markers(
+    path: str, base_text: str, cand_text: str, removed: set[int], added: set[int],
+) -> tuple[dict[str, dict[str, list[int]]], list[dict[str, Any]], list[dict[str, Any]]]:
     ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
     sides: dict[str, dict[str, list[int]]] = {"removed": {}, "added": {}}
     shortcuts: list[dict[str, Any]] = []
@@ -2476,8 +922,8 @@ def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], a
         try:
             sides["removed"] = _py_markers(base_text, set())[0] if base_text else {}
             sides["added"], comments = _py_markers(cand_text, added) if cand_text else ({}, [])
-        except (tokenize.TokenError, IndentationError, SyntaxError) as e:  # unparseable: audit only, never silent
-            return {"removed": {}, "added": {}}, [], [{"file": path, "line": None, "text": f"tokenize failed: {e}"}]
+        except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+            return {"removed": {}, "added": {}}, [], [{"file": path, "line": None, "text": f"tokenize failed: {exc}"}]
         for ln, c in comments:
             if m := _SHORTCUT_RX.match(c.strip()):
                 shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
@@ -2488,9 +934,35 @@ def scan_markers(path: str, base_text: str, cand_text: str, removed: set[int], a
             if m := _SHORTCUT_RX.match(c.strip()):
                 shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
     elif ext in AUDIT_EXT:
-        audit += [{"file": path, "line": n, "text": cand_lines[n - 1].strip()[:160]}
-                  for n in sorted(added) if 1 <= n <= len(cand_lines) and _AUDIT_RX.search(cand_lines[n - 1])]
+        audit += [
+            {"file": path, "line": n, "text": cand_lines[n - 1].strip()[:160]}
+            for n in sorted(added)
+            if 1 <= n <= len(cand_lines) and _AUDIT_RX.search(cand_lines[n - 1])
+        ]
     return sides, shortcuts, audit
+
+
+def net_unauthorized_suppressions(
+    changed_texts: dict[str, tuple[str, str, set[int], set[int]]],
+    allow_list: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compute net-added unauthorized suppressions + multi-lang audit hits across changed files."""
+    hits: list[dict[str, Any]] = []
+    audits: list[dict[str, Any]] = []
+    for rel, (base_txt, cand_txt, rem_lns, add_lns) in sorted(changed_texts.items()):
+        sides, _, file_audits = scan_markers(rel, base_txt, cand_txt, rem_lns, add_lns)
+        audits.extend(file_audits)
+        for tok, cand_lns in sorted(sides["added"].items()):
+            base_cnt = len(sides["removed"].get(tok) or [])
+            net = len(cand_lns) - base_cnt
+            if net <= 0:
+                continue
+            allowed = not is_blanket(tok) and any(
+                a.get("rule") == tok and rel in (a.get("paths") or []) for a in allow_list
+            )
+            if not allowed:
+                hits.append({"file": rel, "token": tok, "net": net, "lines": cand_lns})
+    return hits, audits
 
 
 def suppression_digest(hits: list[dict[str, Any]]) -> str:

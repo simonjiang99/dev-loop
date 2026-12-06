@@ -5,9 +5,6 @@
     {"name": "repo-lint", "cmd": "/usr/bin/python3 scripts/lint_repo.py"},
     {"name": "unit", "cmd": "python3 -m unittest discover -s scripts -q"}
   ],
-  "protect": ["roles.json", "scripts/devloop/kernel.py"],
-  "suppressions": {"allow": [
-    {"rule": "noqa:E402", "paths": ["scripts/loop.py"], "reason": "sys.path bootstrap before package import"},
-    {"rule": "noqa:E731", "paths": ["scripts/loop.py", "scripts/test_loop.py"], "reason": "local lambda aliases are house style"}
-  ]}
+  "protect": ["roles.json", "scripts/devloop/state.py"],
+  "suppressions": {"allow": []}
 }

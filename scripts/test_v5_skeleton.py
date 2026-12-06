@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from devloop5 import policy, review, state as st, store
+from devloop import policy, review, state as st, store
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -46,15 +47,20 @@ def _init_repo(root: Path, *, manifest: dict | None = None) -> Path:
     return repo
 
 
-def _loop5(repo: Path, *args: str) -> tuple[int, dict]:
+def _loop(repo: Path, *args: str) -> tuple[int, dict]:
+    env = {**os.environ, "DEV_LOOP_QUOTA_FILE": str(repo / ".git" / "empty_quota.json")}
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "loop5.py"), *args],
+        [sys.executable, str(SCRIPTS_DIR / "loop.py"), *args],
         cwd=str(repo),
+        env=env,
         text=True,
         capture_output=True,
     )
     data = json.loads(proc.stdout) if proc.stdout.strip() else {"raw_err": proc.stderr}
     return proc.returncode, data
+
+
+_loop5 = _loop
 
 
 class TestV5PureCore(unittest.TestCase):
@@ -317,8 +323,16 @@ class TestV5EndToEndGit(unittest.TestCase):
             self.assertEqual(v["effective_profile"], "standard")
             self.assertEqual(v["verify"]["examiner_changes"]["deleted_tests"], ["test_app.py"])
 
+            # Complete external 1-round review (standard profile requires 1 reviewer)
+            rc, rev1 = _loop5(repo, "review", "--mode", "external")
+            self.assertEqual(rc, 0, msg=rev1)
+            for job in rev1.get("jobs") or []:
+                Path(job["reply_path"]).write_text(json.dumps({"verdict": "ok", "summary": "ok", "findings": []}), encoding="utf-8")
+            rc, rev2 = _loop5(repo, "review", "--mode", "external")
+            self.assertEqual(rc, 0, msg=rev2)
+
             # Finish blocks until deleted-test reason recorded
-            rc, f1 = _loop5(repo, "finish", "--skip-review")
+            rc, f1 = _loop5(repo, "finish")
             self.assertEqual(rc, 20)
             self.assertEqual(f1["reason"], "DELETED_TEST_REASON_REQUIRED")
 
@@ -328,7 +342,7 @@ class TestV5EndToEndGit(unittest.TestCase):
             # Pre-commit matching candidate_tree manually -> finish adopts idempotently!
             _git(repo, "add", "-A")
             _git(repo, "commit", "-m", "pre-committed slice 1")
-            rc, f2 = _loop5(repo, "finish", "--skip-review")
+            rc, f2 = _loop5(repo, "finish")
             self.assertEqual(rc, 0, msg=f2)
             self.assertTrue(f2["adopted_existing_commit"])
 

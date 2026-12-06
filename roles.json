@@ -1,43 +1,29 @@
 {
-  "schema_version": 4,
-  "default_implementer_mode": "self",
+  "schema_version": 5,
   "families": {
     "gemini": {
       "family": "gemini",
-      "t3_target": {
-        "providerInstanceId": "antigravity_florette_ultra",
-        "model": "gemini-4-neon",
-        "options": {
-          "thought_level": "medium"
-        }
-      },
-      "t3_high_target": {
-        "providerInstanceId": "antigravity_florette_ultra",
-        "model": "gemini-4-neon",
-        "options": {
-          "thought_level": "high"
-        }
-      },
-      "t3_orchestrator_target": {
-        "providerInstanceId": "antigravity_florette_ultra",
-        "model": "gemini-4-neon",
-        "options": {
-          "thought_level": "xhigh"
-        }
-      },
-      "t3_reviewer_target": {
-        "providerInstanceId": "antigravity_florette_ultra",
+      "cli": {
+        "cmd": [
+          "agy",
+          "--mode",
+          "plan",
+          "--add-dir",
+          "{job_dir}",
+          "--model",
+          "{model}",
+          "--effort",
+          "{effort}",
+          "--output-format",
+          "text",
+          "-p",
+          "{prompt_ptr}"
+        ],
         "model": "gemini-4-carbon",
-        "options": {
-          "thought_level": "medium"
-        }
-      },
-      "t3_reviewer_high_target": {
-        "providerInstanceId": "antigravity_florette_ultra",
-        "model": "gemini-4-carbon",
-        "options": {
-          "thought_level": "high"
-        }
+        "strict_model": "gemini-4-carbon",
+        "effort": "medium",
+        "strict_effort": "high",
+        "output_mode": "stdout"
       },
       "quota_sources": [
         {
@@ -49,19 +35,33 @@
     },
     "claude": {
       "family": "claude",
-      "t3_target": {
-        "providerInstanceId": "claudeAgent",
+      "cli": {
+        "cmd": [
+          "claude",
+          "-p",
+          "--permission-mode",
+          "plan",
+          "--permission-prompts",
+          "none",
+          "--tools",
+          "Read,Glob,Grep",
+          "--no-session-persistence",
+          "--disable-slash-commands",
+          "--add-dir",
+          "{job_dir}",
+          "--model",
+          "{model}",
+          "--effort",
+          "{effort}",
+          "--output-format",
+          "text",
+          "{prompt_ptr}"
+        ],
         "model": "claude-opus-5-5",
-        "options": {
-          "effort": "medium"
-        }
-      },
-      "t3_high_target": {
-        "providerInstanceId": "claudeAgent",
-        "model": "claude-opus-5-5",
-        "options": {
-          "effort": "high"
-        }
+        "strict_model": "claude-opus-5-5",
+        "effort": "medium",
+        "strict_effort": "high",
+        "output_mode": "stdout"
       },
       "quota_sources": [
         {
@@ -72,19 +72,28 @@
     },
     "gpt": {
       "family": "gpt",
-      "t3_target": {
-        "providerInstanceId": "codex",
+      "cli": {
+        "cmd": [
+          "codex",
+          "exec",
+          "--ephemeral",
+          "-s",
+          "read-only",
+          "-C",
+          "{snap_dir}",
+          "-m",
+          "{model}",
+          "-c",
+          "model_reasoning_effort={effort}",
+          "-o",
+          "{reply_path}",
+          "{prompt_ptr}"
+        ],
         "model": "gpt-6.2-sol",
-        "options": {
-          "reasoningEffort": "medium"
-        }
-      },
-      "t3_high_target": {
-        "providerInstanceId": "codex",
-        "model": "gpt-6.2-sol",
-        "options": {
-          "reasoningEffort": "high"
-        }
+        "strict_model": "gpt-6.2-sol",
+        "effort": "medium",
+        "strict_effort": "high",
+        "output_mode": "file"
       },
       "quota_sources": [
         {
@@ -113,14 +122,6 @@
       "Image generation"
     ],
     "role_floors": {
-      "orchestrator": {
-        "5h": 10.0,
-        "7d": 8.0
-      },
-      "implementer": {
-        "5h": 10.0,
-        "7d": 8.0
-      },
       "reviewer": {
         "5h": 10.0,
         "7d": 8.0
@@ -132,29 +133,15 @@
       "credits": 50.0,
       "default": 0.0
     },
-    "provider_overrides": {},
-    "wakeup_buffer_seconds": 120,
-    "fallback_wakeup_offset_seconds": 3600,
-    "max_single_wait_seconds": 21600,
-    "fallback_wait_threshold_seconds": 7200
+    "provider_overrides": {}
   },
   "review_policy": {
-    "max_code_review_rounds": 3,
-    "normal_max_code_review_rounds": 2,
-    "max_auto_blocker_rounds": 4,
-    "p2_default_reviewers": 0,
-    "p2_high_risk_reviewers": 1,
-    "p4_default_reviewers": 1,
-    "p4_high_risk_reviewers": 2,
-    "normal_council_enabled": false,
-    "max_dispute_rechecks": 2,
-    "max_hard_rejects": 2,
-    "regression_recheck_line_threshold": 120,
-    "max_council_runs": 2,
-    "council_rework_budget": 1,
-    "max_p2_reentries": 1,
-    "allow_same_family_distinct_model_fallback": true,
-    "allow_normal_single_reviewer_fallback": true
+    "k_caps": {
+      "smoke": 3,
+      "standard": 5,
+      "strict": 8
+    },
+    "regression_recheck_line_threshold": 120
   },
   "sensitive_globs": [
     "**/auth/**",
@@ -185,7 +172,7 @@
     "**/k8s/**"
   ],
   "budget": {
-    "max_tasks_per_run": 1,
-    "max_wall_time_seconds": 28800
+    "max_wall_time_seconds": 28800,
+    "max_review_jobs_per_branch": 20
   }
 }

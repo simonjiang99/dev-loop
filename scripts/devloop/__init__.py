@@ -1,1 +1,5 @@
-"""Pure dev-loop v4 control kernel: policy, obligation state machine, decision ledger (stdlib only, no I/O except ledger)."""
+"""Dev-Loop v5.1 minimal deterministic multi-agent dev-loop engine package."""
+
+from __future__ import annotations
+
+SCHEMA_VERSION = 5

@@ -16,7 +16,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from devloop5 import store
+from devloop import store
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -106,7 +106,7 @@ def _loop5(repo: Path, qfile: Path, *args: str, extra_env: dict[str, str] | None
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "loop5.py"), *args],
+        [sys.executable, str(SCRIPTS_DIR / "loop.py"), *args],
         cwd=str(repo),
         env=env,
         text=True,
