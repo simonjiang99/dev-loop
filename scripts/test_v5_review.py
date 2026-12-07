@@ -631,6 +631,49 @@ class TestV5ReviewRunner(unittest.TestCase):
             self.assertEqual(sdata["status"], "CLI_UNAVAILABLE")
             self.assertTrue(sdata["circuit_break"])
 
+    def test_live_roles_cli_readonly_sandbox_without_plan_mode(self) -> None:
+        roles = json.loads((SCRIPTS_DIR.parent / "roles.json").read_text(encoding="utf-8"))
+        snap_dir = Path("/tmp/snap")
+        job_dir = Path("/tmp/job")
+        prompt_path = job_dir / "prompt.md"
+        reply_path = job_dir / "reply.txt"
+
+        cl_argv, _, _, _ = runner.build_cli_command(
+            "claude",
+            roles["families"]["claude"],
+            strict=True,
+            snap_dir=snap_dir,
+            job_dir=job_dir,
+            prompt_path=prompt_path,
+            reply_path=reply_path,
+        )
+        self.assertNotIn("plan", cl_argv)
+        self.assertEqual(cl_argv[cl_argv.index("--permission-mode") + 1], "bypassPermissions")
+        tools = set(cl_argv[cl_argv.index("--tools") + 1].split(","))
+        self.assertTrue({"Read", "Glob", "Grep", "WebFetch", "WebSearch"}.issubset(tools))
+        self.assertTrue(tools.isdisjoint({"Edit", "Write", "NotebookEdit", "Bash"}))
+        disallowed = set(cl_argv[cl_argv.index("--disallowedTools") + 1].split(","))
+        self.assertTrue({"Edit", "Write", "NotebookEdit", "Bash", "mcp__magpie__run_code"}.issubset(disallowed))
+
+        gy_argv, _, _, _ = runner.build_cli_command(
+            "gemini",
+            roles["families"]["gemini"],
+            strict=True,
+            snap_dir=snap_dir,
+            job_dir=job_dir,
+            prompt_path=prompt_path,
+            reply_path=reply_path,
+        )
+        self.assertNotIn("--mode", gy_argv)
+        self.assertNotIn("plan", gy_argv)
+        self.assertIn("--sandbox", gy_argv)
+        self.assertIn("--disable-slash-commands", gy_argv)
+        settings = json.loads(gy_argv[gy_argv.index("--settings") + 1])
+        self.assertTrue(settings["enableTerminalSandbox"])
+        self.assertEqual(settings["toolPermission"], "proceed-in-sandbox")
+        self.assertTrue({"read_file(*)", "mcp(*)", "read_url(*)"}.issubset(set(settings["permissions"]["allow"])))
+        self.assertTrue({"write_file(*)", "execute_url(*)", "mcp(magpie/run_code)"}.issubset(set(settings["permissions"]["deny"])))
+
 
 if __name__ == "__main__":
     unittest.main()
