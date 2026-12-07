@@ -47,84 +47,6 @@ JSON_SKELETON = json.dumps(
     indent=2,
 )
 
-DEFAULT_CODE_REVIEW_TEMPLATE = """# READ-ONLY BOUNDARY
-You are an independent read-only code reviewer inspecting a pinned snapshot worktree.
-Do NOT edit files, do NOT run destructive commands, and do NOT invent scope outside the contract.
-
-## Calibration Rules (Proportionality)
-1. Anchor strictly to the Goal, Mechanism, and Non-goals below. Respect every declared `Non-goal:`—never escalate a non-goal into a finding.
-2. Report ONLY concrete defects with a specific failure scenario and real impact. Zero speculative defense-on-defense, zero style nits.
-3. Return at most {{max_findings}} findings, sorted strictly by real impact (highest first). If code is solid, return `"findings": []`.
-4. Inspect any disclosed modifications to existing tests/configs carefully for silent weakening.
-
-## Frozen Task & Base Contract
-- **Phase**: {{phase}}
-- **Profile**: `{{profile}}`
-- **Base SHA**: `{{base_sha}}`
-- **Candidate Tree**: `{{candidate_tree}}`
-- **Goal**: {{goal}}
-- **Mechanism**: {{mechanism}}
-- **Non-goals**:
-{{non_goals_block}}
-- **Acceptance**:
-{{acceptance_block}}
-
-### Repository REVIEW.md (Base)
-{{review_md_block}}
-
-## Job & Candidate Surface
-{{examiner_disclosure_block}}
-
-### Changed Files
-{{changed_files_block}}
-
-Final severity check: severity follows real impact within the declared contract and non-goals—avoid disproportionate escalation.
-
-## Output Format
-Return ONLY valid JSON matching this skeleton (no extra prose outside JSON):
-```json
-{{json_skeleton}}
-```
-"""
-
-DEFAULT_PLAN_REVIEW_TEMPLATE = """# READ-ONLY BOUNDARY
-You are an independent read-only plan reviewer for a `strict` (L2) slice.
-Do NOT edit files. Focus ONLY on irreversible design flaws, broken invariants, or contract contradictions.
-
-## Calibration Rules (Proportionality)
-1. Respect every declared `Non-goal:` and chosen `Mechanism`. Never inject unrequested hardening layers or expand user scope.
-2. Report ONLY genuine architectural or safety flaws with a concrete failure scenario.
-3. Return at most {{max_findings}} findings, sorted by real impact.
-
-## Frozen Task & Base Contract
-- **Phase**: {{phase}}
-- **Profile**: `{{profile}}`
-- **Base SHA**: `{{base_sha}}`
-- **Goal**: {{goal}}
-- **Mechanism**: {{mechanism}}
-- **Non-goals**:
-{{non_goals_block}}
-- **Acceptance**:
-{{acceptance_block}}
-
-### Repository REVIEW.md (Base)
-{{review_md_block}}
-
-## Job & Candidate Surface
-{{examiner_disclosure_block}}
-
-### Changed Files
-{{changed_files_block}}
-
-Final judgment check: severity follows real impact—reject disproportionate scope expansion.
-
-## Output Format
-Return ONLY valid JSON matching this skeleton (no extra prose outside JSON):
-```json
-{{json_skeleton}}
-```
-"""
-
 
 def clip_specimen(text: str, max_bytes: int = SPECIMEN_MAX_BYTES) -> tuple[str, bool]:
     raw = text.encode("utf-8", errors="replace")
@@ -134,6 +56,18 @@ def clip_specimen(text: str, max_bytes: int = SPECIMEN_MAX_BYTES) -> tuple[str, 
     return clipped + "\n... [truncated to 4 KB]", True
 
 
+def resolve_k_cap(profile: str, roles: dict[str, Any] | None = None) -> int:
+    k_caps = ((roles or {}).get("review_policy") or {}).get("k_caps")
+    if isinstance(k_caps, dict) and profile in k_caps:
+        try:
+            val = int(k_caps[profile])
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return st.PROFILE_K.get(profile, 5)
+
+
 def build_review_prompt(
     template: str,
     slice_state: dict[str, Any],
@@ -141,11 +75,14 @@ def build_review_prompt(
     phase: str,
     changed_files: list[str],
     review_md: str = "",
+    roles: dict[str, Any] | None = None,
+    candidate_tree: str = "",
+    diff_path: str = "",
 ) -> str:
     """Assemble a read-only review prompt preserving static KV-cache prefix ordering."""
     contract = slice_state.get("contract") or {}
     profile = slice_state.get("effective_profile", "standard")
-    max_k = st.PROFILE_K.get(profile, 5)
+    max_k = resolve_k_cap(profile, roles)
     verify = slice_state.get("verify") or {}
     examiner = verify.get("examiner_changes") or {}
 
@@ -172,6 +109,8 @@ def build_review_prompt(
     changed_block = "\n".join(f"- `{p}`" for p in changed_files[:200]) if changed_files else "- (no file changes)"
     if len(changed_files) > 200:
         changed_block += f"\n- ... ({len(changed_files) - 200} more files)"
+    if diff_path:
+        changed_block = f"- **Unified Diff (base -> candidate)**: `{diff_path}` (read directly; do not run shell `git diff`)\n" + changed_block
 
     subs = {
         "{{goal}}": str(contract.get("goal") or ""),
@@ -179,7 +118,7 @@ def build_review_prompt(
         "{{non_goals_block}}": non_goals_block,
         "{{acceptance_block}}": acc_block,
         "{{base_sha}}": str(slice_state.get("base_sha") or ""),
-        "{{candidate_tree}}": str(verify.get("tree_sha") or ""),
+        "{{candidate_tree}}": str(candidate_tree or verify.get("tree_sha") or ""),
         "{{profile}}": profile,
         "{{max_findings}}": str(max_k),
         "{{examiner_disclosure_block}}": ex_block,
@@ -262,24 +201,38 @@ def parse_review_reply(raw_text: str, *, reviewer_slot: str, family: str) -> tup
 def aggregate_review_findings(
     reviewer_replies: dict[str, dict[str, Any]],
     profile: str,
-) -> tuple[list[dict[str, Any]], int]:
-    """Combine parsed replies, renumber cleanly, and apply deterministic K cap per reviewer."""
-    max_k = st.PROFILE_K.get(profile, 5)
+    *,
+    start_seq: int = 1,
+    id_prefix: str = "F",
+    max_k: int | None = None,
+    tree_sha: str | None = None,
+    phase: str = "code",
+    round_num: int = 1,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Combine parsed replies, assign monotonic IDs, and apply deterministic K cap per reviewer.
+
+    Returns (combined_findings, truncated_total, next_seq).
+    """
+    cap = max_k if (max_k is not None and max_k > 0) else st.PROFILE_K.get(profile, 5)
     combined: list[dict[str, Any]] = []
     truncated_total = 0
-    seq = 1
+    seq = max(1, int(start_seq))
     for slot in sorted(reviewer_replies):
         rep = reviewer_replies[slot]
         if rep.get("status") != "OK":
             continue
-        items, trunc = policy.truncate_findings(list(rep.get("findings") or []), max_k)
+        items, trunc = policy.truncate_findings(list(rep.get("findings") or []), cap)
         truncated_total += trunc
         for item in items:
             row = dict(item)
-            row["id"] = f"F{seq}"
+            row["id"] = f"{id_prefix}{seq}"
+            row["phase"] = phase
+            row["round"] = round_num
+            if tree_sha:
+                row["tree_sha"] = tree_sha
             seq += 1
             combined.append(row)
-    return combined, truncated_total
+    return combined, truncated_total, seq
 
 
 def render_final_report(
@@ -287,14 +240,18 @@ def render_final_report(
     branch_budget: dict[str, Any],
     *,
     commit_sha: str | None = None,
+    roles: dict[str, Any] | None = None,
 ) -> str:
     """Render the mandatory 6-section honest final report."""
     contract = slice_state.get("contract") or {}
     verify = slice_state.get("verify") or {}
     rev = slice_state.get("review") or {}
+    plan_rev = slice_state.get("plan_review") or {}
     disps = slice_state.get("dispositions") or {}
     cost = slice_state.get("cost") or {}
+    approvals = list(slice_state.get("approvals") or [])
     profile = slice_state.get("effective_profile", "standard")
+    max_k = resolve_k_cap(profile, roles)
 
     lines: list[str] = [f"# Dev-Loop v5 Report — `{slice_state.get('slice_id')}`", ""]
 
@@ -309,6 +266,10 @@ def render_final_report(
     if ngs := contract.get("non_goals"):
         lines.append("- **Non-goals**: " + " | ".join(ngs))
     lines.append(f"- **Branch / Base -> Commit**: `{slice_state.get('branch')}` | `{str(slice_state.get('base_sha') or '')[:10]}` -> `{str(commit_sha or slice_state.get('commit_sha') or 'uncommitted')[:10]}`")
+    if approvals:
+        lines.append("- **Human Approvals**:")
+        for ap in approvals:
+            lines.append(f"  - `{ap.get('kind')}` on `{ap.get('target')}` — \"{ap.get('user_said')}\"")
     lines.append("")
 
     # 2. Verified Surface
@@ -322,7 +283,7 @@ def render_final_report(
         lines.append("- (no deterministic checks executed)")
     if red_base := slice_state.get("red_baseline"):
         for rb in red_base:
-            lines.append(f"- `[RED-BASE]` **{rb.get('id')}** (`rc={rb.get('rc')}` on base+new tests): `{rb.get('cmd')}`")
+            lines.append(f"- `[RED-BASE]` **{rb.get('id')}** (`rc={rb.get('rc')}` on base+tests): `{rb.get('cmd')}`")
     lines.append("")
 
     # 3. Specimens (show:)
@@ -338,9 +299,21 @@ def render_final_report(
         lines.append("- None configured for this slice.")
     lines.append("")
 
-    # 4. Review & Dispositions (rejected & unaddressed pinned at top!)
+    # 4. Review & Dispositions (all rounds preserved; rejected & unaddressed pinned at top!)
     lines.append("## 4. Review & Dispositions")
-    findings = list(rev.get("findings") or [])
+    rev_mode = rev.get("mode") or "cli"
+    rev_reviewers = rev.get("reviewers") or {}
+    if rev_reviewers:
+        r_desc = []
+        for slot, rinfo in sorted(rev_reviewers.items()):
+            tag = " [same-family blind]" if rinfo.get("same_family_blind") else ""
+            r_desc.append(f"`{slot}`={rinfo.get('family')}/{rinfo.get('model') or '?'}{tag} ({rinfo.get('status')})")
+        lines.append(f"- **Code Reviewers (`{rev_mode}`)**: " + ", ".join(r_desc))
+    if plan_rev.get("status") and plan_rev.get("status") != "NOT_STARTED":
+        p_findings = list(plan_rev.get("findings") or [])
+        lines.append(f"- **Plan Review**: `{plan_rev.get('status')}` ({len(p_findings)} finding(s))")
+
+    findings = st.all_findings(slice_state, phase="code")
     pinned: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     adopted: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for f in findings:
@@ -369,8 +342,13 @@ def render_final_report(
             lines.append(f"- `{f.get('id')}` [{f.get('severity')}] {f.get('summary')}{note}")
     if not findings:
         lines.append(f"- Review status: `{rev.get('status', 'NOT_STARTED')}` (0 findings recorded).")
-    if trunc := int(rev.get("truncated_count") or 0):
-        lines.append(f"- Truncated {trunc} lower-priority finding(s) by profile K cap (`K={st.PROFILE_K.get(profile, 5)}`).")
+    trunc_total = int(rev.get("truncated_count") or 0) + sum(
+        int(h.get("truncated_count") or 0)
+        for h in (slice_state.get("review_history") or [])
+        if (h.get("phase") or "code") == "code"
+    )
+    if trunc_total:
+        lines.append(f"- Truncated {trunc_total} lower-priority finding(s) by profile K cap (`K={max_k}`).")
     lines.append("")
 
     # 5. Unverified Surface (mandatory honesty section)
@@ -383,9 +361,15 @@ def render_final_report(
         unverified.append(f"LLM review skipped due to quota/availability: {rev.get('skipped_reason') or 'no eligible family'}.")
     elif rev_status != "COMPLETED":
         unverified.append(f"LLM review not completed (`status={rev_status}`).")
-    for slot, rinfo in sorted((rev.get("reviewers") or {}).items()):
+    if rev_mode == "external" and rev_status == "COMPLETED":
+        unverified.append("Review executed in `--mode external` (replies supplied via host/external files rather than isolated CLI).")
+    if st.has_approval(slice_state, "review"):
+        unverified.append("Strict (L2) review quorum or skip was waived via explicit human `approve --kind review`.")
+    for slot, rinfo in sorted(rev_reviewers.items()):
         if rinfo.get("status") != "OK":
             unverified.append(f"Reviewer `{slot}` ({rinfo.get('family')}) absent/failed: `{rinfo.get('status')}` ({rinfo.get('error') or 'no detail'}).")
+        elif rinfo.get("same_family_blind"):
+            unverified.append(f"Reviewer `{slot}` ({rinfo.get('family')}/{rinfo.get('model') or '?'}) ran as fresh-context same-family blind second reviewer.")
     if rev_status == "COMPLETED" and verify.get("tree_sha") and rev.get("tree_sha") and verify.get("tree_sha") != rev.get("tree_sha"):
         unverified.append("Post-review edits verified by deterministic tests only (no second review round; accepted L1 risk).")
     if specimens:
@@ -403,7 +387,7 @@ def render_final_report(
         for p, rsn in sorted(del_reasons.items()):
             unverified.append(f"Deleted existing test `{p}` — reason: {rsn}")
     if audits := verify.get("suppression_audits"):
-        unverified.append(f"{len(audits)} multi-language audit marker(s) flagged in diff.")
+        unverified.append(f"{len(audits)} multi-language/comment audit marker(s) flagged in diff.")
     if not unverified:
         unverified.append("No unverified gaps detected beyond standard test coverage bounds.")
     for item in unverified:
@@ -430,25 +414,30 @@ def render_status_handoff(
     slice_state: dict[str, Any],
     branch_budget: dict[str, Any],
     *,
-    cli_name: str = "loop.py",
+    cli_cmd: str = "python3 scripts/loop.py",
+    strict_delta_required: bool = False,
 ) -> dict[str, Any]:
     """Build compact status + handoff payload for `status` (replaces separate `handoff` command)."""
     contract = slice_state.get("contract") or {}
     verify = slice_state.get("verify") or {}
     rev = slice_state.get("review") or {}
-    nxt = st.next_step(slice_state, cli_name=cli_name)
+    plan_rev = slice_state.get("plan_review") or {}
+    nxt = st.next_step(slice_state, cli_cmd=cli_cmd, strict_delta_required=strict_delta_required)
     return {
         "slice_id": slice_state.get("slice_id"),
         "phase": slice_state.get("phase"),
+        "pause_reason": slice_state.get("pause_reason"),
         "branch": slice_state.get("branch"),
         "base_sha": slice_state.get("base_sha"),
         "profile": slice_state.get("effective_profile"),
+        "author_family": contract.get("author_family"),
         "goal": contract.get("goal"),
         "non_goals": contract.get("non_goals") or [],
         "verified": bool(verify.get("passed")),
         "verified_tree": verify.get("tree_sha"),
+        "plan_review_status": plan_rev.get("status"),
         "review_status": rev.get("status"),
-        "open_findings": len(rev.get("findings") or []),
+        "open_findings": len(st.all_findings(slice_state, phase="code")),
         "branch_budget": branch_budget,
         "next": nxt,
     }

@@ -47,8 +47,14 @@ def _init_repo(root: Path, *, manifest: dict | None = None) -> Path:
     return repo
 
 
-def _loop(repo: Path, *args: str) -> tuple[int, dict]:
-    env = {**os.environ, "DEV_LOOP_QUOTA_FILE": str(repo / ".git" / "empty_quota.json")}
+def _loop(repo: Path, *args: str, extra_env: dict[str, str] | None = None) -> tuple[int, dict]:
+    env = {
+        **os.environ,
+        "DEV_LOOP_QUOTA_FILE": str(repo / ".git" / "empty_quota.json"),
+        "DEV_LOOP_AUTHOR_FAMILY": "gemini",
+    }
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS_DIR / "loop.py"), *args],
         cwd=str(repo),
@@ -248,7 +254,7 @@ class TestV5EndToEndGit(unittest.TestCase):
                 "protect": ["app.py"],
             }
             repo = _init_repo(Path(td), manifest=manifest)
-            rc, _ = _loop5(repo, "start", "--goal", "Goal: edit manifest", "--profile", "smoke")
+            rc, _ = _loop5(repo, "start", "--goal", "Goal: edit manifest", "--profile", "smoke", "--accept", "show: echo ok")
             self.assertEqual(rc, 0)
             # Attacker tries to clear gates in candidate manifest.json
             (repo / ".devloop" / "manifest.json").write_text(json.dumps({"schema": 1, "gate": []}), encoding="utf-8")
@@ -313,7 +319,7 @@ class TestV5EndToEndGit(unittest.TestCase):
     def test_deleted_test_requires_decide_and_idempotent_finish_and_branch_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v5-del-") as td:
             repo = _init_repo(Path(td))
-            rc, _ = _loop5(repo, "start", "--goal", "Goal: replace test_app", "--profile", "smoke")
+            rc, _ = _loop5(repo, "start", "--goal", "Goal: replace test_app", "--profile", "smoke", "--accept", "pass: true")
             self.assertEqual(rc, 0)
             (repo / "test_app.py").unlink()
             (repo / "test_new.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n", encoding="utf-8")
@@ -347,7 +353,7 @@ class TestV5EndToEndGit(unittest.TestCase):
             self.assertTrue(f2["adopted_existing_commit"])
 
             # Slice 2 on same branch accumulates branch budget!
-            rc, _ = _loop5(repo, "start", "--goal", "Goal: add doc", "--profile", "smoke")
+            rc, _ = _loop5(repo, "start", "--goal", "Goal: add doc", "--profile", "smoke", "--accept", "show: cat NOTES.md")
             self.assertEqual(rc, 0)
             (repo / "NOTES.md").write_text("# Notes\n", encoding="utf-8")
             rc, _ = _loop5(repo, "verify")
@@ -371,6 +377,146 @@ class TestV5EndToEndGit(unittest.TestCase):
                 rc_v, v_out = _loop5(repo, "verify")
                 self.assertEqual(rc_v, 20)
                 self.assertEqual(v_out["reason"], "WORKTREE_LOCKED")
+
+    def test_glob_doublestar_first_level_and_dir_protect(self) -> None:
+        self.assertEqual(
+            policy.match_globs(["src/index.ts", "src/sub/index.ts", "other/index.ts"], ["src/**/*.ts"]),
+            ["src/index.ts", "src/sub/index.ts"],
+        )
+        self.assertEqual(
+            policy.check_protect_hits(["src/auth/token.py", "src/auth", "src/other.py"], ["src/auth"]),
+            ["src/auth", "src/auth/token.py"],
+        )
+        p_cfg, _ = st.compute_effective_profile(
+            "smoke",
+            user_requested_strict=False,
+            status_entries=[("A", "web/vite.config.ts")],
+            manifest_protect=[],
+            sensitive_globs=[],
+        )
+        self.assertEqual(p_cfg, "standard")
+        p_ci, _ = st.compute_effective_profile(
+            "smoke",
+            user_requested_strict=False,
+            status_entries=[("A", ".circleci/config.yml")],
+            manifest_protect=[],
+            sensitive_globs=[],
+        )
+        self.assertEqual(p_ci, "standard")
+
+    def test_red_new_source_plus_new_test_and_revalidation_on_test_edit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5-red-new-") as td:
+            repo = _init_repo(Path(td))
+            rc, _ = _loop5(
+                repo, "start",
+                "--goal", "Goal: add calc module",
+                "--accept", f"red: {sys.executable} -m unittest test_calc.py",
+            )
+            self.assertEqual(rc, 0)
+            # Add BOTH new source file (A) and new test file (A): source MUST NOT leak into base!
+            (repo / "calc.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
+            (repo / "test_calc.py").write_text(
+                "import unittest\nfrom calc import mul\nclass T(unittest.TestCase):\n"
+                "    def test_mul(self): self.assertEqual(mul(3, 4), 12)\n",
+                encoding="utf-8",
+            )
+            rc, v1 = _loop5(repo, "verify")
+            self.assertEqual(rc, 0, msg=v1)
+            self.assertTrue(v1["verify"]["passed"])
+            # Now weaken test_calc.py to pass trivially -> red baseline MUST re-run and fail!
+            (repo / "test_calc.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_mul(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            rc, v2 = _loop5(repo, "verify")
+            self.assertEqual(rc, 20, msg=v2)
+            self.assertEqual(v2["reason"], "ACCEPTANCE_NOT_RED_AT_BASE")
+
+    def test_git_mv_suppression_no_false_positive_excuse_audit_and_waiver(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5-mv-") as td:
+            repo = _init_repo(Path(td))
+            (repo / "legacy.py").write_text("X = 1  # noqa: F401\n", encoding="utf-8")
+            _git(repo, "add", "legacy.py")
+            _git(repo, "commit", "-m", "add legacy with noqa")
+
+            rc, _ = _loop5(repo, "start", "--goal", "Goal: rename legacy and add workaround note")
+            self.assertEqual(rc, 0)
+            _git(repo, "mv", "legacy.py", "renamed.py")
+            # Legitimate workaround comment -> warn-only audit, MUST NOT hard-block verify!
+            (repo / "app.py").write_text(
+                "# Safari flexbox workaround for layout\ndef add(a, b):\n    return a + b\n",
+                encoding="utf-8",
+            )
+            rc, v1 = _loop5(repo, "verify")
+            self.assertEqual(rc, 0, msg=v1)
+            self.assertTrue(any("excuse-comment" in a.get("text", "") for a in v1["verify"]["suppression_audits"]))
+
+            # Platform skipif blocks by default, and human `approve --kind suppression` unlocks cleanly!
+            (repo / "test_app.py").write_text(
+                "import sys, unittest\nfrom app import add\n\n"
+                "class T(unittest.TestCase):\n"
+                "    @unittest.skipIf(sys.platform == 'win32', 'posix only')\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(1, 2), 3)\n",
+                encoding="utf-8",
+            )
+            rc, v2 = _loop5(repo, "verify")
+            self.assertEqual(rc, 20, msg=v2)
+            self.assertEqual(v2["reason"], "UNAUTHORIZED_SUPPRESSIONS")
+            rc, ap = _loop5(
+                repo, "approve",
+                "--kind", "suppression",
+                "--target", "test_app.py:test-skip:unittest.skipIf",
+                "--user-said", "approved platform guard",
+            )
+            self.assertEqual(rc, 0, msg=ap)
+            rc, v3 = _loop5(repo, "verify")
+            self.assertEqual(rc, 0, msg=v3)
+
+    def test_main_branch_guard_acceptance_floor_mutated_tree_and_absolute_next_cmd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v5-guards-") as td:
+            manifest = {
+                "schema": 1,
+                "gate": [{"name": "dirty", "cmd": f"{sys.executable} -c \"open('dirty_out.txt', 'w').write('x')\""}],
+                "verify": [{
+                    "name": "art-check",
+                    "cmd": "true",
+                    "covers": ["app.py"],
+                    "artifacts": ["report.json"],
+                }],
+            }
+            repo = _init_repo(Path(td), manifest=manifest)
+            # Refuses starting on main branch
+            _git(repo, "checkout", "main")
+            rc, m_out = _loop5(repo, "start", "--goal", "Goal: on main")
+            self.assertEqual(rc, 20)
+            self.assertEqual(m_out["reason"], "MAIN_BRANCH_FORBIDDEN")
+
+            _git(repo, "checkout", "feat/v5-test")
+            # L0 smoke without pass:/show: rejected
+            rc, s_bad = _loop5(repo, "start", "--goal", "Goal: no accept", "--profile", "smoke")
+            self.assertEqual(rc, 20)
+            self.assertEqual(s_bad["reason"], "ACCEPTANCE_REQUIRED_FOR_PROFILE")
+
+            # Valid start returns absolute loop.py path in next.command
+            rc, s_ok = _loop5(repo, "start", "--goal", "Goal: check verify guards")
+            self.assertEqual(rc, 0, msg=s_ok)
+            self.assertIn(str((SCRIPTS_DIR / "loop.py").resolve()), s_ok["next"]["command"])
+
+            # Missing verify artifact fails verify
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+            rc, v_art = _loop5(repo, "verify")
+            self.assertEqual(rc, 20, msg=v_art)
+            self.assertEqual(v_art["failed_stage"], "verify:art-check")
+            if (repo / "dirty_out.txt").exists():
+                (repo / "dirty_out.txt").unlink()
+
+            # Mutated tree by gate (without failing verify rule) triggers VERIFY_MUTATED_TREE
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (repo / "new_file.py").write_text("X = 1\n", encoding="utf-8")
+            rc, v_mut = _loop5(repo, "verify")
+            self.assertEqual(rc, 20, msg=v_mut)
+            self.assertEqual(v_mut["reason"], "VERIFY_MUTATED_TREE")
 
 
 if __name__ == "__main__":

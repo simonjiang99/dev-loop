@@ -253,6 +253,10 @@ def check_roles_schema(repo_root: Path) -> list[str]:
             for rf in reviewers:
                 if rf not in fams:
                     errs.append(f"roles.json: unknown reviewer family `{rf}` for author `{author}`")
+    default_order = data.get("default_review_order")
+    if default_order is not None:
+        if not isinstance(default_order, list) or not default_order or any(rf not in fams for rf in default_order):
+            errs.append("roles.json: default_review_order must be a non-empty list of configured families")
     for section in ("review_policy", "budget"):
         if not isinstance(data.get(section), dict):
             errs.append(f"roles.json: missing `{section}` object")

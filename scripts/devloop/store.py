@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -21,10 +22,8 @@ from typing import Any, Iterable
 from . import policy
 
 SNAP_EXCLUDE_PATHS = (
-    ".trellis/decisions.jsonl",
     ".devloop/decisions.jsonl",
     ".devloop/.runtime",
-    ".trellis/workspace/.devloop",
 )
 
 
@@ -218,32 +217,24 @@ def append_decision_record(repo: Path, slice_id: str, record: dict[str, Any]) ->
 
 
 def load_branch_budget(repo: Path, branch: str) -> dict[str, Any]:
-    p = branch_budget_path(repo, branch)
-    if not p.is_file():
-        return {
-            "branch": branch,
-            "slices_started": 0,
-            "slices_completed": 0,
-            "verify_runs": 0,
-            "review_jobs": 0,
-            "reviewer_seconds": 0.0,
-            "wall_seconds": 0.0,
-        }
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {
+    default = {
         "branch": branch,
         "slices_started": 0,
         "slices_completed": 0,
         "verify_runs": 0,
         "review_jobs": 0,
         "reviewer_seconds": 0.0,
-        "wall_seconds": 0.0,
     }
+    p = branch_budget_path(repo, branch)
+    if not p.is_file():
+        return default
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        return default
+    return default
 
 
 def update_branch_budget(repo: Path, branch: str, **deltas: Any) -> dict[str, Any]:
@@ -284,18 +275,19 @@ def detect_v4_state(repo: Path) -> list[str]:
 
 def compute_candidate_tree(
     repo: Path,
-    expected_head: str | None = None,
     exclude_paths: Iterable[str] = SNAP_EXCLUDE_PATHS,
 ) -> tuple[str, str]:
     """Return (head_sha, candidate_tree_sha) using a temporary index without touching real index."""
     head = git_out(repo, "rev-parse", "HEAD")
-    if expected_head and head != expected_head:
-        # Allow idempotent takeover check by caller; return actual head and tree cleanly.
-        pass
     excl = [p for p in exclude_paths if p]
+    real_index = git_dir(repo) / "index"
     with tempfile.TemporaryDirectory(prefix="devloop5-idx-") as tmp:
-        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        run_git(repo, "read-tree", head, env=env, check=True)
+        tmp_idx = Path(tmp) / "index"
+        env = {"GIT_INDEX_FILE": str(tmp_idx)}
+        if real_index.is_file():
+            shutil.copy2(real_index, tmp_idx)
+        else:
+            run_git(repo, "read-tree", head, env=env, check=True)
         run_git(repo, "add", "-A", "--", ".", env=env, check=True)
         if excl:
             run_git(repo, "reset", "-q", head, "--", *(f":(literal){p}" for p in excl), env=env, check=False)
@@ -343,11 +335,16 @@ def read_base_manifest(repo: Path, base_sha: str) -> tuple[dict[str, Any], str]:
     return norm, digest
 
 
-def diff_name_status(repo: Path, base_sha: str, candidate_tree: str) -> list[tuple[str, str]]:
-    """Return [(status_code, path)] between base_sha tree and candidate_tree."""
+def diff_name_status_with_renames(
+    repo: Path,
+    base_sha: str,
+    candidate_tree: str,
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """Return ([(status_code, path)], {new_path: old_path}) between base_sha tree and candidate_tree."""
     r = run_git(repo, "diff-tree", "-r", "--no-commit-id", "-M", "--name-status", "-z", base_sha, candidate_tree, check=True)
     parts = r.stdout.split("\0")
     entries: list[tuple[str, str]] = []
+    rename_map: dict[str, str] = {}
     i = 0
     while i < len(parts):
         status = parts[i]
@@ -359,12 +356,19 @@ def diff_name_status(repo: Path, base_sha: str, candidate_tree: str) -> list[tup
             old_path, new_path = parts[i + 1], parts[i + 2]
             entries.append(("R", old_path))
             entries.append(("A", new_path))
+            rename_map[new_path] = old_path
             i += 3
         elif i + 1 < len(parts):
             entries.append((code, parts[i + 1]))
             i += 2
         else:
             break
+    return entries, rename_map
+
+
+def diff_name_status(repo: Path, base_sha: str, candidate_tree: str) -> list[tuple[str, str]]:
+    """Return [(status_code, path)] between base_sha tree and candidate_tree."""
+    entries, _ = diff_name_status_with_renames(repo, base_sha, candidate_tree)
     return entries
 
 
@@ -384,6 +388,9 @@ def create_snapshot_worktree(repo: Path, tree_sha: str, dest_dir: Path, label: s
 def remove_snapshot_worktree(repo: Path, wt_path: Path) -> None:
     if wt_path.exists():
         run_git(repo, "worktree", "remove", "--force", str(wt_path), check=False)
+    if wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+    run_git(repo, "worktree", "prune", check=False)
 
 
 def idempotent_commit(repo: Path, candidate_tree: str, message: str, exclude_paths: Iterable[str] = SNAP_EXCLUDE_PATHS) -> tuple[str, bool]:

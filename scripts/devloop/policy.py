@@ -15,12 +15,13 @@ import tokenize
 from typing import Any, Iterable
 
 HARNESS_CONFIG_GLOBS = (
-    "**/eslint.config.*", "**/.eslintrc*", "**/biome.json*", "**/ruff.toml", "**/.ruff.toml",
+    "**/*.config.*", "**/eslint.config.*", "**/.eslintrc*", "**/biome.json*", "**/ruff.toml", "**/.ruff.toml",
     "**/.flake8", "**/mypy.ini", "**/pyrightconfig.json", "**/.pylintrc", "**/pytest.ini",
     "**/tox.ini", "**/conftest.py", "**/jest.config.*", "**/vitest.config.*",
     "**/.golangci.y*ml", "**/.swiftlint.yml", "**/.pre-commit-config.yaml",
     "**/tsconfig*.json", "**/jsconfig*.json", "**/.npmrc", "**/.yarnrc*",
-    "**/pnpm-workspace.yaml", ".devloop/manifest.json",
+    "**/pnpm-workspace.yaml", "**/.github/workflows/**", "**/.gitlab-ci.yml",
+    "**/.circleci/**", "**/Jenkinsfile", "**/azure-pipelines.y*ml", ".devloop/manifest.json",
 )
 
 _TEST_PATH_RX = re.compile(
@@ -32,7 +33,7 @@ _TEST_PATH_RX = re.compile(
 )
 
 _GLOB_TOK = re.compile(r"\*\*/|/\*\*|\*\*|\*|\?|[^*?]+")
-_GLOB_MAP = {"**/": "(?:^|.*/)", "/**": "(?:/.*)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+_GLOB_MAP = {"**/": "(?:.*/)?", "/**": "(?:/.*)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 DEFAULT_PYTEST = ["python3", "-m", "pytest"]
 MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify", "repro", "examiner_configs"}
@@ -237,8 +238,15 @@ def select_verify_rules(verify_rules: Iterable[dict[str, Any]], changed_files: I
 
 def check_protect_hits(changed_files: Iterable[str], manifest_protect: Iterable[str]) -> list[str]:
     """Always treat .devloop/manifest.json as self-protected alongside explicit manifest.protect globs."""
-    globs = list(dict.fromkeys([".devloop/manifest.json", *manifest_protect]))
-    return match_globs(changed_files, globs)
+    globs: list[str] = [".devloop/manifest.json"]
+    for raw in manifest_protect:
+        g = norm_path(raw).rstrip("/")
+        if not g:
+            continue
+        globs.append(g)
+        if not any(ch in g for ch in "*?["):
+            globs.append(f"{g}/**")
+    return match_globs(changed_files, list(dict.fromkeys(globs)))
 
 
 def classify_examiner_changes(
@@ -369,6 +377,7 @@ def eval_family_quota_ok(
     quota_policy: dict[str, Any],
     *,
     parse_balance_fn: Any,
+    metered_channels: set[str] | None = None,
 ) -> tuple[bool, str]:
     """Pure quota floor check for one reviewer family using existing role_floors / balance_floors."""
     sources = [s for s in (family_cfg.get("quota_sources") or []) if isinstance(s, dict)]
@@ -396,6 +405,9 @@ def eval_family_quota_ok(
             )
         ]
         if not matches:
+            src_channel = "agy-cli" if prov == "agy-cli" else "magpie"
+            if metered_channels is not None and src_channel not in metered_channels:
+                continue
             return False, f"provider `{prov}` missing from quota snapshot"
         for entry in matches:
             if entry.get("error"):
@@ -915,31 +927,32 @@ def scan_markers(
 ) -> tuple[dict[str, dict[str, list[int]]], list[dict[str, Any]], list[dict[str, Any]]]:
     ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
     sides: dict[str, dict[str, list[int]]] = {"removed": {}, "added": {}}
-    shortcuts: list[dict[str, Any]] = []
     audit: list[dict[str, Any]] = []
     cand_lines = cand_text.splitlines()
     if ext in PY_EXT:
         try:
             sides["removed"] = _py_markers(base_text, set())[0] if base_text else {}
-            sides["added"], comments = _py_markers(cand_text, added) if cand_text else ({}, [])
+            sides["added"], _ = _py_markers(cand_text, added) if cand_text else ({}, [])
         except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
             return {"removed": {}, "added": {}}, [], [{"file": path, "line": None, "text": f"tokenize failed: {exc}"}]
-        for ln, c in comments:
-            if m := _SHORTCUT_RX.match(c.strip()):
-                shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
     elif ext in JS_EXT:
         sides["removed"] = _js_markers(base_text, set())[0] if base_text else {}
-        sides["added"], jcomments = _js_markers(cand_text, added) if cand_text else ({}, [])
-        for ln, c in jcomments:
-            if m := _SHORTCUT_RX.match(c.strip()):
-                shortcuts.append({"file": path, "line": ln, "text": m.group(2).strip(), "has_trigger": "," in m.group(2)})
+        sides["added"], _ = _js_markers(cand_text, added) if cand_text else ({}, [])
     elif ext in AUDIT_EXT:
         audit += [
             {"file": path, "line": n, "text": cand_lines[n - 1].strip()[:160]}
             for n in sorted(added)
             if 1 <= n <= len(cand_lines) and _AUDIT_RX.search(cand_lines[n - 1])
         ]
-    return sides, shortcuts, audit
+    # Axiom 2: heuristic excuse-comment stays warn-only audit disclosure, never a hard block.
+    exc_base = sides["removed"].pop("excuse-comment:*", [])
+    exc_cand = sides["added"].pop("excuse-comment:*", [])
+    if len(exc_cand) > len(exc_base):
+        new_exc = [ln for ln in exc_cand if not added or ln in added]
+        for ln in new_exc:
+            txt = cand_lines[ln - 1].strip()[:160] if 1 <= ln <= len(cand_lines) else "excuse-comment"
+            audit.append({"file": path, "line": ln, "text": f"[excuse-comment] {txt}"})
+    return sides, [], audit
 
 
 def net_unauthorized_suppressions(
@@ -961,9 +974,6 @@ def net_unauthorized_suppressions(
                 a.get("rule") == tok and rel in (a.get("paths") or []) for a in allow_list
             )
             if not allowed:
-                hits.append({"file": rel, "token": tok, "net": net, "lines": cand_lns})
+                report_lns = [ln for ln in cand_lns if ln in add_lns] if add_lns else cand_lns
+                hits.append({"file": rel, "token": tok, "net": net, "lines": report_lns or cand_lns})
     return hits, audits
-
-
-def suppression_digest(hits: list[dict[str, Any]]) -> str:
-    return hashlib.sha256(json.dumps(sorted([h["file"], h["token"], h["net"]] for h in hits)).encode()).hexdigest()[:12]

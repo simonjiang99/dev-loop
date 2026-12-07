@@ -101,7 +101,7 @@ class TestRepoInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lint-roles-") as td:
             root = _copy_minimal_repo(Path(td))
             roles = json.loads((root / "roles.json").read_text(encoding="utf-8"))
-            roles["review_order_by_author_family"]["gemini"] = ["gemini", "gpt"]
+            roles["review_order_by_author_family"]["gemini"] = ["gemini", "claude"]
             (root / "roles.json").write_text(json.dumps(roles), encoding="utf-8")
             errs = lint_repo.check_roles_schema(root)
             self.assertTrue(any("self-review forbidden" in e for e in errs), msg=errs)

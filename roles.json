@@ -1,38 +1,6 @@
 {
   "schema_version": 5,
   "families": {
-    "gemini": {
-      "family": "gemini",
-      "cli": {
-        "cmd": [
-          "agy",
-          "--mode",
-          "plan",
-          "--add-dir",
-          "{job_dir}",
-          "--model",
-          "{model}",
-          "--effort",
-          "{effort}",
-          "--output-format",
-          "text",
-          "-p",
-          "{prompt_ptr}"
-        ],
-        "model": "gemini-4-carbon",
-        "strict_model": "gemini-4-carbon",
-        "effort": "medium",
-        "strict_effort": "high",
-        "output_mode": "stdout"
-      },
-      "quota_sources": [
-        {
-          "provider": "agy-cli",
-          "kind": "subscription",
-          "pool": "Gemini"
-        }
-      ]
-    },
     "claude": {
       "family": "claude",
       "cli": {
@@ -70,53 +38,51 @@
         }
       ]
     },
-    "gpt": {
-      "family": "gpt",
+    "gemini": {
+      "family": "gemini",
       "cli": {
         "cmd": [
-          "codex",
-          "exec",
-          "--ephemeral",
-          "-s",
-          "read-only",
-          "-C",
-          "{snap_dir}",
-          "-m",
+          "agy",
+          "--mode",
+          "plan",
+          "--add-dir",
+          "{job_dir}",
+          "--model",
           "{model}",
-          "-c",
-          "model_reasoning_effort={effort}",
-          "-o",
-          "{reply_path}",
+          "--effort",
+          "{effort}",
+          "--output-format",
+          "text",
+          "-p",
           "{prompt_ptr}"
         ],
-        "model": "gpt-6.2-sol",
-        "strict_model": "gpt-6.2-sol",
+        "model": "gemini-4-carbon",
+        "strict_model": "gemini-4-carbon",
         "effort": "medium",
         "strict_effort": "high",
-        "output_mode": "file"
+        "output_mode": "stdout"
       },
       "quota_sources": [
         {
-          "provider": "codex",
-          "kind": "subscription"
+          "provider": "agy-cli",
+          "kind": "subscription",
+          "pool": "Gemini"
         }
       ]
     }
   },
   "review_order_by_author_family": {
     "gemini": [
-      "gpt",
       "claude"
     ],
     "claude": [
-      "gpt",
-      "gemini"
-    ],
-    "gpt": [
-      "claude",
       "gemini"
     ]
   },
+  "default_review_order": [
+    "claude",
+    "gemini"
+  ],
   "quota_policy": {
     "ignored_windows": [
       "Image generation"
@@ -141,7 +107,8 @@
       "standard": 5,
       "strict": 8
     },
-    "regression_recheck_line_threshold": 120
+    "regression_recheck_line_threshold": 120,
+    "allow_same_family_second_reviewer_in_strict": true
   },
   "sensitive_globs": [
     "**/auth/**",
