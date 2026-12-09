@@ -12,6 +12,42 @@ from typing import Any
 from . import policy, state as st
 
 SPECIMEN_MAX_BYTES = 4096
+DEFAULT_DIFF_MAX_BYTES = 262144
+
+_LOCKFILE_NAMES = frozenset({
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "npm-shrinkwrap.json",
+    "poetry.lock",
+    "pipfile.lock",
+    "uv.lock",
+    "cargo.lock",
+    "go.sum",
+    "composer.lock",
+    "gemfile.lock",
+    "podfile.lock",
+    "flake.lock",
+    "bun.lock",
+    "bun.lockb",
+})
+_LOCALE_PATH_RX = re.compile(
+    r"(?:^|/)(?:i18n|locales?|translations|messages|lang)/(?:.+/)?[^/]+\.json$"
+    r"|\.(?:po|mo|xlf|xliff)$",
+    re.I,
+)
+_ASSET_EXTS = frozenset({
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
+    ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".wav", ".webm", ".ogg",
+    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".wasm",
+    ".pyc", ".so", ".dylib", ".dll", ".exe", ".map",
+})
+_MINIFIED_SUFFIXES = (".min.js", ".min.css", ".min.mjs", ".min.cjs", ".bundle.js", ".chunk.js")
+_BULK_DATA_EXTS = frozenset({".snap", ".csv", ".tsv", ".ndjson", ".jsonl", ".parquet", ".sqlite", ".db"})
+_DIFF_SPLIT_RX = re.compile(r"(?m)(?=^diff --git )")
+_BINARY_FILES_RX = re.compile(r"^Binary files .+ and (.+) differ$")
+_DIFF_GIT_B_RX = re.compile(r'\s+"?b/(.+?)"?$')
 
 REVIEW_PLACEHOLDERS = frozenset({
     "{{goal}}",
@@ -56,6 +92,155 @@ def clip_specimen(text: str, max_bytes: int = SPECIMEN_MAX_BYTES) -> tuple[str, 
     return clipped + "\n... [truncated to 4 KB]", True
 
 
+def _clip_utf8_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _classify_diff_path(path: str, section_text: str = "") -> str:
+    if "\nBinary files " in section_text or "\nGIT binary patch" in section_text:
+        return "asset"
+    norm = policy.norm_path(path)
+    pol_classifier = getattr(policy, "classify_diff_path_kind", None)
+    if callable(pol_classifier):
+        kind = str(pol_classifier(norm) or "code")
+        if kind != "code":
+            return kind
+    low = norm.lower()
+    base = low.rsplit("/", 1)[-1]
+    if base in _LOCKFILE_NAMES or base.endswith(".lock"):
+        return "lockfile"
+    if _LOCALE_PATH_RX.search(low):
+        return "locale"
+    if any(base.endswith(suf) for suf in _MINIFIED_SUFFIXES):
+        return "asset"
+    ext = "." + base.rsplit(".", 1)[-1] if "." in base else ""
+    if ext in _ASSET_EXTS:
+        return "asset"
+    if ext in _BULK_DATA_EXTS or "/__snapshots__/" in f"/{low}/":
+        return "bulk_data"
+    return "code"
+
+
+def _extract_section_path(section: str) -> str:
+    old_path = ""
+    new_path = ""
+    rename_to = ""
+    first_line = ""
+    for line in section.splitlines():
+        if not first_line:
+            first_line = line
+        if line.startswith("@@"):
+            break
+        if line.startswith("+++ "):
+            new_path = policy._parse_diff_path(line[4:])
+        elif line.startswith("--- "):
+            old_path = policy._parse_diff_path(line[4:])
+        elif line.startswith("rename to "):
+            rename_to = policy.norm_path(line[10:].strip())
+        elif line.startswith("Binary files "):
+            if m := _BINARY_FILES_RX.match(line):
+                cand = policy._parse_diff_path(m.group(1).strip())
+                if cand != "/dev/null":
+                    new_path = cand
+    if new_path and new_path != "/dev/null":
+        return policy.norm_path(new_path)
+    if old_path and old_path != "/dev/null":
+        return policy.norm_path(old_path)
+    if rename_to:
+        return rename_to
+    if first_line.startswith("diff --git "):
+        rest = first_line[len("diff --git "):]
+        if m := _DIFF_GIT_B_RX.search(rest):
+            return policy.norm_path(m.group(1))
+    return ""
+
+
+def _count_section_churn(section: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    in_hunk = False
+    for line in section.splitlines():
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def fold_unified_diff(diff_text: str, max_bytes: int = DEFAULT_DIFF_MAX_BYTES) -> tuple[str, list[str]]:
+    """Prioritize logic code diffs and fold bulk lockfile/locale/asset sections when exceeding max_bytes.
+
+    Returns (formatted_diff, folded_file_paths).
+    """
+    if not diff_text:
+        return "", []
+    limit = max(1, int(max_bytes))
+    if len(diff_text.encode("utf-8", errors="replace")) <= limit:
+        return diff_text, []
+
+    parts = [p for p in _DIFF_SPLIT_RX.split(diff_text) if p]
+    preamble_parts: list[str] = []
+    code_sections: list[str] = []
+    bulk_records: list[tuple[str, int, int]] = []
+
+    for part in parts:
+        if not part.startswith("diff --git "):
+            preamble_parts.append(part)
+            continue
+        path = _extract_section_path(part)
+        kind = _classify_diff_path(path, part)
+        if kind == "code":
+            code_sections.append(part)
+            continue
+        added, removed = _count_section_churn(part)
+        bulk_records.append((path or "(unknown)", added, removed))
+
+    if not code_sections and not bulk_records:
+        notice = f"\n... [diff truncated to {limit} bytes; read individual files in snapshot]\n"
+        notice_b = len(notice.encode("utf-8"))
+        head = _clip_utf8_bytes(diff_text, max(0, limit - notice_b))
+        return head + notice, []
+
+    code_text = "".join(preamble_parts) + "".join(code_sections)
+    if code_text and not code_text.endswith("\n"):
+        code_text += "\n"
+
+    folded_paths = [p for p, _, _ in bulk_records]
+    folded_block = (
+        "\n".join(f"[folded bulk diff: {p} (+{add}/-{rem} lines)]" for p, add, rem in bulk_records) + "\n"
+        if bulk_records
+        else ""
+    )
+
+    combined = code_text + folded_block
+    if len(combined.encode("utf-8", errors="replace")) <= limit:
+        return combined, folded_paths
+
+    notice = f"\n... [diff truncated to {limit} bytes; read individual files in snapshot]\n"
+    notice_bytes = len(notice.encode("utf-8"))
+    folded_bytes = len(folded_block.encode("utf-8", errors="replace"))
+    if folded_block and folded_bytes > max(0, limit - notice_bytes) // 2:
+        max_folded = max(0, (limit - notice_bytes) // 2)
+        folded_block = _clip_utf8_bytes(folded_block, max_folded)
+        if folded_block and not folded_block.endswith("\n"):
+            folded_block += "\n"
+        folded_bytes = len(folded_block.encode("utf-8", errors="replace"))
+
+    code_budget = max(0, limit - notice_bytes - folded_bytes)
+    clipped_code = _clip_utf8_bytes(code_text, code_budget)
+    return clipped_code + notice + folded_block, folded_paths
+
+
 def resolve_k_cap(profile: str, roles: dict[str, Any] | None = None) -> int:
     k_caps = ((roles or {}).get("review_policy") or {}).get("k_caps")
     if isinstance(k_caps, dict) and profile in k_caps:
@@ -78,6 +263,7 @@ def build_review_prompt(
     roles: dict[str, Any] | None = None,
     candidate_tree: str = "",
     diff_path: str = "",
+    folded_diff_files: list[str] | None = None,
 ) -> str:
     """Assemble a read-only review prompt preserving static KV-cache prefix ordering."""
     contract = slice_state.get("contract") or {}
@@ -110,7 +296,14 @@ def build_review_prompt(
     if len(changed_files) > 200:
         changed_block += f"\n- ... ({len(changed_files) - 200} more files)"
     if diff_path:
-        changed_block = f"- **Unified Diff (base -> candidate)**: `{diff_path}` (read directly; do not run shell `git diff`)\n" + changed_block
+        header_lines = [f"- **Unified Diff (base -> candidate)**: `{diff_path}` (read directly; do not run shell `git diff`)"]
+        if folded_diff_files:
+            sample = ", ".join(f"`{p}`" for p in folded_diff_files[:20])
+            extra = f", ... (+{len(folded_diff_files) - 20} more)" if len(folded_diff_files) > 20 else ""
+            header_lines.append(
+                f"- **Folded bulk diffs** ({len(folded_diff_files)} file(s), summarized in `diff.patch`; read directly from snapshot if needed): {sample}{extra}"
+            )
+        changed_block = "\n".join(header_lines) + "\n" + changed_block
 
     subs = {
         "{{goal}}": str(contract.get("goal") or ""),
@@ -275,10 +468,24 @@ def render_final_report(
     # 2. Verified Surface
     lines.append("## 2. Verified Surface")
     v_results = list(verify.get("results") or [])
+    deduped_n = 0
+    cached_sub_n = 0
     if v_results:
         for r in v_results:
             tag = "PASS" if r.get("ok") else "FAIL"
-            lines.append(f"- `[{tag}]` **{r.get('kind')}:{r.get('name')}** (`rc={r.get('rc')}`, `{r.get('elapsed_s', 0.0):.2f}s`): `{r.get('cmd')}`")
+            notes: list[str] = []
+            if r.get("cached_subtree"):
+                cached_sub_n += 1
+                notes.append("cached_subtree")
+            if df := r.get("deduped_from"):
+                deduped_n += 1
+                notes.append(f"deduped_from={df}")
+            note_str = f" [{', '.join(notes)}]" if notes else ""
+            lines.append(f"- `[{tag}]` **{r.get('kind')}:{r.get('name')}** (`rc={r.get('rc')}`, `{r.get('elapsed_s', 0.0):.2f}s`){note_str}: `{r.get('cmd')}`")
+        if deduped_n or cached_sub_n:
+            lines.append(
+                f"- **Verify acceleration**: deduped={deduped_n}, cached_subtree={cached_sub_n} (of {len(v_results)} check(s))"
+            )
     else:
         lines.append("- (no deterministic checks executed)")
     if red_base := slice_state.get("red_baseline"):
@@ -309,6 +516,8 @@ def render_final_report(
             tag = " [same-family blind]" if rinfo.get("same_family_blind") else ""
             r_desc.append(f"`{slot}`={rinfo.get('family')}/{rinfo.get('model') or '?'}{tag} ({rinfo.get('status')})")
         lines.append(f"- **Code Reviewers (`{rev_mode}`)**: " + ", ".join(r_desc))
+    if rev.get("partial_quorum"):
+        lines.append("- **Partial Quorum**: Strict (L2) completed with primary cross-family reviewer only (secondary reviewer failed/unavailable; degraded per policy).")
     if plan_rev.get("status") and plan_rev.get("status") != "NOT_STARTED":
         p_findings = list(plan_rev.get("findings") or [])
         lines.append(f"- **Plan Review**: `{plan_rev.get('status')}` ({len(p_findings)} finding(s))")
@@ -365,6 +574,24 @@ def render_final_report(
         unverified.append("Review executed in `--mode external` (replies supplied via host/external files rather than isolated CLI).")
     if st.has_approval(slice_state, "review"):
         unverified.append("Strict (L2) review quorum or skip was waived via explicit human `approve --kind review`.")
+    if rev.get("partial_quorum"):
+        unverified.append("Strict (L2) completed with partial quorum (primary cross-family reviewer succeeded; secondary reviewer absent/failed).")
+    folded_files = list(rev.get("folded_diff_files") or [])
+    if folded_files:
+        f_sample = ", ".join(f"`{p}`" for p in folded_files[:10])
+        f_extra = f" (+{len(folded_files) - 10} more)" if len(folded_files) > 10 else ""
+        unverified.append(f"Bulk diff(s) folded in reviewer `diff.patch` ({len(folded_files)} file(s)): {f_sample}{f_extra}.")
+    for bw in verify.get("boundary_warnings") or []:
+        if isinstance(bw, dict):
+            bname = bw.get("name") or bw.get("path") or bw.get("boundary") or "boundary"
+            bstatus = bw.get("status") or bw.get("reason") or "env_unavailable"
+            bdetail = bw.get("detail") or bw.get("error") or bw.get("message") or ""
+            bsuf = f" ({bdetail})" if bdetail else ""
+            unverified.append(f"Boundary warning `{bname}`: `{bstatus}`{bsuf}.")
+        elif str(bw).strip():
+            unverified.append(f"Boundary warning: {bw}")
+    if uncfg_b := verify.get("unconfigured_boundaries"):
+        unverified.append("Unconfigured external boundary files modified: " + ", ".join(f"`{p}`" for p in sorted(set(uncfg_b))))
     for slot, rinfo in sorted(rev_reviewers.items()):
         if rinfo.get("status") != "OK":
             unverified.append(f"Reviewer `{slot}` ({rinfo.get('family')}) absent/failed: `{rinfo.get('status')}` ({rinfo.get('error') or 'no detail'}).")
@@ -407,6 +634,17 @@ def render_final_report(
         f"review jobs={branch_budget.get('review_jobs', 0)}, "
         f"reviewer time={float(branch_budget.get('reviewer_seconds', 0.0)):.1f}s"
     )
+    opt_parts: list[str] = []
+    if deduped_n:
+        opt_parts.append(f"deduped={deduped_n}")
+    if cached_sub_n:
+        opt_parts.append(f"cached_subtree={cached_sub_n}")
+    if rev.get("speculative"):
+        opt_parts.append("speculative_review=true")
+    if folded_files:
+        opt_parts.append(f"folded_diff_files={len(folded_files)}")
+    if opt_parts:
+        lines.append(f"- **Pipeline optimizations**: {', '.join(opt_parts)}")
     return "\n".join(lines) + "\n"
 
 
