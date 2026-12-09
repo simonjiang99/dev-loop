@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,8 +29,25 @@ from devloop.store import SNAP_EXCLUDE_PATHS
 EX_TEMPFAIL = 75
 DEFAULT_EVIDENCE_ROOT = Path.home() / ".local" / "state" / "devloop" / "evidence"
 VALID_TIERS = ("A", "B")
-VALID_DRIVERS = ("ego-browser", "orca-browser", "playwright", "curl", "wechatide", "agent-desktop")
+VALID_DRIVERS = ("ego-browser", "orca-browser", "playwright", "curl", "http", "canvas", "wechatide", "agent-desktop")
 REQUIRED_HEADINGS = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup", "Gotchas", "Ideas")
+LOCKFILE_GLOBS = (
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/poetry.lock",
+    "**/uv.lock",
+    "**/Pipfile.lock",
+    "**/requirements.lock",
+    "**/Cargo.lock",
+    "**/go.sum",
+    "**/Gemfile.lock",
+    "**/composer.lock",
+    "**/Package.resolved",
+    "**/flake.lock",
+)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _H2_RE = re.compile(r"^##\s+(.+?)\s*#*\s*$")
@@ -114,6 +132,61 @@ def compute_worktree_tree(repo_root: Path) -> tuple[str | None, str | None]:
         if r_tree.returncode != 0:
             return None, f"git write-tree failed: {r_tree.stderr.strip()}"
         return r_tree.stdout.strip(), None
+
+
+def _normalize_covers(covers: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for raw in covers:
+        if not isinstance(raw, str):
+            continue
+        g = raw.strip().replace("\\", "/")
+        while g.startswith("./"):
+            g = g[2:]
+        if g and g not in out:
+            out.append(g)
+    return sorted(out)
+
+
+def compute_covers_hash(
+    repo_root: Path,
+    covers: Iterable[str],
+    *,
+    tree_sha: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Compute Merkle hash over candidate-tree blobs matching `covers` globs plus present lockfiles."""
+    norm_covers = _normalize_covers(covers)
+    if not norm_covers:
+        return None, "covers globs must be non-empty"
+    target_tree = tree_sha
+    if not target_tree:
+        target_tree, terr = compute_worktree_tree(repo_root)
+        if terr or not target_tree:
+            return None, terr or "failed to compute git tree SHA"
+    res = _git_run(repo_root, ["ls-tree", "-r", "-z", target_tree])
+    if res.returncode != 0:
+        return None, f"git ls-tree failed: {res.stderr.strip()}"
+    entries: dict[str, tuple[str, str]] = {}
+    for item in res.stdout.split("\0"):
+        if not item or "\t" not in item:
+            continue
+        meta_part, rel_path = item.split("\t", 1)
+        parts = meta_part.split(" ", 2)
+        if len(parts) != 3:
+            continue
+        mode, _, obj_sha = parts
+        entries[rel_path.replace("\\", "/")] = (mode, obj_sha)
+    all_paths = sorted(entries)
+    matched = sorted(set(match_globs(all_paths, norm_covers)) | set(match_globs(all_paths, LOCKFILE_GLOBS)))
+    digest = hashlib.sha256()
+    digest.update(b"covers-v1\0")
+    for glob_pat in norm_covers:
+        digest.update(glob_pat.encode("utf-8"))
+        digest.update(b"\0")
+    digest.update(b"\n")
+    for rel_path in matched:
+        mode, obj_sha = entries[rel_path]
+        digest.update(f"{mode} {obj_sha} {rel_path}\n".encode("utf-8"))
+    return digest.hexdigest()[:24], None
 
 
 def resolve_evidence_root(cli_root: str | None) -> Path:
@@ -338,6 +411,27 @@ def _safe_report_file(report_dir: Path, rel: str) -> tuple[Path | None, str | No
     return candidate, None
 
 
+def _load_feature_map_covers(repo_root: Path, journey: str) -> list[str] | None:
+    fm_path = repo_root / "features" / f"{journey}.md"
+    if not fm_path.is_file():
+        return None
+    try:
+        meta, _, _, _ = parse_feature_map(fm_path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    raw_covers = meta.get("covers")
+    if not isinstance(raw_covers, list):
+        return None
+    norm = _normalize_covers(raw_covers)
+    return norm or None
+
+
+def _is_git_tree_object(repo_root: Path, ref: str) -> bool:
+    return _git_stdout(repo_root, "cat-file", "-t", ref) == "tree"
+
+
 def _resolve_min_steps(repo_root: Path, journey: str, require_steps: int | None) -> int:
     if require_steps is not None:
         return max(1, require_steps)
@@ -498,22 +592,54 @@ def check_report(
     *,
     evidence_root_arg: str | None = None,
     tree_arg: str | None = None,
+    covers_hash_arg: str | None = None,
     require_steps: int | None = None,
     do_sync_ideas: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Validate Tier B report.json against current worktree tree SHA and optionally copy artifacts."""
+    """Validate Tier B report.json against current worktree tree SHA or Merkle covers hash."""
     if not _is_clean_slug(journey):
         return 1, {"ok": False, "exit_code": 1, "journey": journey, "errors": [f"invalid journey slug: {journey!r}"]}
+    explicit_covers_hash: str | None = None
+    if covers_hash_arg is not None:
+        explicit_covers_hash = covers_hash_arg.strip()
+        if not _is_clean_tree_sha(explicit_covers_hash):
+            return 1, {
+                "ok": False, "exit_code": 1, "journey": journey,
+                "errors": [f"invalid --covers-hash value: {covers_hash_arg!r}"],
+            }
     repo_root, repo_name, is_git = resolve_repo_info(repo_arg)
     tree_sha, terr = _resolve_target_tree(repo_root, is_git, tree_arg)
-    if terr or not tree_sha:
+    if (terr or not tree_sha) and explicit_covers_hash is None:
         return 1, {
             "ok": False, "exit_code": 1, "journey": journey, "repo": repo_name,
             "errors": [terr or "failed to compute git tree SHA"],
         }
+    if terr:
+        tree_sha = None
+
+    feature_covers = _load_feature_map_covers(repo_root, journey)
+    current_covers_hash: str | None = None
+    if is_git and feature_covers and tree_sha:
+        if tree_arg is None or _is_git_tree_object(repo_root, tree_sha):
+            computed_ch, ch_err = compute_covers_hash(repo_root, feature_covers, tree_sha=tree_sha)
+            if not ch_err and computed_ch:
+                current_covers_hash = computed_ch
+    expected_covers_hash = explicit_covers_hash if explicit_covers_hash is not None else current_covers_hash
 
     ev_root = resolve_evidence_root(evidence_root_arg)
-    report_dir = ev_root / repo_name / tree_sha / journey
+    candidates: list[tuple[str, str]] = []
+    if explicit_covers_hash is not None:
+        candidates.append((f"covers-{explicit_covers_hash}", "covers_hash"))
+        if tree_sha:
+            candidates.append((tree_sha, "tree_sha"))
+    if explicit_covers_hash is None:
+        if tree_sha:
+            candidates.append((tree_sha, "tree_sha"))
+        if expected_covers_hash:
+            candidates.append((f"covers-{expected_covers_hash}", "covers_hash"))
+
+    default_seg = candidates[0][0]
+    report_dir = ev_root / repo_name / default_seg / journey
     report_path = report_dir / "report.json"
 
     base_out: dict[str, Any] = {
@@ -522,15 +648,29 @@ def check_report(
         "journey": journey,
         "repo": repo_name,
         "tree_sha": tree_sha,
+        "covers_hash": expected_covers_hash,
         "report_path": str(report_path),
         "ux_ideas_count": 0,
         "ux_ideas": [],
         "errors": [],
     }
-    if _has_symlink_segment(ev_root, (repo_name, tree_sha, journey, "report.json")):
-        base_out["errors"] = ["symlinked evidence path or report.json rejected"]
-        return 1, base_out
-    if not report_path.is_file():
+
+    found_report = False
+    for seg, _ in candidates:
+        if _has_symlink_segment(ev_root, (repo_name, seg, journey, "report.json")):
+            base_out["report_path"] = str(ev_root / repo_name / seg / journey / "report.json")
+            base_out["errors"] = ["symlinked evidence path or report.json rejected"]
+            return 1, base_out
+        cand_dir = ev_root / repo_name / seg / journey
+        cand_path = cand_dir / "report.json"
+        if cand_path.is_file():
+            report_dir = cand_dir
+            report_path = cand_path
+            base_out["report_path"] = str(report_path)
+            found_report = True
+            break
+
+    if not found_report:
         base_out["errors"] = [f"missing report.json at {report_path}"]
         return 1, base_out
     try:
@@ -548,14 +688,43 @@ def check_report(
         header_errs.append(f"schema must be 1, got {schema!r}")
     if report.get("journey") != journey:
         header_errs.append(f"report journey {report.get('journey')!r} does not match {journey!r}")
-    if report.get("tree_sha") != tree_sha:
-        header_errs.append(f"report tree_sha {report.get('tree_sha')!r} does not match expected {tree_sha!r}")
+
+    tree_match = bool(tree_sha and report.get("tree_sha") == tree_sha)
+    report_ch = report.get("covers_hash")
+    covers_match = False
+    covers_mismatch_reason: str | None = None
+    if expected_covers_hash and isinstance(report_ch, str) and report_ch == expected_covers_hash:
+        report_covers_raw = report.get("covers")
+        if feature_covers and isinstance(report_covers_raw, list):
+            norm_report_covers = _normalize_covers(report_covers_raw)
+            if norm_report_covers == feature_covers:
+                covers_match = True
+            if norm_report_covers != feature_covers:
+                covers_mismatch_reason = (
+                    f"report covers {norm_report_covers!r} does not match Feature Map covers {feature_covers!r}"
+                )
+        if not (feature_covers and isinstance(report_covers_raw, list)):
+            covers_match = True
+
+    if not tree_match and not covers_match:
+        if covers_mismatch_reason:
+            header_errs.append(covers_mismatch_reason)
+        if not covers_mismatch_reason and expected_covers_hash:
+            header_errs.append(
+                f"report tree_sha {report.get('tree_sha')!r} / covers_hash {report_ch!r} "
+                f"does not match expected tree_sha {tree_sha!r} or covers_hash {expected_covers_hash!r}"
+            )
+        if not covers_mismatch_reason and not expected_covers_hash:
+            header_errs.append(f"report tree_sha {report.get('tree_sha')!r} does not match expected {tree_sha!r}")
+
     tier = report.get("tier")
     if tier is not None and tier not in VALID_TIERS:
         header_errs.append(f"invalid tier {tier!r} (expected one of {VALID_TIERS})")
     if header_errs:
         base_out["errors"] = header_errs
         return 1, base_out
+
+    base_out["matched_by"] = "tree_sha" if tree_match else "covers_hash"
 
     doctor = report.get("doctor")
     if not isinstance(doctor, dict) or not isinstance(doctor.get("ok"), bool):
@@ -750,6 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--repo", default=".", help="Repository path (default: .)")
     p_check.add_argument("--evidence-root", default=None, help="Override evidence root directory")
     p_check.add_argument("--tree", default=None, help="Explicit git tree SHA override")
+    p_check.add_argument("--covers-hash", default=None, help="Explicit Merkle covers hash override")
     p_check.add_argument("--require-steps", type=int, default=None, help="Minimum required passing steps")
     p_check.add_argument("--sync-ideas", action="store_true", help="Also sync ux_ideas into features/<journey>.md")
 
@@ -771,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             args.journey,
             evidence_root_arg=args.evidence_root,
             tree_arg=args.tree,
+            covers_hash_arg=args.covers_hash,
             require_steps=args.require_steps,
             do_sync_ideas=args.sync_ideas,
         )
