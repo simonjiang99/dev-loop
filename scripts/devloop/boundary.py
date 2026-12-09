@@ -14,9 +14,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -93,13 +95,20 @@ def _merge_same_type(kind: str, nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if kind == "string":
         formats = sorted({str(n["format"]) for n in nodes if n.get("format")})
         schemes = sorted({str(sc) for n in nodes for sc in (n.get("url_schemes") or [])})
+        has_plain = any(
+            (not n.get("format") and not n.get("url_schemes") and not n.get("formats"))
+            or bool(n.get("allow_plain"))
+            for n in nodes
+        )
         out: dict[str, Any] = {"type": "string"}
-        if len(formats) == 1 and all(n.get("format") == formats[0] for n in nodes):
+        if len(formats) == 1 and all(n.get("format") == formats[0] for n in nodes) and not has_plain:
             out["format"] = formats[0]
-        if schemes and (out.get("format") == "url" or len(formats) > 1 or any(not n.get("format") for n in nodes)):
+        if schemes and (out.get("format") == "url" or len(formats) > 1 or has_plain):
             out["url_schemes"] = schemes
-        if len(formats) > 1 or (formats and any(not n.get("format") for n in nodes)):
+        if len(formats) > 1 or (formats and has_plain):
             out["formats"] = formats
+        if has_plain and (schemes or formats):
+            out["allow_plain"] = True
         return out
     if kind == "object":
         all_keys = sorted({k for n in nodes for k in (n.get("properties") or {})})
@@ -192,6 +201,8 @@ def _diff_string_node(live: dict[str, Any], golden: dict[str, Any], path: str) -
                 f"(golden allows {sorted(golden_schemes)})"
             )
         if golden_schemes and not live_schemes:
+            if golden.get("allow_plain") and not live_fmt:
+                return diffs
             diffs.append(
                 f"{path}: expected URL with scheme(s) {sorted(golden_schemes)}, got string format {live_fmt!r}"
             )
@@ -199,7 +210,8 @@ def _diff_string_node(live: dict[str, Any], golden: dict[str, Any], path: str) -
 
     golden_formats = set(golden.get("formats") or [])
     if golden_fmt and live_fmt != golden_fmt:
-        diffs.append(f"{path}: string format mismatch (live={live_fmt!r}, golden={golden_fmt!r})")
+        if not (golden.get("allow_plain") and not live_fmt):
+            diffs.append(f"{path}: string format mismatch (live={live_fmt!r}, golden={golden_fmt!r})")
     if not golden_fmt and golden_formats and live_fmt and live_fmt not in golden_formats:
         diffs.append(f"{path}: unexpected string format {live_fmt!r} (golden allows {sorted(golden_formats)})")
     return diffs
@@ -338,25 +350,48 @@ def run_boundary_probe(
     if not isinstance(cmd, str) or not cmd.strip():
         return {"ok": False, "exit_code": 1, "status": "invalid_cmd", "error": "probe command must be non-empty", "diffs": []}
     try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "exit_code": EX_TEMPFAIL,
-            "status": "tempfail",
-            "error": f"boundary probe timed out after {timeout_s}s",
-            "diffs": [],
-        }
+        with tempfile.TemporaryDirectory(prefix="devloop-bound-") as tmp:
+            out_path = Path(tmp) / "stdout.txt"
+            err_path = Path(tmp) / "stderr.txt"
+            with out_path.open("wb") as fo, err_path.open("wb") as fe:
+                proc = subprocess.Popen(
+                    cmd,
+                    shell=True,
+                    cwd=str(cwd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=fo,
+                    stderr=fe,
+                    start_new_session=True,
+                )
+            try:
+                rc = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pgid = None
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(0.1)
+                if proc.poll() is None and pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                return {
+                    "ok": False,
+                    "exit_code": EX_TEMPFAIL,
+                    "status": "tempfail",
+                    "error": f"boundary probe timed out after {timeout_s}s",
+                    "diffs": [],
+                }
+            stdout_txt = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
+            stderr_txt = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
     except OSError as exc:
         return {
             "ok": False,
@@ -366,14 +401,14 @@ def run_boundary_probe(
             "diffs": [],
         }
 
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        if proc.returncode in TEMPFAIL_EXIT_CODES or _is_tempfail_output(proc.stderr or "", proc.stdout or ""):
+    if rc != 0:
+        detail = (stderr_txt or stdout_txt or f"exit code {rc}").strip()
+        if rc in TEMPFAIL_EXIT_CODES or _is_tempfail_output(stderr_txt, stdout_txt):
             return {
                 "ok": False,
                 "exit_code": EX_TEMPFAIL,
                 "status": "tempfail",
-                "returncode": proc.returncode,
+                "returncode": rc,
                 "error": detail[:400],
                 "diffs": [],
             }
@@ -381,13 +416,13 @@ def run_boundary_probe(
             "ok": False,
             "exit_code": 1,
             "status": "probe_failed",
-            "returncode": proc.returncode,
+            "returncode": rc,
             "error": detail[:400],
             "diffs": [],
         }
 
     try:
-        payload = json.loads(proc.stdout)
+        payload = json.loads(stdout_txt)
     except json.JSONDecodeError as exc:
         return {
             "ok": False,
@@ -490,7 +525,7 @@ def _is_schema_doc(obj: Any) -> bool:
         return True
     kind = obj.get("type")
     if kind in ("null", "boolean", "integer", "number", "string"):
-        return set(obj) <= {"type", "format", "formats", "url_schemes"}
+        return set(obj) <= {"type", "format", "formats", "url_schemes", "allow_plain"}
     if kind == "object":
         return isinstance(obj.get("properties"), dict) or isinstance(obj.get("keys"), list)
     if kind == "array":
@@ -513,17 +548,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return int(res["exit_code"])
-    if args.subcmd == "check-mock":
-        payload = _read_json_arg(args.mock)
-        res = validate_mock_against_golden(payload, Path(args.golden).expanduser().resolve())
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0 if res["ok"] else 1
-    if args.subcmd == "extract":
-        payload = _read_json_arg(args.input)
-        print(json.dumps(extract_contract_schema(payload), ensure_ascii=False, indent=2))
-        return 0
-    live_obj = _read_json_arg(args.live)
-    golden_obj = _read_json_arg(args.golden)
+    try:
+        if args.subcmd == "check-mock":
+            payload = _read_json_arg(args.mock)
+            res = validate_mock_against_golden(payload, Path(args.golden).expanduser().resolve())
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res["ok"] else 1
+        if args.subcmd == "extract":
+            payload = _read_json_arg(args.input)
+            print(json.dumps(extract_contract_schema(payload), ensure_ascii=False, indent=2))
+            return 0
+        live_obj = _read_json_arg(args.live)
+        golden_obj = _read_json_arg(args.golden)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
     live_sch = live_obj if _is_schema_doc(live_obj) else extract_contract_schema(live_obj)
     golden_sch = golden_obj if _is_schema_doc(golden_obj) else extract_contract_schema(golden_obj)
     diffs = diff_contract_schemas(live_sch, golden_sch)

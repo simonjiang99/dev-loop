@@ -10,7 +10,7 @@ and `--mode external`.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import inspect
+import fcntl
 import json
 import os
 import re
@@ -26,9 +26,9 @@ from typing import Any, Iterable
 from . import policy, quota as quota_mod, review, state as st, store
 
 DEFAULT_JOB_TIMEOUT_S = 900
-DEFAULT_PRIMARY_TIMEOUT_S = 300
-DEFAULT_SECONDARY_TIMEOUT_S = 180
-DEFAULT_IDLE_TIMEOUT_S = 150
+DEFAULT_PRIMARY_TIMEOUT_S = 360
+DEFAULT_SECONDARY_TIMEOUT_S = 240
+DEFAULT_IDLE_TIMEOUT_S = 0
 DEFAULT_WATCHDOG_POLL_S = 0.25
 DEFAULT_RETRY_BACKOFF_S = 5.0
 DEFAULT_QUOTA_TTL_S = 300.0
@@ -112,7 +112,7 @@ def _pid_alive(pid: int | None) -> bool:
         return False
 
 
-def _kill_process_group(pid: int, *, proc: subprocess.Popen[Any] | None = None) -> None:
+def _kill_process_group(pid: int, *, proc: subprocess.Popen[Any] | None = None, grace_s: float = 3.0) -> None:
     owned_proc = _SPAWNED_PROCS.pop(pid, None)
     target_proc = proc if proc is not None else owned_proc
     try:
@@ -127,7 +127,7 @@ def _kill_process_group(pid: int, *, proc: subprocess.Popen[Any] | None = None) 
         if target_proc is not None:
             target_proc.poll()
         return
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + max(0.0, float(grace_s))
     while time.monotonic() < deadline:
         if target_proc is not None:
             if target_proc.poll() is not None:
@@ -169,8 +169,12 @@ def _run_one_attempt(
     idle_timeout_s: float = 0.0,
     poll_s: float = DEFAULT_WATCHDOG_POLL_S,
     reply_path: Path | None = None,
+    active_proc_holder: list[subprocess.Popen[Any] | None] | None = None,
+    cancel_flag: list[bool] | None = None,
 ) -> tuple[int, str | None, float, str]:
     t0 = time.monotonic()
+    if cancel_flag and cancel_flag[0]:
+        return -15, "ABORTED", 0.0, "cancelled before launch"
     try:
         with out_path.open("wb") as fo, err_path.open("wb") as fe:
             proc = subprocess.Popen(
@@ -185,41 +189,52 @@ def _run_one_attempt(
     except OSError as exc:
         return -127, None, round(time.monotonic() - t0, 3), f"CLI binary unavailable ({argv[0] if argv else ''}): {exc}"
 
+    if active_proc_holder is not None:
+        active_proc_holder[0] = proc
     timeout_kind: str | None = None
     last_size = _combined_output_size(out_path, err_path, reply_path)
     last_progress = t0
     step = max(0.05, float(poll_s))
-    while True:
-        rc = proc.poll()
-        if rc is not None:
-            break
-        now = time.monotonic()
-        if timeout_s > 0 and (now - t0) >= timeout_s:
-            if (done_rc := proc.poll()) is not None:
-                rc = done_rc
+    try:
+        while True:
+            if cancel_flag and cancel_flag[0]:
+                timeout_kind = "ABORTED"
+                _kill_process_group(proc.pid, proc=proc)
+                rc = -15
                 break
-            timeout_kind = "TIMEOUT"
-            _kill_process_group(proc.pid, proc=proc)
-            rc = -9
-            break
-        cur_size = _combined_output_size(out_path, err_path, reply_path)
-        if cur_size > last_size:
-            last_size = cur_size
-            last_progress = now
-        elif idle_timeout_s > 0 and (now - last_progress) >= idle_timeout_s:
-            if (done_rc := proc.poll()) is not None:
-                rc = done_rc
+            rc = proc.poll()
+            if rc is not None:
                 break
-            timeout_kind = "IDLE_TIMEOUT"
-            _kill_process_group(proc.pid, proc=proc)
-            rc = -9
-            break
-        time.sleep(step)
+            now = time.monotonic()
+            if timeout_s > 0 and (now - t0) >= timeout_s:
+                if (done_rc := proc.poll()) is not None:
+                    rc = done_rc
+                    break
+                timeout_kind = "TIMEOUT"
+                _kill_process_group(proc.pid, proc=proc)
+                rc = -9
+                break
+            cur_size = _combined_output_size(out_path, err_path, reply_path)
+            if cur_size > last_size:
+                last_size = cur_size
+                last_progress = now
+            elif idle_timeout_s > 0 and (now - last_progress) >= idle_timeout_s:
+                if (done_rc := proc.poll()) is not None:
+                    rc = done_rc
+                    break
+                timeout_kind = "IDLE_TIMEOUT"
+                _kill_process_group(proc.pid, proc=proc)
+                rc = -9
+                break
+            time.sleep(step)
+    finally:
+        if active_proc_holder is not None and active_proc_holder[0] is proc:
+            active_proc_holder[0] = None
     return rc, timeout_kind, round(time.monotonic() - t0, 3), ""
 
 
 def supervise_slot(meta_path: Path) -> int:
-    """Detached supervisor entry point: runs one reviewer CLI, handles 429 retry, idle watchdog & circuit break."""
+    """Detached supervisor entry point: runs one reviewer CLI, handles 429 retry, idle watchdog, SIGTERM child kill & circuit break."""
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     argv = list(meta["argv"])
     cwd = Path(meta["snap_dir"])
@@ -235,6 +250,25 @@ def supervise_slot(meta_path: Path) -> int:
     poll_s = float(meta.get("watchdog_poll_s") or DEFAULT_WATCHDOG_POLL_S)
     backoff_s = float(meta.get("retry_backoff_s", DEFAULT_RETRY_BACKOFF_S))
 
+    active_proc: list[subprocess.Popen[Any] | None] = [None]
+    cancel_flag: list[bool] = [False]
+
+    def _on_cancel(_signum: int, _frame: Any) -> None:
+        cancel_flag[0] = True
+        child = active_proc[0]
+        if child is not None and child.poll() is None:
+            _kill_process_group(child.pid, proc=child, grace_s=1.0)
+
+    prev_sigterm = None
+    prev_sigint = None
+    handlers_installed = False
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_cancel)
+        prev_sigint = signal.signal(signal.SIGINT, _on_cancel)
+        handlers_installed = True
+    except ValueError:
+        handlers_installed = False
+
     total_elapsed = 0.0
     attempts = 0
     rc = 1
@@ -243,69 +277,94 @@ def supervise_slot(meta_path: Path) -> int:
     err_note = ""
     circuit_break = False
 
-    while attempts < 2:
-        attempts += 1
-        rc, timeout_kind, elapsed, launch_err = _run_one_attempt(
-            argv,
-            cwd,
-            out_path,
-            err_path,
-            timeout_s,
-            idle_timeout_s=idle_timeout_s,
-            poll_s=poll_s,
-            reply_path=reply_path if output_mode == "file" else None,
-        )
-        total_elapsed = round(total_elapsed + elapsed, 3)
+    try:
+        while attempts < 2:
+            if cancel_flag[0]:
+                status = "ABORTED"
+                err_note = "supervisor cancelled"
+                rc = -15
+                break
+            attempts += 1
+            rc, timeout_kind, elapsed, launch_err = _run_one_attempt(
+                argv,
+                cwd,
+                out_path,
+                err_path,
+                timeout_s,
+                idle_timeout_s=idle_timeout_s,
+                poll_s=poll_s,
+                reply_path=reply_path if output_mode == "file" else None,
+                active_proc_holder=active_proc,
+                cancel_flag=cancel_flag,
+            )
+            total_elapsed = round(total_elapsed + elapsed, 3)
 
-        if rc == -127:
-            status = "CLI_UNAVAILABLE"
-            circuit_break = True
-            err_note = launch_err
-            break
+            if timeout_kind == "ABORTED" or cancel_flag[0]:
+                status = "ABORTED"
+                err_note = "supervisor cancelled"
+                break
+            if rc == -127:
+                status = "CLI_UNAVAILABLE"
+                circuit_break = True
+                err_note = launch_err
+                break
 
-        err_txt = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
-        out_txt = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
-        primary_diag = (err_txt if err_txt.strip() else out_txt)[-2000:]
-        full_diag = (err_txt + "\n" + out_txt)[-2000:]
+            err_txt = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
+            out_txt = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
+            primary_diag = (err_txt if err_txt.strip() else out_txt)[-2000:]
+            full_diag = (err_txt + "\n" + out_txt)[-2000:]
 
-        if timeout_kind == "IDLE_TIMEOUT":
-            status = "IDLE_TIMEOUT"
-            err_note = f"idle timeout after {idle_timeout_s:g}s without output"
-            break
-        if timeout_kind == "TIMEOUT":
-            status = "TIMEOUT"
-            err_note = f"timed out after {timeout_s:g}s"
-            break
-        if rc == 0:
-            if output_mode == "stdout":
-                if not out_txt.strip() and err_txt.strip():
-                    status = "FAILED"
-                    err_note = err_txt.strip()[-300:]
+            if timeout_kind == "IDLE_TIMEOUT":
+                status = "IDLE_TIMEOUT"
+                err_note = f"idle timeout after {idle_timeout_s:g}s without output"
+                break
+            if timeout_kind == "TIMEOUT":
+                status = "TIMEOUT"
+                err_note = f"timed out after {timeout_s:g}s"
+                break
+            if rc == 0:
+                if output_mode == "stdout":
+                    if not out_txt.strip() and err_txt.strip():
+                        status = "FAILED"
+                        err_note = err_txt.strip()[-300:]
+                        break
+                    store.atomic_write(reply_path, out_txt)
+                elif not reply_path.is_file() and out_txt.strip():
+                    store.atomic_write(reply_path, out_txt)
+                status = "DONE"
+                err_note = ""
+                break
+            if attempts == 1 and _RATE_LIMIT_RX.search(full_diag):
+                sleep_end = time.monotonic() + max(0.0, backoff_s)
+                while time.monotonic() < sleep_end and not cancel_flag[0]:
+                    time.sleep(min(0.1, max(0.0, sleep_end - time.monotonic())))
+                if cancel_flag[0]:
+                    status = "ABORTED"
+                    err_note = "supervisor cancelled during retry backoff"
                     break
-                store.atomic_write(reply_path, out_txt)
-            elif not reply_path.is_file() and out_txt.strip():
-                store.atomic_write(reply_path, out_txt)
-            status = "DONE"
-            err_note = ""
+                continue
+            if _AUTH_ERR_RX.search(primary_diag):
+                status = "AUTH_ERROR"
+                circuit_break = True
+                err_note = primary_diag.strip()[-300:] or f"auth/billing failure (rc={rc})"
+                break
+            status = "FAILED"
+            err_note = full_diag.strip()[-300:] or f"cli exited rc={rc}"
             break
-        if attempts == 1 and _RATE_LIMIT_RX.search(full_diag):
-            time.sleep(max(0.0, backoff_s))
-            continue
-        if _AUTH_ERR_RX.search(primary_diag):
-            status = "AUTH_ERROR"
-            circuit_break = True
-            err_note = primary_diag.strip()[-300:] or f"auth/billing failure (rc={rc})"
-            break
-        status = "FAILED"
-        err_note = full_diag.strip()[-300:] or f"cli exited rc={rc}"
-        break
+    finally:
+        child = active_proc[0]
+        if child is not None and child.poll() is None:
+            _kill_process_group(child.pid, proc=child)
+        if handlers_installed:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
 
     store.atomic_json(
         status_path,
         {
             "status": status,
             "rc": rc,
-            "timed_out": bool(timeout_kind),
+            "timed_out": timeout_kind in ("TIMEOUT", "IDLE_TIMEOUT"),
             "idle_timed_out": timeout_kind == "IDLE_TIMEOUT",
             "attempts": attempts,
             "elapsed_s": total_elapsed,
@@ -380,12 +439,39 @@ def _resolve_quota_ttl(ttl_s: float | None) -> float:
         return DEFAULT_QUOTA_TTL_S
 
 
+class _QuotaCacheLock:
+    """Blocking file lock protecting read-modify-write on the global quota TTL cache."""
+
+    def __init__(self, cache_path: Path):
+        self.lock_path = cache_path.with_suffix(".lock")
+        self._fh: Any = None
+
+    def __enter__(self) -> "_QuotaCacheLock":
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = open(self.lock_path, "a+", encoding="utf-8")
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+
 def _load_quota_cache(path: Path) -> dict[str, dict[str, Any]]:
     if not path.is_file():
         return {}
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
         return {}
     if not isinstance(obj, dict):
         return {}
@@ -485,7 +571,10 @@ def fetch_quota_entries(
 
     eff_ttl = _resolve_quota_ttl(ttl_s)
     cache_path = _quota_cache_path()
-    cache_channels: dict[str, dict[str, Any]] = _load_quota_cache(cache_path) if eff_ttl > 0 else {}
+    cache_channels: dict[str, dict[str, Any]] = {}
+    if eff_ttl > 0:
+        with _QuotaCacheLock(cache_path):
+            cache_channels = _load_quota_cache(cache_path)
     now = time.time()
 
     entries_out: list[Any] = []
@@ -520,7 +609,7 @@ def fetch_quota_entries(
     else:
         fetched_results.append(_fetch_single_quota_channel(miss_channels[0]))
 
-    cache_dirty = False
+    new_channel_records: dict[str, dict[str, Any]] = {}
     fetch_ts = time.time()
     for ch, ch_entries, is_metered in fetched_results:
         if not is_metered:
@@ -528,16 +617,18 @@ def fetch_quota_entries(
         entries_out.extend(ch_entries)
         metered.add(ch)
         if eff_ttl > 0:
-            cache_channels[ch] = {
+            new_channel_records[ch] = {
                 "fetched_at": fetch_ts,
                 "metered": True,
                 "entries": ch_entries,
             }
-            cache_dirty = True
 
-    if cache_dirty and eff_ttl > 0:
+    if new_channel_records and eff_ttl > 0:
         try:
-            store.atomic_json(cache_path, {"schema": 1, "channels": cache_channels})
+            with _QuotaCacheLock(cache_path):
+                latest = _load_quota_cache(cache_path)
+                latest.update(new_channel_records)
+                store.atomic_json(cache_path, {"schema": 1, "channels": latest})
         except OSError:
             return entries_out, metered
 
@@ -604,14 +695,11 @@ def _next_step(
     cli_cmd: str,
     allow_primary_only: bool = False,
 ) -> dict[str, Any]:
-    params = inspect.signature(st.next_step).parameters
-    if "allow_primary_only_on_secondary_failure" in params:
-        return st.next_step(
-            slice_state,
-            cli_cmd=cli_cmd,
-            allow_primary_only_on_secondary_failure=allow_primary_only,
-        )
-    return st.next_step(slice_state, cli_cmd=cli_cmd)
+    return st.next_step(
+        slice_state,
+        cli_cmd=cli_cmd,
+        allow_primary_only_on_secondary_failure=allow_primary_only,
+    )
 
 
 def _cli_binary_available(family_cfg: dict[str, Any]) -> tuple[bool, str]:
@@ -899,7 +987,7 @@ def check_strict_delta_required(
     if slice_state.get("effective_profile") != "strict":
         return False
     rev = slice_state.get("review") or {}
-    if rev.get("status") != "COMPLETED" or rev.get("delta_used"):
+    if rev.get("status") not in ("COMPLETED", "INSUFFICIENT") or rev.get("delta_used"):
         return False
     prev_tree = rev.get("tree_sha")
     if not prev_tree or prev_tree == current_tree:
@@ -1116,6 +1204,26 @@ def run_review(
                     store.atomic_write(diff_file, diff_txt)
                     diff_path_str = str(diff_file)
 
+            if phase == "code":
+                base_sha = str(slice_state["base_sha"])
+                verify_rec_now = slice_state.get("verify") or {}
+                precheck_now = slice_state.get("precheck") or {}
+                has_fresh_examiner = (
+                    (verify_rec_now.get("tree_sha") == candidate_tree and isinstance(verify_rec_now.get("examiner_changes"), dict))
+                    or (precheck_now.get("tree_sha") == candidate_tree and isinstance(precheck_now.get("examiner_changes"), dict))
+                )
+                if not has_fresh_examiner:
+                    entries_now = store.diff_name_status(repo, base_sha, candidate_tree)
+                    base_man_now, _ = store.read_base_manifest(repo, base_sha)
+                    gate_cmds_now = [g["cmd"] for g in (base_man_now.get("gate") or [])]
+                    repo_files_now = store.list_tree_files(repo, base_sha)
+                    ex_now = policy.classify_examiner_changes(
+                        entries_now,
+                        gate_cmds_now,
+                        repo_files_now,
+                        extra_config_globs=base_man_now.get("examiner_configs") or [],
+                    )
+                    slice_state["precheck"] = {"tree_sha": candidate_tree, "examiner_changes": ex_now}
             review_md = store.read_git_blob(repo, str(slice_state["base_sha"]), "REVIEW.md") or ""
             template = _load_prompt_template(phase)
             prompt_text = review.build_review_prompt(
@@ -1174,6 +1282,7 @@ def run_review(
                 "delta_used": bool(rev.get("delta_used")) or is_delta,
                 "speculative": bool(allow_speculative),
                 "partial_quorum": False,
+                "examiner_disclosed": True,
                 "folded_diff_files": folded_diff_files,
             })
             slice_state["phase"] = "REVIEWING"
@@ -1182,6 +1291,8 @@ def run_review(
             store.save_slice_state(repo, slice_state)
 
         watch_slots = {k: dict(v) for k, v in (rev.get("reviewers") or {}).items()}
+        expected_round = int(rev.get("round") or 0)
+        expected_tree = str(rev.get("tree_sha") or "")
         snap_dir_str = str(rev.get("snap_dir") or "")
         job_dir_str = str(rev.get("job_dir") or "")
         prompt_path_str = str(rev.get("prompt_path") or "")
@@ -1241,6 +1352,23 @@ def run_review(
         if slice_state is None:
             raise store.StoreError("NO_ACTIVE_SLICE", "Active slice disappeared during review.")
         rev = slice_state[rev_key]
+        if rev.get("status") == "ABORTED":
+            return {
+                "status": "ABORTED",
+                "review_status": "ABORTED",
+                "phase": phase,
+                "skipped_reason": rev.get("skipped_reason"),
+                "next": _next_step(slice_state, cli_cmd=cli_cmd, allow_primary_only=degrade_on_secondary),
+            }
+        if int(rev.get("round") or 0) != expected_round or str(rev.get("tree_sha") or "") != expected_tree:
+            return {
+                "status": "STALE",
+                "review_status": rev.get("status"),
+                "phase": phase,
+                "expected_round": expected_round,
+                "current_round": rev.get("round"),
+                "next": _next_step(slice_state, cli_cmd=cli_cmd, allow_primary_only=degrade_on_secondary),
+            }
         slots = rev["reviewers"]
         circuit_broken = set(rev.get("circuit_broken") or [])
         author_family = str((slice_state.get("contract") or {}).get("author_family") or "gemini")
@@ -1252,7 +1380,7 @@ def run_review(
         fallback_spawned = False
 
         for slot_name, info in list(slots.items()):
-            if info.get("status") in ("OK", "PARSE_ERROR", "TIMEOUT", "IDLE_TIMEOUT", "AUTH_ERROR", "CLI_UNAVAILABLE", "FAILED"):
+            if info.get("status") in ("OK", "PARSE_ERROR", "TIMEOUT", "IDLE_TIMEOUT", "AUTH_ERROR", "CLI_UNAVAILABLE", "FAILED", "ABORTED"):
                 continue
             if mode == "external":
                 rp = Path(info["reply_path"])
@@ -1385,6 +1513,27 @@ def run_review(
                 and not waived
                 and not partial_quorum
             )
+            seq_key = "plan_finding_seq" if phase == "plan" else "finding_seq"
+            id_prefix = "P" if phase == "plan" else "F"
+            findings: list[dict[str, Any]] = []
+            trunc = 0
+            if ok_fams:
+                start_seq = int(slice_state.get(seq_key) or 0) + 1
+                max_k = review.resolve_k_cap(profile, roles)
+                findings, trunc, next_seq = review.aggregate_review_findings(
+                    slots,
+                    profile,
+                    start_seq=start_seq,
+                    id_prefix=id_prefix,
+                    max_k=max_k,
+                    tree_sha=str(rev.get("tree_sha") or ""),
+                    phase=phase,
+                    round_num=int(rev.get("round") or 1),
+                )
+                slice_state[seq_key] = next_seq - 1
+                rev["findings"] = findings
+                rev["truncated_count"] = trunc
+
             if not ok_fams or strict_quorum_failed:
                 if profile == "strict" and not waived:
                     reason_code = "ALL_REVIEWERS_FAILED" if not ok_fams else "INSUFFICIENT_STRICT_REVIEWERS"
@@ -1394,6 +1543,7 @@ def run_review(
                     slice_state["pause_detail"] = {
                         "needed": needed,
                         "completed_families": ok_fams,
+                        "findings_preserved": len(findings),
                         "reviewers": {s: info.get("error") or info.get("status") for s, info in slots.items()},
                     }
                     store.save_slice_state(repo, slice_state)
@@ -1402,6 +1552,7 @@ def run_review(
                         "reason": reason_code,
                         "needed": needed,
                         "completed_families": ok_fams,
+                        "findings": findings,
                         "reviewers": slots,
                         "next": _next_step(slice_state, cli_cmd=cli_cmd, allow_primary_only=degrade_on_secondary),
                     }
@@ -1419,25 +1570,8 @@ def run_review(
                         "next": _next_step(slice_state, cli_cmd=cli_cmd, allow_primary_only=degrade_on_secondary),
                     }
 
-            seq_key = "plan_finding_seq" if phase == "plan" else "finding_seq"
-            id_prefix = "P" if phase == "plan" else "F"
-            start_seq = int(slice_state.get(seq_key) or 0) + 1
-            max_k = review.resolve_k_cap(profile, roles)
-            findings, trunc, next_seq = review.aggregate_review_findings(
-                slots,
-                profile,
-                start_seq=start_seq,
-                id_prefix=id_prefix,
-                max_k=max_k,
-                tree_sha=str(rev.get("tree_sha") or ""),
-                phase=phase,
-                round_num=int(rev.get("round") or 1),
-            )
-            slice_state[seq_key] = next_seq - 1
             rev["status"] = "COMPLETED"
             rev["partial_quorum"] = bool(partial_quorum)
-            rev["findings"] = findings
-            rev["truncated_count"] = trunc
             verify_rec = slice_state.get("verify") or {}
             verify_matches = bool(verify_rec.get("passed")) and verify_rec.get("tree_sha") == rev.get("tree_sha")
             if phase == "code":

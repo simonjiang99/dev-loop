@@ -529,6 +529,11 @@ def evaluate_payload(payload: dict[str, object]) -> tuple[str | None, dict[str, 
         "user_text": trim_user_text(latest_user, MAX_USER_TEXT_CHARS),
         "turn_hint": turn_hint,
     }
+    if signal == "repeated_tool_error":
+        repeated = [(cnt, sig) for sig, cnt in error_counts.items() if cnt >= 2]
+        if repeated:
+            repeated.sort(key=lambda pair: (-pair[0], pair[1]))
+            record["error_signature"] = repeated[0][1]
     return harness, record
 
 
@@ -781,12 +786,36 @@ def _read_jsonl_records(path: str | None) -> list[dict[str, object]]:
     return rows
 
 
+def _read_slice_decision_waivers(git_common_dir: str | None) -> list[dict[str, object]]:
+    """Read real approval/waiver records from `<git-common-dir>/dev-loop/v5/slices/*/decisions.jsonl`."""
+    if not git_common_dir:
+        return []
+    slices_dir = os.path.join(git_common_dir, "dev-loop", "v5", "slices")
+    if not os.path.isdir(slices_dir):
+        return []
+    out: list[dict[str, object]] = []
+    try:
+        entries = sorted(os.listdir(slices_dir))
+    except OSError:
+        return []
+    for name in entries:
+        dpath = os.path.join(slices_dir, name, "decisions.jsonl")
+        if not os.path.isfile(dpath):
+            continue
+        for rec in _read_jsonl_records(dpath):
+            kind = _clean_str(rec.get("kind")).lower()
+            if kind in ("review", "strict_blocker", "protect", "suppression", "budget") and _clean_str(rec.get("user_said")):
+                out.append(rec)
+    return out
+
+
 def _analyze_stats_jsonl(
     stats_path: str | None,
     repo_label: str,
     *,
     min_occurrences: int,
     slow_reviewer_s: float,
+    decision_waivers: list[dict[str, object]] | None = None,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     summary: dict[str, object] = {
         "total_rows": 0,
@@ -800,7 +829,8 @@ def _analyze_stats_jsonl(
     }
     proposals: list[dict[str, object]] = []
     rows = _read_jsonl_records(stats_path)
-    if not rows:
+    extra_waivers = list(decision_waivers or [])
+    if not rows and not extra_waivers:
         return summary, proposals
 
     fail_by_rev: dict[str, list[dict[str, object]]] = {}
@@ -808,6 +838,7 @@ def _analyze_stats_jsonl(
     noisy_by_rev: dict[str, int] = {}
     high_verify_slices: list[dict[str, object]] = []
     strict_waiver_slices: list[str] = []
+    seen_waiver_keys: set[tuple[str, str, str]] = set()
     strict_abort_slices: list[str] = []
     total_rows = 0
     slice_rows = 0
@@ -841,7 +872,10 @@ def _analyze_stats_jsonl(
             prof = _clean_str(row.get("profile")).lower()
             kind = _clean_str(row.get("kind")).lower()
             if prof == "strict" or kind in ("review", "strict_blocker") or bool(row.get("strict_waiver")):
-                strict_waiver_slices.append(_clean_str(row.get("slice_id")) or _clean_str(row.get("target")) or "waiver")
+                sid = _clean_str(row.get("slice_id")) or _clean_str(row.get("target")) or "waiver"
+                wkey = (sid, kind or "review", _clean_str(row.get("target")))
+                seen_waiver_keys.add(wkey)
+                strict_waiver_slices.append(sid)
             continue
 
         if rtype == "slice":
@@ -860,9 +894,22 @@ def _analyze_stats_jsonl(
                 or (isinstance(row.get("approvals"), list) and len(row["approvals"]) > 0)
             )
             if prof == "strict" and waived_flag:
+                seen_waiver_keys.add((sid, "slice", ""))
                 strict_waiver_slices.append(sid)
             if prof == "strict" and term == "ABORTED":
                 strict_abort_slices.append(sid)
+
+    for wrec in extra_waivers:
+        kind = _clean_str(wrec.get("kind")).lower()
+        if kind not in ("review", "strict_blocker"):
+            continue
+        sid = _clean_str(wrec.get("slice_id")) or _clean_str(wrec.get("target")) or "waiver"
+        target = _clean_str(wrec.get("target"))
+        wkey = (sid, kind, target)
+        if wkey in seen_waiver_keys or (sid, "slice", "") in seen_waiver_keys:
+            continue
+        seen_waiver_keys.add(wkey)
+        strict_waiver_slices.append(f"{sid}:{kind}:{target}" if target else sid)
 
     summary["total_rows"] = total_rows
     summary["slice_rows"] = slice_rows
@@ -905,7 +952,7 @@ def _analyze_stats_jsonl(
                 "count": len(durations),
                 "signature": sig,
                 "summary": f"Reviewer `{rev_key}` exceeded {slow_reviewer_s:.0f}s in {len(durations)} rounds (avg {avg_s}s).",
-                "action": f"Lower `secondary_timeout_s` / `idle_timeout_s` or demote `{rev_key}` in `roles.json`.",
+                "action": f"Adjust `primary_timeout_s` / `secondary_timeout_s` or demote `{rev_key}` in `roles.json`.",
                 "examples": [f"{round(d, 1)}s" for d in durations[:3]],
                 "repo": repo_label,
             })
@@ -1002,15 +1049,15 @@ def digest_lessons(
     )
     norm_repo = _normalize_repo_path(repo_root)
 
+    common_dir = _resolve_git_common_dir(norm_repo) if norm_repo else None
     resolved_stats: str | None = None
     if stats_path is not None:
         resolved_stats = os.path.abspath(os.path.expanduser(os.fspath(stats_path)))
-    elif norm_repo:
-        common = _resolve_git_common_dir(norm_repo)
-        if common:
-            cand_stats = os.path.join(common, "dev-loop", "stats.jsonl")
-            if os.path.isfile(cand_stats):
-                resolved_stats = cand_stats
+    elif common_dir:
+        cand_stats = os.path.join(common_dir, "dev-loop", "stats.jsonl")
+        if os.path.isfile(cand_stats):
+            resolved_stats = cand_stats
+    decision_waivers = _read_slice_decision_waivers(common_dir)
 
     clusters: list[dict[str, object]] = []
     exact_index: dict[tuple[str, str, str], int] = {}
@@ -1103,6 +1150,7 @@ def digest_lessons(
         norm_repo or "global",
         min_occurrences=threshold,
         slow_reviewer_s=slow_reviewer_s,
+        decision_waivers=decision_waivers,
     )
     proposals.extend(stats_proposals)
     proposals.sort(key=lambda p: (-int(p["count"]), str(p["kind"]), str(p["id"])))

@@ -40,6 +40,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import verify_report
+from devloop import store as _devloop_store
 
 EX_TEMPFAIL = 75
 DEFAULT_WARM_POOL_DIR = Path.home() / ".local" / "state" / "devloop" / "warm-pool"
@@ -55,32 +56,14 @@ VALID_STEP_ACTIONS = (
 )
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PNG_COLOR_BPP = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-_MAX_STDLIB_PIXEL_COUNT = 250_000
+_MAX_STDLIB_PIXEL_COUNT = 2_500_000
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(.*)$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-probe-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+_utc_now_iso = _devloop_store.utc_now_iso
+_atomic_write_json = _devloop_store.atomic_json
 
 
 def _as_float(value: Any) -> float | None:
@@ -1363,17 +1346,77 @@ def _terminate_proc(proc: subprocess.Popen[Any] | None) -> None:
             proc.kill()
 
 
+def _has_symlink_under(root: Path, rel_path: Path) -> bool:
+    cur = root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _resolve_spec_baseline_dir(
+    spec_baseline: Any,
+    *,
+    resolved_root: Path,
+    ev_root: Path,
+    repo_name: str,
+    journey: str,
+) -> tuple[Path | None, str | None]:
+    if not spec_baseline:
+        return ev_root / repo_name / "baselines" / journey, None
+    raw = str(spec_baseline).strip()
+    if not raw or "\0" in raw:
+        return None, f"invalid baseline_dir: {spec_baseline!r}"
+    cand = Path(raw).expanduser()
+    resolved = cand.resolve() if cand.is_absolute() else (resolved_root / cand).resolve()
+    allowed_roots = (resolved_root.resolve(), (ev_root / repo_name).resolve())
+    for allowed in allowed_roots:
+        try:
+            resolved.relative_to(allowed)
+            return resolved, None
+        except ValueError:
+            continue
+    return None, f"spec baseline_dir {raw!r} escapes repository and evidence roots (pass CLI --baseline-dir to override)"
+
+
 def _mirror_evidence_dir(src_dir: Path, dst_dir: Path) -> None:
-    if src_dir.resolve() == dst_dir.resolve():
+    src_resolved = src_dir.resolve()
+    dst_resolved = dst_dir.resolve()
+    if src_resolved == dst_resolved:
         return
+    if dst_dir.is_symlink():
+        raise OSError(f"refusing to mirror evidence into symlink {dst_dir}")
     dst_dir.mkdir(parents=True, exist_ok=True)
+
+    # Collect valid non-symlink source files first.
+    valid_rels: set[Path] = set()
     for item in src_dir.rglob("*"):
-        if not item.is_file():
+        if item.is_symlink() or not item.is_file():
             continue
         rel = item.relative_to(src_dir)
+        if _has_symlink_under(src_dir, rel):
+            continue
+        try:
+            item.resolve().relative_to(src_resolved)
+        except ValueError:
+            continue
+        valid_rels.add(rel)
+
+    # Remove stale files in dst_dir that are not in the new evidence set.
+    for existing in list(dst_dir.rglob("*")):
+        if existing.is_symlink() or existing.is_file():
+            rel = existing.relative_to(dst_dir)
+            if rel not in valid_rels:
+                existing.unlink()
+
+    # Copy non-report files atomically first, then report.json last so readers never see partial state.
+    ordered = sorted(valid_rels, key=lambda r: (r.as_posix() == "report.json", r.as_posix()))
+    for rel in ordered:
+        if _has_symlink_under(dst_dir, rel):
+            raise OSError(f"refusing to write through symlink under {dst_dir}: {rel}")
         target = dst_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(item, target)
+        _devloop_store.atomic_copy_file(src_dir / rel, target)
 
 
 def run_probe(
@@ -1413,7 +1456,19 @@ def run_probe(
     covers_dir = (ev_root / repo_name / f"covers-{covers_hash}" / journey) if covers_hash else None
     tree_dir.mkdir(parents=True, exist_ok=True)
 
-    base_dir_cfg = baseline_dir or (Path(str(spec["baseline_dir"])).expanduser().resolve() if spec.get("baseline_dir") else ev_root / repo_name / "baselines" / journey)
+    if baseline_dir is not None:
+        base_dir_cfg = baseline_dir.expanduser().resolve()
+    else:
+        resolved_base, base_err = _resolve_spec_baseline_dir(
+            spec.get("baseline_dir"),
+            resolved_root=resolved_root,
+            ev_root=ev_root,
+            repo_name=repo_name,
+            journey=journey,
+        )
+        if base_err or resolved_base is None:
+            return 1, {"ok": False, "exit_code": 1, "journey": journey, "repo": repo_name, "errors": [base_err or "invalid baseline_dir"]}
+        base_dir_cfg = resolved_base
     base_url = str(spec.get("base_url") or "")
     launched_proc: subprocess.Popen[Any] | None = None
     warm_pool_hit = False
@@ -1440,8 +1495,6 @@ def run_probe(
                     "ux_ideas": [],
                 }
                 _atomic_write_json(tree_dir / "report.json", report)
-                if covers_dir is not None:
-                    _mirror_evidence_dir(tree_dir, covers_dir)
                 return EX_TEMPFAIL, {
                     "ok": False,
                     "exit_code": EX_TEMPFAIL,
@@ -1488,9 +1541,20 @@ def run_probe(
                 continue
             cur_shot = tree_dir / shot_rel
             base_shot = base_dir_cfg / shot_rel
+            cur_rel_p = Path(shot_rel)
+            if _has_symlink_under(tree_dir, cur_rel_p) or _has_symlink_under(base_dir_cfg, cur_rel_p):
+                visual_items.append({
+                    "step_id": st_item.get("id"),
+                    "screenshot": shot_rel,
+                    "baseline": str(base_shot),
+                    "ok": False,
+                    "status": "symlink_rejected",
+                    "needs_vlm_review": True,
+                    "reason": "symlinked screenshot or baseline path rejected",
+                })
+                continue
             if update_baseline and cur_shot.is_file():
-                base_shot.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(cur_shot, base_shot)
+                _devloop_store.atomic_copy_file(cur_shot, base_shot)
             diff_res = compare_visual_baseline(cur_shot, base_shot, max_diff_ratio=max_diff)
             visual_items.append({
                 "step_id": st_item.get("id"),
@@ -1529,8 +1593,6 @@ def run_probe(
             },
         }
         _atomic_write_json(tree_dir / "report.json", report)
-        if covers_dir is not None:
-            _mirror_evidence_dir(tree_dir, covers_dir)
 
         check_rc, check_out = verify_report.check_report(
             str(resolved_root),
@@ -1539,6 +1601,10 @@ def run_probe(
             tree_arg=tree_sha,
             require_steps=len(spec["steps"]),
         )
+        # Only mirror evidence into `covers-<hash>` on passing runs so transient EX_TEMPFAIL
+        # or failed probes never poison a valid cached covers-hash report.
+        if check_rc == 0 and covers_dir is not None:
+            _mirror_evidence_dir(tree_dir, covers_dir)
         out: dict[str, Any] = {
             "ok": check_rc == 0,
             "exit_code": check_rc,

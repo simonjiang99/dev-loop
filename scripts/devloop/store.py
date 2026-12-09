@@ -28,31 +28,28 @@ SNAP_EXCLUDE_PATHS = (
 
 DEFAULT_COVERS_EXTRA_GLOBS = (
     ".devloop/manifest.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-    "pyproject.toml",
-    "poetry.lock",
-    "uv.lock",
-    "Pipfile.lock",
-    "requirements*.txt",
-    "go.mod",
-    "go.sum",
-    "Cargo.toml",
-    "Cargo.lock",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/pyproject.toml",
+    "**/poetry.lock",
+    "**/uv.lock",
+    "**/Pipfile.lock",
+    "**/requirements*.txt",
+    "**/requirements*.lock",
+    "**/go.mod",
+    "**/go.sum",
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/Gemfile.lock",
+    "**/composer.lock",
+    "**/Package.resolved",
+    "**/flake.lock",
 )
 
 _SAFE_CACHE_KEY_RX = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_BOUNDARY_MODES = frozenset({"read_only_live", "sandbox_live", "container_smoke"})
-_BOUNDARY_UNAVAIL_MODES = frozenset({"warn_unverified", "fail"})
-_BOUNDARY_KEYS = frozenset({
-    "name", "cmd", "covers", "mode", "vcr_fixture", "max_staleness_hours",
-    "on_env_unavailable", "timeout_s", "depends_on", "reads_only",
-})
-_GATE_V6_KEYS = frozenset({"covers", "depends_on", "reads_only", "timeout_s"})
-_VERIFY_V6_KEYS = frozenset({"depends_on", "reads_only", "timeout_s"})
 
 
 class StoreError(RuntimeError):
@@ -190,6 +187,24 @@ def atomic_write(path: Path, text: str) -> None:
 
 def atomic_json(path: Path, data: dict[str, Any]) -> None:
     atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy `src` to `dst` using temp file + fsync + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as dst_fh, open(src, "rb") as src_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _pid_alive(pid: int) -> bool:
@@ -477,13 +492,18 @@ def compute_covers_hash(
     *,
     tree_blobs: dict[str, tuple[str, str]] | None = None,
 ) -> str:
-    """Hash sorted `(path, mode, blob_sha)` from `git ls-tree` for files matching `covers` plus lockfile/extra globs."""
+    """Hash covers spec + sorted `(path, mode, blob_sha)` from `git ls-tree` for files matching `covers` plus lockfile/extra globs."""
     blobs = tree_blobs if tree_blobs is not None else list_tree_blobs(repo, candidate_tree)
-    covers_globs = [policy.norm_path(c) for c in covers if str(c).strip()]
-    extra_globs = [policy.norm_path(p) for p in extra_paths if str(p).strip()]
+    covers_globs = sorted({policy.norm_path(c) for c in covers if str(c).strip()})
+    extra_globs = sorted({policy.norm_path(p) for p in extra_paths if str(p).strip()})
     all_globs = list(dict.fromkeys([*covers_globs, *DEFAULT_COVERS_EXTRA_GLOBS, *extra_globs]))
     matched = policy.match_globs(blobs.keys(), all_globs)
     h = hashlib.sha256()
+    h.update(b"covers-v1\0")
+    for cg in covers_globs:
+        h.update(cg.encode("utf-8"))
+        h.update(b"\0")
+    h.update(b"\n")
     for rel in matched:
         mode, obj_sha = blobs[rel]
         h.update(rel.encode("utf-8"))
@@ -495,207 +515,20 @@ def compute_covers_hash(
     return h.hexdigest()
 
 
-def _validate_optional_depends_reads_timeout(
-    entry: dict[str, Any],
-    label: str,
-    errs: list[str],
-) -> tuple[list[str], bool, int | None]:
-    deps_raw = entry.get("depends_on", [])
-    deps: list[str] = []
-    if not (isinstance(deps_raw, list) and all(isinstance(d, str) and d.strip() for d in deps_raw)):
-        errs.append(f"{label}: depends_on must be a list of non-empty strings")
-    else:
-        deps = list(dict.fromkeys(d.strip() for d in deps_raw))
-    reads_only = entry.get("reads_only", True)
-    if not isinstance(reads_only, bool):
-        errs.append(f"{label}: reads_only must be a boolean")
-        reads_only = True
-    timeout_raw = entry.get("timeout_s")
-    timeout_s: int | None = None
-    if timeout_raw is not None:
-        if isinstance(timeout_raw, int) and not isinstance(timeout_raw, bool) and timeout_raw > 0:
-            timeout_s = timeout_raw
-        else:
-            errs.append(f"{label}: timeout_s must be a positive integer")
-    return deps, reads_only, timeout_s
-
-
-def _validate_manifest_compat(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
-    """Delegate to `policy.validate_manifest`, preserving v6 manifest fields even before policy.py merges v6."""
-    if "boundaries" in getattr(policy, "MANIFEST_KEYS", set()):
-        return policy.validate_manifest(obj)
-    if obj is None:
-        norm, errs = policy.validate_manifest(None)
-        if norm is not None:
-            norm.setdefault("boundaries", [])
-        return norm, errs
-    if not isinstance(obj, dict):
-        return None, ["manifest must be a JSON object"]
-
-    v5_obj = dict(obj)
-    boundaries_raw = v5_obj.pop("boundaries", [])
-    raw_gates = v5_obj.get("gate")
-    if isinstance(raw_gates, list):
-        v5_obj["gate"] = [
-            {k: v for k, v in g.items() if k not in _GATE_V6_KEYS} if isinstance(g, dict) else g
-            for g in raw_gates
-        ]
-    raw_verify = v5_obj.get("verify")
-    if isinstance(raw_verify, list):
-        v5_obj["verify"] = [
-            {k: v for k, v in v.items() if k not in _VERIFY_V6_KEYS} if isinstance(v, dict) else v
-            for v in raw_verify
-        ]
-
-    norm, base_errs = policy.validate_manifest(v5_obj)
-    v6_errs: list[str] = []
-    used_names: set[str] = set()
-    if norm is not None:
-        for g in norm.get("gate") or []:
-            used_names.add(g["name"])
-        for v in norm.get("verify") or []:
-            used_names.add(v["name"])
-
-    gate_extras: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_gates, list):
-        for g in raw_gates:
-            if not isinstance(g, dict) or not isinstance(g.get("name"), str) or not g["name"].strip():
-                continue
-            gname = g["name"].strip()
-            extra_gk = sorted(set(g) - {"name", "cmd"} - _GATE_V6_KEYS)
-            if extra_gk:
-                v6_errs.append(f"gate entry {gname!r} has unknown keys {extra_gk}")
-            gcovers: list[str] = []
-            if "covers" in g:
-                raw_cov = g.get("covers")
-                if not (isinstance(raw_cov, list) and all(isinstance(c, str) and c.strip() for c in raw_cov)):
-                    v6_errs.append(f"gate entry {gname!r} covers must be a list of non-empty globs")
-                else:
-                    for c in raw_cov:
-                        cg = policy.norm_path(c)
-                        if ce := policy.validate_scope_glob(cg):
-                            v6_errs.append(f"gate covers: {ce}")
-                        elif cg not in gcovers:
-                            gcovers.append(cg)
-            deps, reads_only, timeout_s = _validate_optional_depends_reads_timeout(g, f"gate {gname!r}", v6_errs)
-            ext: dict[str, Any] = {}
-            if gcovers:
-                ext["covers"] = gcovers
-            if deps:
-                ext["depends_on"] = deps
-            if reads_only is False:
-                ext["reads_only"] = False
-            if timeout_s is not None:
-                ext["timeout_s"] = timeout_s
-            gate_extras[gname] = ext
-
-    verify_extras: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_verify, list):
-        for v in raw_verify:
-            if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not v["name"].strip():
-                continue
-            vname = v["name"].strip()
-            deps, reads_only, timeout_s = _validate_optional_depends_reads_timeout(v, f"verify {vname!r}", v6_errs)
-            ext = {}
-            if deps:
-                ext["depends_on"] = deps
-            if reads_only is False:
-                ext["reads_only"] = False
-            if timeout_s is not None:
-                ext["timeout_s"] = timeout_s
-            verify_extras[vname] = ext
-
-    boundaries_out: list[dict[str, Any]] = []
-    if not isinstance(boundaries_raw, list):
-        v6_errs.append("boundaries must be a list")
-    else:
-        for b in boundaries_raw:
-            if not isinstance(b, dict):
-                v6_errs.append(f"boundary entry must be an object: {b!r}")
-                continue
-            if extra_bk := sorted(set(b) - _BOUNDARY_KEYS):
-                v6_errs.append(f"boundary entry has unknown keys {extra_bk}: {b!r}")
-            bname = b.get("name").strip() if isinstance(b.get("name"), str) else ""
-            bcmd = b.get("cmd").strip() if isinstance(b.get("cmd"), str) else ""
-            if not bname or not bcmd:
-                v6_errs.append(f"boundary entry needs non-empty string name and cmd: {b!r}")
-            elif bname in used_names:
-                v6_errs.append(f"duplicate gate/verify/boundary name {bname!r}")
-            else:
-                used_names.add(bname)
-            bcovers_raw = b.get("covers")
-            bcovers: list[str] = []
-            if not (isinstance(bcovers_raw, list) and bcovers_raw and all(isinstance(c, str) and c.strip() for c in bcovers_raw)):
-                v6_errs.append(f"boundary entry {bname or '<unnamed>'!r} needs a non-empty list of covers globs")
-            else:
-                for c in bcovers_raw:
-                    cg = policy.norm_path(c)
-                    if ce := policy.validate_scope_glob(cg):
-                        v6_errs.append(f"boundary covers: {ce}")
-                    elif cg not in bcovers:
-                        bcovers.append(cg)
-            mode = str(b.get("mode") or "read_only_live").strip()
-            if mode not in _BOUNDARY_MODES:
-                v6_errs.append(f"boundary {bname!r}: invalid mode {mode!r}")
-            on_unavail = str(b.get("on_env_unavailable") or "warn_unverified").strip()
-            if on_unavail not in _BOUNDARY_UNAVAIL_MODES:
-                v6_errs.append(f"boundary {bname!r}: invalid on_env_unavailable {on_unavail!r}")
-            vcr_fixture = b.get("vcr_fixture")
-            if vcr_fixture is not None:
-                if not isinstance(vcr_fixture, str) or not vcr_fixture.strip() or vcr_fixture.startswith("/") or ".." in vcr_fixture.split("/"):
-                    v6_errs.append(f"boundary {bname!r}: vcr_fixture must be a repo-relative path")
-                else:
-                    vcr_fixture = policy.norm_path(vcr_fixture)
-            max_stale = b.get("max_staleness_hours")
-            if max_stale is not None:
-                if not isinstance(max_stale, (int, float)) or isinstance(max_stale, bool) or float(max_stale) <= 0:
-                    v6_errs.append(f"boundary {bname!r}: max_staleness_hours must be positive")
-            deps, reads_only, timeout_s = _validate_optional_depends_reads_timeout(b, f"boundary {bname!r}", v6_errs)
-            if bname and bcmd and bcovers:
-                row: dict[str, Any] = {
-                    "name": bname,
-                    "cmd": bcmd,
-                    "covers": bcovers,
-                    "mode": mode,
-                    "on_env_unavailable": on_unavail,
-                }
-                if vcr_fixture:
-                    row["vcr_fixture"] = vcr_fixture
-                if max_stale is not None:
-                    row["max_staleness_hours"] = max_stale
-                if deps:
-                    row["depends_on"] = deps
-                if reads_only is False:
-                    row["reads_only"] = False
-                if timeout_s is not None:
-                    row["timeout_s"] = timeout_s
-                boundaries_out.append(row)
-
-    all_errs = list(base_errs) + v6_errs
-    if norm is None or all_errs:
-        return None, all_errs
-    for g in norm.get("gate") or []:
-        g.update(gate_extras.get(g["name"], {}))
-    for v in norm.get("verify") or []:
-        v.update(verify_extras.get(v["name"], {}))
-    norm["boundaries"] = boundaries_out
-    return norm, []
-
-
 def parse_manifest_text(raw: str) -> tuple[dict[str, Any] | None, list[str]]:
-    """Parse and validate manifest JSON text (supporting v6 manifest fields cleanly)."""
+    """Parse and validate manifest JSON text via `policy.validate_manifest`."""
     try:
         obj = json.loads(raw)
     except json.JSONDecodeError as exc:
         return None, [f"invalid JSON ({exc})"]
-    return _validate_manifest_compat(obj)
+    return policy.validate_manifest(obj)
 
 
 def read_base_manifest(repo: Path, base_sha: str) -> tuple[dict[str, Any], str]:
     """Read and validate `.devloop/manifest.json` strictly from `base_sha`."""
     raw = read_git_blob(repo, base_sha, ".devloop/manifest.json")
     if raw is None:
-        norm, _ = _validate_manifest_compat(None)
+        norm, _ = policy.validate_manifest(None)
         assert norm is not None
         digest = hashlib.sha256(b"__no_manifest__").hexdigest()[:16]
         return norm, digest

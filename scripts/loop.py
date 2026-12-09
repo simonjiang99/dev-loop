@@ -170,112 +170,121 @@ def cmd_start(repo: Path, args: argparse.Namespace) -> int:
 
     def _rollback_isolated() -> None:
         if wt_info is not None and wt_mod is not None:
-            wt_mod.cleanup_worktree(repo, target_repo, delete_branch=True)
+            wt_mod.cleanup_worktree(repo, target_repo, delete_branch=True, force=True)
 
-    with store.WorktreeLock(target_repo):
-        existing = store.load_slice_state(target_repo)
-        if existing and existing.get("phase") not in ("DONE", "ABORTED"):
-            return _emit(
-                {
-                    "status": "HALT",
-                    "reason": "SLICE_ALREADY_ACTIVE",
-                    "slice_id": existing.get("slice_id"),
-                    "phase": existing.get("phase"),
-                    "hint": "Finish or abort the active slice via `finish` or `finish --abort` before starting a new one (or pass `--isolate`).",
-                },
-                rc=20,
-            )
-        branch = store.current_branch(target_repo)
-        if branch in ("main", "master") and os.environ.get("DEV_LOOP_ALLOW_MAIN") != "1":
-            return _emit(
-                {
-                    "status": "HALT",
-                    "reason": "MAIN_BRANCH_FORBIDDEN",
-                    "branch": branch,
-                    "hint": "Switch to a feature branch, or pass `--isolate` to provision an APFS CoW worktree.",
-                },
-                rc=20,
-            )
+    halt_payload: dict[str, Any] | None = None
+    rollback_needed = False
+    try:
+        with store.WorktreeLock(target_repo):
+            existing = store.load_slice_state(target_repo)
+            if existing and existing.get("phase") not in ("DONE", "ABORTED"):
+                return _emit(
+                    {
+                        "status": "HALT",
+                        "reason": "SLICE_ALREADY_ACTIVE",
+                        "slice_id": existing.get("slice_id"),
+                        "phase": existing.get("phase"),
+                        "hint": "Finish or abort the active slice via `finish` or `finish --abort` before starting a new one (or pass `--isolate`).",
+                    },
+                    rc=20,
+                )
+            branch = store.current_branch(target_repo)
+            if branch in ("main", "master") and os.environ.get("DEV_LOOP_ALLOW_MAIN") != "1":
+                return _emit(
+                    {
+                        "status": "HALT",
+                        "reason": "MAIN_BRANCH_FORBIDDEN",
+                        "branch": branch,
+                        "hint": "Switch to a feature branch, or pass `--isolate` to provision an APFS CoW worktree.",
+                    },
+                    rc=20,
+                )
 
-        base_sha = store.git_out(target_repo, "rev-parse", "HEAD")
-        base_manifest, _ = store.read_base_manifest(target_repo, base_sha)
+            base_sha = store.git_out(target_repo, "rev-parse", "HEAD")
+            base_manifest, _ = store.read_base_manifest(target_repo, base_sha)
 
-        probe_state = {"effective_profile": eff_profile, "contract": {"acceptance": acc_items}}
-        if acc_floor_err := st.check_acceptance_floor(probe_state, has_base_gates=bool(base_manifest.get("gate"))):
-            _rollback_isolated()
-            return _emit({"status": "HALT", "reason": "ACCEPTANCE_REQUIRED_FOR_PROFILE", "error": acc_floor_err}, rc=20)
+            probe_state = {"effective_profile": eff_profile, "contract": {"acceptance": acc_items}}
+            if acc_floor_err := st.check_acceptance_floor(probe_state, has_base_gates=bool(base_manifest.get("gate"))):
+                rollback_needed = True
+                halt_payload = {"status": "HALT", "reason": "ACCEPTANCE_REQUIRED_FOR_PROFILE", "error": acc_floor_err}
+            else:
+                ts = store.utc_now_iso()
+                slice_id = _make_slice_id(branch, contract["goal"], ts)
 
-        ts = store.utc_now_iso()
-        slice_id = _make_slice_id(branch, contract["goal"], ts)
+                red_items = [a for a in acc_items if a["kind"] == "red"]
+                red_baseline: list[dict[str, Any]] = []
+                red_fp = ""
+                if red_items:
+                    _, cand_tree = store.compute_candidate_tree(target_repo)
+                    entries = store.diff_name_status(target_repo, base_sha, cand_tree)
+                    test_files, _ = verify_mod.compute_red_test_overlay(target_repo, cand_tree, entries)
+                    if test_files:
+                        red_ok, red_results, red_fp = verify_mod.run_red_baseline_check(target_repo, base_sha, red_items, cand_tree)
+                        if not red_ok:
+                            rollback_needed = True
+                            halt_payload = {
+                                "status": "HALT",
+                                "reason": "ACCEPTANCE_NOT_RED_AT_BASE",
+                                "red_baseline": red_results,
+                            }
+                        else:
+                            red_baseline = red_results
 
-        red_items = [a for a in acc_items if a["kind"] == "red"]
-        red_baseline: list[dict[str, Any]] = []
-        red_fp = ""
-        if red_items:
-            _, cand_tree = store.compute_candidate_tree(target_repo)
-            entries = store.diff_name_status(target_repo, base_sha, cand_tree)
-            test_files, _ = verify_mod.compute_red_test_overlay(target_repo, cand_tree, entries)
-            if test_files:
-                red_ok, red_results, red_fp = verify_mod.run_red_baseline_check(target_repo, base_sha, red_items, cand_tree)
-                if not red_ok:
-                    _rollback_isolated()
-                    return _emit(
-                        {
-                            "status": "HALT",
-                            "reason": "ACCEPTANCE_NOT_RED_AT_BASE",
-                            "red_baseline": red_results,
-                        },
-                        rc=20,
+                if halt_payload is None:
+                    slice_state = st.new_slice_state(
+                        slice_id=slice_id,
+                        branch=branch,
+                        base_sha=base_sha,
+                        goal=contract["goal"],
+                        mechanism=contract["mechanism"],
+                        non_goals=contract["non_goals"],
+                        acceptance=acc_items,
+                        requested_profile=req_profile,
+                        effective_profile=eff_profile,
+                        user_requested_strict=bool(args.user_requested_strict),
+                        author_family=author_family,
+                        created_at=ts,
+                        profile_notes=prof_notes,
+                        red_baseline=red_baseline,
+                        red_baseline_fingerprint=red_fp,
                     )
-                red_baseline = red_results
+                    store.save_slice_state(target_repo, slice_state)
+                    budget = store.update_branch_budget(target_repo, branch, slices_started=1)
+                    v4_leftovers = store.detect_v4_state(target_repo)
+                    out: dict[str, Any] = {
+                        "status": "OK",
+                        "slice_id": slice_id,
+                        "branch": branch,
+                        "base_sha": base_sha,
+                        "author_family": author_family,
+                        "effective_profile": eff_profile,
+                        "profile_notes": prof_notes,
+                        "contract": slice_state["contract"],
+                        "branch_budget": budget,
+                        "next": st.next_step(
+                            slice_state,
+                            cli_cmd=cli,
+                            allow_primary_only_on_secondary_failure=degrade,
+                        ),
+                    }
+                    if wt_info is not None:
+                        out["worktree"] = str(target_repo)
+                        out["isolated_worktree"] = wt_info
+                    if v4_leftovers:
+                        out["v4_state_notice"] = (
+                            "Legacy v4 state detected (ignored by v5/v6). Archive or remove after migration: "
+                            + ", ".join(v4_leftovers)
+                        )
+                    if not roles.get("families"):
+                        out["roles_notice"] = "roles.json not found or empty; review commands will require roles.json."
+                    return _emit(out, rc=0)
+    except Exception:
+        _rollback_isolated()
+        raise
 
-        slice_state = st.new_slice_state(
-            slice_id=slice_id,
-            branch=branch,
-            base_sha=base_sha,
-            goal=contract["goal"],
-            mechanism=contract["mechanism"],
-            non_goals=contract["non_goals"],
-            acceptance=acc_items,
-            requested_profile=req_profile,
-            effective_profile=eff_profile,
-            user_requested_strict=bool(args.user_requested_strict),
-            author_family=author_family,
-            created_at=ts,
-            profile_notes=prof_notes,
-            red_baseline=red_baseline,
-            red_baseline_fingerprint=red_fp,
-        )
-        store.save_slice_state(target_repo, slice_state)
-        budget = store.update_branch_budget(target_repo, branch, slices_started=1)
-        v4_leftovers = store.detect_v4_state(target_repo)
-        out: dict[str, Any] = {
-            "status": "OK",
-            "slice_id": slice_id,
-            "branch": branch,
-            "base_sha": base_sha,
-            "author_family": author_family,
-            "effective_profile": eff_profile,
-            "profile_notes": prof_notes,
-            "contract": slice_state["contract"],
-            "branch_budget": budget,
-            "next": st.next_step(
-                slice_state,
-                cli_cmd=cli,
-                allow_primary_only_on_secondary_failure=degrade,
-            ),
-        }
-        if wt_info is not None:
-            out["worktree"] = str(target_repo)
-            out["isolated_worktree"] = wt_info
-        if v4_leftovers:
-            out["v4_state_notice"] = (
-                "Legacy v4 state detected (ignored by v5/v6). Archive or remove after migration: "
-                + ", ".join(v4_leftovers)
-            )
-        if not roles.get("families"):
-            out["roles_notice"] = "roles.json not found or empty; review commands will require roles.json."
-        return _emit(out, rc=0)
+    if rollback_needed:
+        _rollback_isolated()
+    return _emit(halt_payload or {"status": "HALT", "reason": "START_FAILED"}, rc=20)
 
 
 def cmd_status(repo: Path, args: argparse.Namespace) -> int:

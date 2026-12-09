@@ -137,11 +137,12 @@ def compute_effective_profile(
     manifest_protect: Iterable[str],
     sensitive_globs: Iterable[str],
     extra_config_globs: Iterable[str] = (),
+    manifest_monotonic_auto_approved: bool = False,
 ) -> tuple[str, list[str]]:
     """Compute mechanical effective profile from actual diff status entries [(code, path)].
 
     Rules:
-    - Any touch of manifest.protect, .devloop/manifest.json, or sensitive_globs -> strict (L2).
+    - Any touch of manifest.protect, .devloop/manifest.json (unless monotonic auto-approved), or sensitive_globs -> strict (L2).
     - Explicit user_requested_strict -> strict (L2).
     - spike (plan/doc/research) eligibility: diff ONLY touches doc/plan/diagram files (no code,
       tests, or harness configs). Otherwise auto-elevate to standard (L1).
@@ -154,6 +155,8 @@ def compute_effective_profile(
     reasons: list[str] = []
 
     protect_hits = policy.check_protect_hits(changed_files, manifest_protect)
+    if manifest_monotonic_auto_approved:
+        protect_hits = [p for p in protect_hits if p != ".devloop/manifest.json"]
     sens_hits = policy.match_globs(changed_files, sensitive_globs)
     if user_requested_strict:
         reasons.append("user_requested_strict")
@@ -440,8 +443,9 @@ def _code_review_gap(
 
     if rev_status != "COMPLETED":
         if eff == "strict" and waived and rev_status in ("PAUSED_QUOTA", "FAILED", "INSUFFICIENT"):
-            return None, {}
-        if not (rev_status == "INSUFFICIENT" and degraded_ok):
+            if rev_status != "INSUFFICIENT":
+                return None, {}
+        elif not (rev_status == "INSUFFICIENT" and degraded_ok):
             return "REVIEW_REQUIRED", {
                 "review_status": rev_status,
                 "hint": "Run `loop.py review` before finishing.",
@@ -464,7 +468,8 @@ def _code_review_gap(
             "hint": f"Profile `{eff}` requires {needed} successful reviewer(s) (got {len(ok_fams)}).",
         }
 
-    if eff == "strict" and strict_delta_required and not rev.get("delta_used") and not waived:
+    delta_waived = has_approval(state, "review", "strict_delta_review_required") or has_approval(state, "review", "all")
+    if eff == "strict" and strict_delta_required and not rev.get("delta_used") and not delta_waived:
         return "STRICT_DELTA_REVIEW_REQUIRED", {
             "reviewed_tree": rev.get("tree_sha"),
             "hint": "Post-review edits on strict (L2) hit sensitive/protected paths or churn threshold; run 1 delta `loop.py review`.",

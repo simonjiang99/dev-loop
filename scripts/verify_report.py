@@ -24,30 +24,14 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from devloop.store import SNAP_EXCLUDE_PATHS
+from devloop import store as _devloop_store
+from devloop.store import DEFAULT_COVERS_EXTRA_GLOBS as LOCKFILE_GLOBS, SNAP_EXCLUDE_PATHS
 
 EX_TEMPFAIL = 75
 DEFAULT_EVIDENCE_ROOT = Path.home() / ".local" / "state" / "devloop" / "evidence"
 VALID_TIERS = ("A", "B")
 VALID_DRIVERS = ("ego-browser", "orca-browser", "playwright", "curl", "http", "canvas", "wechatide", "agent-desktop")
 REQUIRED_HEADINGS = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup", "Gotchas", "Ideas")
-LOCKFILE_GLOBS = (
-    "**/package-lock.json",
-    "**/pnpm-lock.yaml",
-    "**/yarn.lock",
-    "**/bun.lock",
-    "**/bun.lockb",
-    "**/poetry.lock",
-    "**/uv.lock",
-    "**/Pipfile.lock",
-    "**/requirements.lock",
-    "**/Cargo.lock",
-    "**/go.sum",
-    "**/Gemfile.lock",
-    "**/composer.lock",
-    "**/Package.resolved",
-    "**/flake.lock",
-)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _H2_RE = re.compile(r"^##\s+(.+?)\s*#*\s*$")
@@ -153,7 +137,7 @@ def compute_covers_hash(
     *,
     tree_sha: str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Compute Merkle hash over candidate-tree blobs matching `covers` globs plus present lockfiles."""
+    """Compute unified Merkle covers hash via `devloop.store.compute_covers_hash`."""
     norm_covers = _normalize_covers(covers)
     if not norm_covers:
         return None, "covers globs must be non-empty"
@@ -162,31 +146,9 @@ def compute_covers_hash(
         target_tree, terr = compute_worktree_tree(repo_root)
         if terr or not target_tree:
             return None, terr or "failed to compute git tree SHA"
-    res = _git_run(repo_root, ["ls-tree", "-r", "-z", target_tree])
-    if res.returncode != 0:
-        return None, f"git ls-tree failed: {res.stderr.strip()}"
-    entries: dict[str, tuple[str, str]] = {}
-    for item in res.stdout.split("\0"):
-        if not item or "\t" not in item:
-            continue
-        meta_part, rel_path = item.split("\t", 1)
-        parts = meta_part.split(" ", 2)
-        if len(parts) != 3:
-            continue
-        mode, _, obj_sha = parts
-        entries[rel_path.replace("\\", "/")] = (mode, obj_sha)
-    all_paths = sorted(entries)
-    matched = sorted(set(match_globs(all_paths, norm_covers)) | set(match_globs(all_paths, LOCKFILE_GLOBS)))
-    digest = hashlib.sha256()
-    digest.update(b"covers-v1\0")
-    for glob_pat in norm_covers:
-        digest.update(glob_pat.encode("utf-8"))
-        digest.update(b"\0")
-    digest.update(b"\n")
-    for rel_path in matched:
-        mode, obj_sha = entries[rel_path]
-        digest.update(f"{mode} {obj_sha} {rel_path}\n".encode("utf-8"))
-    return digest.hexdigest()[:24], None
+    if not _is_git_tree_object(repo_root, target_tree):
+        return None, f"git ls-tree failed: invalid tree {target_tree!r}"
+    return _devloop_store.compute_covers_hash(repo_root, target_tree, norm_covers), None
 
 
 def resolve_evidence_root(cli_root: str | None) -> Path:

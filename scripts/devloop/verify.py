@@ -1,8 +1,8 @@
 """IO layer for v6 deterministic verification ("thermometer"):
-- Stage A ~50ms static pre-check (`run_static_precheck`, monotonic manifest auto-approval)
-- Stage B concurrent topological DAG execution (`depends_on`, `reads_only`, `ThreadPoolExecutor`)
+- Stage A ~50ms static pre-check (`run_static_precheck`, monotonic manifest auto-approval, examiner persistence)
+- Stage B concurrent topological DAG execution (`depends_on`, `reads_only`, gate-before-verify ordering, `ThreadPoolExecutor`)
 - Command canonicalization & deduplication
-- Merkle subtree incremental check cache (`covers` + lockfile blob hashing)
+- Merkle subtree incremental check cache (`covers` + upstream `depends_on` hashes + atomic locked artifact restore)
 - Tier 3 `boundaries` execution with `EX_TEMPFAIL` (75) graceful degradation
 - Language-agnostic red/pass/show acceptance & post-verify tree mutation guard
 """
@@ -29,12 +29,6 @@ EX_TEMPFAIL = 75
 _VERIFY_MAX_WORKERS_CAP = 4
 _DEP_SYMLINK_DIRS = ("node_modules", ".venv", "venv")
 _SCAN_EXTS = policy.PY_EXT | policy.JS_EXT | policy.AUDIT_EXT
-_SPIKE_DOC_EXTS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
-_CLEAN_PREFIX_RX = re.compile(
-    r"(?:^|(?<=&&\s))rm\s+-[rRfF]+\s+"
-    r"(?:dist|build|out|\.next|\.nuxt|coverage|\.cache|\.vite|target)"
-    r"(?:\s+(?:dist|build|out|\.next|\.nuxt|coverage|\.cache|\.vite|target))*\s*&&\s*"
-)
 
 
 def _max_verify_workers() -> int:
@@ -43,229 +37,6 @@ def _max_verify_workers() -> int:
 
 def _is_serial_mode() -> bool:
     return os.environ.get("DEV_LOOP_VERIFY_SERIAL", "").strip() == "1"
-
-
-# ---------------------------------------------------------------------------
-# Cross-module pure helper adapters (use policy.py v6 helpers when present,
-# clean stdlib fallbacks when running standalone before branch merge).
-# ---------------------------------------------------------------------------
-
-def _norm_globs(items: Iterable[str] | None) -> set[str]:
-    return {policy.norm_path(x) for x in (items or ()) if str(x).strip()}
-
-
-def _is_monotonic_manifest_change(
-    base_manifest: dict[str, Any],
-    cand_manifest: dict[str, Any],
-) -> tuple[bool, list[str]]:
-    fn = getattr(policy, "is_monotonic_manifest_change", None)
-    if callable(fn):
-        return fn(base_manifest, cand_manifest)
-
-    reasons: list[str] = []
-    cand_gates = {str(g.get("name") or "").strip(): g for g in (cand_manifest.get("gate") or []) if isinstance(g, dict)}
-    for bg in base_manifest.get("gate") or []:
-        name = str(bg.get("name") or "").strip()
-        cg = cand_gates.get(name)
-        if cg is None or str(cg.get("cmd") or "").strip() != str(bg.get("cmd") or "").strip():
-            reasons.append(f"gate_removed_or_changed:{name}")
-            continue
-        b_cov = _norm_globs(bg.get("covers"))
-        c_cov = _norm_globs(cg.get("covers"))
-        if not b_cov and c_cov:
-            reasons.append(f"gate_covers_narrowed:{name}")
-        elif b_cov and c_cov and not (b_cov <= c_cov):
-            reasons.append(f"gate_covers_narrowed:{name}")
-
-    cand_verify = {str(v.get("name") or "").strip(): v for v in (cand_manifest.get("verify") or []) if isinstance(v, dict)}
-    for bv in base_manifest.get("verify") or []:
-        name = str(bv.get("name") or "").strip()
-        cv = cand_verify.get(name)
-        if cv is None or str(cv.get("cmd") or "").strip() != str(bv.get("cmd") or "").strip():
-            reasons.append(f"verify_removed_or_changed:{name}")
-            continue
-        if not (_norm_globs(bv.get("covers")) <= _norm_globs(cv.get("covers"))):
-            reasons.append(f"verify_covers_narrowed:{name}")
-        if not (set(bv.get("artifacts") or []) <= set(cv.get("artifacts") or [])):
-            reasons.append(f"verify_artifacts_removed:{name}")
-
-    base_protect = _norm_globs(base_manifest.get("protect"))
-    cand_protect = _norm_globs(cand_manifest.get("protect"))
-    if missing_prot := sorted(base_protect - cand_protect):
-        reasons.append(f"protect_removed:{','.join(missing_prot)}")
-
-    cand_bounds = {str(b.get("name") or "").strip(): b for b in (cand_manifest.get("boundaries") or []) if isinstance(b, dict)}
-    for bb in base_manifest.get("boundaries") or []:
-        name = str(bb.get("name") or "").strip()
-        cb = cand_bounds.get(name)
-        if cb is None or str(cb.get("cmd") or "").strip() != str(bb.get("cmd") or "").strip():
-            reasons.append(f"boundary_removed_or_changed:{name}")
-            continue
-        if not (_norm_globs(bb.get("covers")) <= _norm_globs(cb.get("covers"))):
-            reasons.append(f"boundary_covers_narrowed:{name}")
-        if bb.get("on_env_unavailable") == "fail" and cb.get("on_env_unavailable", "warn_unverified") != "fail":
-            reasons.append(f"boundary_weakened:{name}")
-
-    base_allow_pairs = {
-        (str(a.get("rule") or ""), policy.norm_path(p))
-        for a in ((base_manifest.get("suppressions") or {}).get("allow") or [])
-        if isinstance(a, dict)
-        for p in (a.get("paths") or [])
-    }
-    for a in ((cand_manifest.get("suppressions") or {}).get("allow") or []):
-        if not isinstance(a, dict):
-            continue
-        rule = str(a.get("rule") or "")
-        for p in (a.get("paths") or []):
-            pair = (rule, policy.norm_path(p))
-            if pair not in base_allow_pairs:
-                reasons.append(f"suppression_allow_expanded:{pair[0]}:{pair[1]}")
-
-    if cand_manifest.get("pytest") != base_manifest.get("pytest"):
-        reasons.append("pytest_runner_changed")
-
-    base_ex = _norm_globs(base_manifest.get("examiner_configs"))
-    cand_ex = _norm_globs(cand_manifest.get("examiner_configs"))
-    if missing_ex := sorted(base_ex - cand_ex):
-        reasons.append(f"examiner_configs_removed:{','.join(missing_ex)}")
-
-    return len(reasons) == 0, reasons
-
-
-def _canonicalize_cmd(cmd: str) -> str:
-    fn = getattr(policy, "canonicalize_cmd", None)
-    if callable(fn):
-        return str(fn(cmd))
-    s = re.sub(r"\s+", " ", str(cmd or "").strip())
-    while True:
-        nxt = _CLEAN_PREFIX_RX.sub("", s)
-        if nxt == s:
-            break
-        s = nxt.strip()
-    return s
-
-
-def _plan_verify_waves(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    fn = getattr(policy, "plan_verify_waves", None)
-    if callable(fn):
-        return list(fn(items))
-    if not items:
-        return []
-    by_name: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    for item in items:
-        name = str(item.get("name") or "").strip()
-        if not name:
-            raise ValueError("verify DAG item missing name")
-        if name in by_name:
-            raise ValueError(f"duplicate verify DAG item name {name!r}")
-        by_name[name] = item
-        order.append(name)
-
-    in_deg: dict[str, int] = {n: 0 for n in order}
-    dependents: dict[str, list[str]] = {n: [] for n in order}
-    for name in order:
-        deps = list(dict.fromkeys(str(d).strip() for d in (by_name[name].get("depends_on") or []) if str(d).strip()))
-        for dep in deps:
-            if dep not in by_name:
-                raise ValueError(f"verify DAG item {name!r} depends on unknown rule {dep!r}")
-            if dep == name:
-                raise ValueError(f"verify DAG cycle detected on {name!r}")
-            in_deg[name] += 1
-            dependents[dep].append(name)
-
-    remaining = list(order)
-    waves: list[list[dict[str, Any]]] = []
-    while remaining:
-        ready = [n for n in remaining if in_deg[n] == 0]
-        if not ready:
-            raise ValueError(f"cyclic depends_on in verify DAG: {', '.join(remaining)}")
-        waves.append([by_name[n] for n in ready])
-        ready_set = set(ready)
-        for n in ready:
-            for nxt in dependents[n]:
-                in_deg[nxt] -= 1
-        remaining = [n for n in remaining if n not in ready_set]
-    return waves
-
-
-def _select_boundary_rules(
-    boundary_rules: Iterable[dict[str, Any]],
-    changed_files: Iterable[str],
-) -> list[dict[str, Any]]:
-    raw_list = list(boundary_rules)
-    by_name = {str(b.get("name") or "").strip(): b for b in raw_list if isinstance(b, dict)}
-    fn = getattr(policy, "select_boundary_rules", None)
-    if callable(fn):
-        selected = list(fn(raw_list, changed_files))
-        merged: list[dict[str, Any]] = []
-        for item in selected:
-            row = dict(by_name.get(str(item.get("name") or "").strip()) or {})
-            row.update(item)
-            merged.append(row)
-        return merged
-    files = list(changed_files)
-    out: list[dict[str, Any]] = []
-    for b in raw_list:
-        norm_covers = list(dict.fromkeys(policy.norm_path(c) for c in (b.get("covers") or []) if str(c).strip()))
-        if matched := policy.match_globs(files, norm_covers):
-            row = dict(b)
-            row["covers"] = norm_covers
-            row["matched"] = matched
-            out.append(row)
-    return out
-
-
-def _compute_effective_profile_compat(
-    requested: str,
-    *,
-    user_requested_strict: bool,
-    status_entries: Iterable[tuple[str, str]],
-    manifest_protect: Iterable[str],
-    sensitive_globs: Iterable[str],
-    extra_config_globs: Iterable[str] = (),
-) -> tuple[str, list[str]]:
-    req_low = str(requested or "standard").strip().lower()
-    if "spike" in getattr(st, "PROFILE_ALIASES", {}) or req_low not in ("spike", "plan"):
-        return st.compute_effective_profile(
-            requested,
-            user_requested_strict=user_requested_strict,
-            status_entries=status_entries,
-            manifest_protect=manifest_protect,
-            sensitive_globs=sensitive_globs,
-            extra_config_globs=extra_config_globs,
-        )
-    entries = [(code.strip().upper()[:1], policy.norm_path(p)) for code, p in status_entries if p]
-    changed_files = [p for _, p in entries]
-    reasons: list[str] = []
-    if user_requested_strict:
-        reasons.append("user_requested_strict")
-        return "strict", reasons
-    protect_hits = policy.check_protect_hits(changed_files, manifest_protect)
-    if protect_hits:
-        reasons.append(f"protect_floor:{','.join(protect_hits[:3])}")
-        return "strict", reasons
-    sens_hits = policy.match_globs(changed_files, sensitive_globs)
-    if sens_hits:
-        reasons.append(f"sensitive_floor:{','.join(sens_hits[:3])}")
-        return "strict", reasons
-    config_globs = list(policy.HARNESS_CONFIG_GLOBS) + list(extra_config_globs) + [".devloop/manifest.json"]
-    for _, path in entries:
-        if policy.match_globs([path], config_globs):
-            reasons.append(f"spike_ineligible_config:{path}")
-            return "standard", reasons
-        name = path.rsplit("/", 1)[-1]
-        ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
-        if ext not in _SPIKE_DOC_EXTS:
-            reasons.append(f"spike_ineligible_code:{path}")
-            return "standard", reasons
-    return "spike", reasons
-
-
-def _check_acceptance_floor_compat(slice_state: dict[str, Any], *, has_base_gates: bool) -> str | None:
-    if slice_state.get("effective_profile") == "spike" and "spike" not in getattr(st, "PROFILE_ALIASES", {}):
-        return None
-    return st.check_acceptance_floor(slice_state, has_base_gates=has_base_gates)
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +205,17 @@ def _collect_suppression_inputs(
 
 
 def _safe_rule_dir_name(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")[:60] or "rule"
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")[:48] or "rule"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return f"{prefix}-{digest}"
+
+
+def _prepare_clean_artifact_dir(artifact_dir: Path | None) -> None:
+    if artifact_dir is None:
+        return
+    if artifact_dir.exists():
+        shutil.rmtree(artifact_dir, ignore_errors=True)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -453,8 +234,9 @@ def run_static_precheck(
 ) -> dict[str, Any]:
     """Run Stage A (~50ms) static checks before launching slow Stage B commands or speculative review.
 
-    Checks: profile escalation, `protect` (with monotonic `.devloop/manifest.json` auto-approval),
-    examiner changes disclosure, unauthorized suppressions, and profile acceptance floor.
+    Checks: monotonic `.devloop/manifest.json` auto-approval BEFORE profile escalation, `protect`,
+    examiner changes disclosure (persisted to `slice_state["precheck"]` for speculative review),
+    unauthorized suppressions, and profile acceptance floor.
     """
     base_sha = str(slice_state["base_sha"])
     if candidate_tree is None or head_sha is None:
@@ -465,18 +247,9 @@ def run_static_precheck(
     entries, rename_map = store.diff_name_status_with_renames(repo, base_sha, candidate_tree)
     changed_files = sorted({p for _, p in entries})
     contract = slice_state.get("contract") or {}
-    eff_profile, prof_reasons = _compute_effective_profile_compat(
-        contract.get("requested_profile", "standard"),
-        user_requested_strict=bool(contract.get("user_requested_strict")),
-        status_entries=entries,
-        manifest_protect=base_manifest.get("protect") or [],
-        sensitive_globs=sensitive_globs,
-        extra_config_globs=base_manifest.get("examiner_configs") or [],
-    )
-    slice_state["effective_profile"] = eff_profile
-    if prof_reasons:
-        slice_state["profile_reasons"] = prof_reasons
 
+    # Evaluate monotonic `.devloop/manifest.json` auto-approval BEFORE profile escalation so
+    # strictly monotonic manifest enhancements do not falsely escalate `standard` -> `strict`.
     protect_hits = policy.check_protect_hits(changed_files, base_manifest.get("protect") or [])
     monotonic_manifest_auto_approved = False
     monotonic_manifest_reasons: list[str] = []
@@ -489,12 +262,25 @@ def run_static_precheck(
             if cand_manifest is None or cand_errs:
                 monotonic_manifest_reasons = cand_errs or ["invalid_candidate_manifest"]
             else:
-                is_mono, mono_reasons = _is_monotonic_manifest_change(base_manifest, cand_manifest)
+                is_mono, mono_reasons = policy.is_monotonic_manifest_change(base_manifest, cand_manifest)
                 if is_mono:
                     monotonic_manifest_auto_approved = True
                     protect_hits = [p for p in protect_hits if p != ".devloop/manifest.json"]
                 else:
                     monotonic_manifest_reasons = mono_reasons
+
+    eff_profile, prof_reasons = st.compute_effective_profile(
+        contract.get("requested_profile", "standard"),
+        user_requested_strict=bool(contract.get("user_requested_strict")),
+        status_entries=entries,
+        manifest_protect=base_manifest.get("protect") or [],
+        sensitive_globs=sensitive_globs,
+        extra_config_globs=base_manifest.get("examiner_configs") or [],
+        manifest_monotonic_auto_approved=monotonic_manifest_auto_approved,
+    )
+    slice_state["effective_profile"] = eff_profile
+    if prof_reasons:
+        slice_state["profile_reasons"] = prof_reasons
 
     unapproved_protect = [p for p in protect_hits if not st.has_approval(slice_state, "protect", p)]
 
@@ -593,7 +379,7 @@ def run_static_precheck(
             "verify": record,
         }
 
-    if acc_err := _check_acceptance_floor_compat(slice_state, has_base_gates=bool(base_manifest.get("gate"))):
+    if acc_err := st.check_acceptance_floor(slice_state, has_base_gates=bool(base_manifest.get("gate"))):
         record = {
             "tree_sha": candidate_tree,
             "head_sha": head_sha,
@@ -625,6 +411,17 @@ def run_static_precheck(
             "verify": record,
         }
 
+    slice_state["precheck"] = {
+        "tree_sha": candidate_tree,
+        "head_sha": head_sha,
+        "manifest_hash": manifest_hash,
+        "changed_files": changed_files,
+        "protect_hits": protect_hits,
+        "monotonic_manifest_auto_approved": monotonic_manifest_auto_approved,
+        "suppression_audits": supp_audits,
+        "examiner_changes": examiner_changes,
+    }
+
     return {
         "ok": True,
         "status": "OK",
@@ -653,14 +450,16 @@ def _compute_check_cache_key(
     covers_hash: str,
     manifest_hash: str,
     expected_artifacts: list[str],
+    dep_fingerprints: dict[str, str] | None = None,
 ) -> str:
     payload = json.dumps(
         {
-            "v": 1,
+            "v": 2,
             "cmd": str(cmd).strip(),
             "covers_hash": covers_hash,
             "manifest_hash": manifest_hash,
             "artifacts": sorted(expected_artifacts),
+            "deps": dep_fingerprints or {},
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -691,10 +490,13 @@ def _restore_cached_artifacts(
     cache_art_dir = store.check_cache_artifacts_dir(repo, cache_key)
     for rel in expected_artifacts:
         src = cache_art_dir / rel
+        if not src.is_file() or src.stat().st_size == 0:
+            return False
+    _prepare_clean_artifact_dir(artifact_dir)
+    for rel in expected_artifacts:
+        src = cache_art_dir / rel
         dst = artifact_dir / rel
-        if src.is_file() and src.stat().st_size > 0:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+        store.atomic_copy_file(src, dst)
         if not dst.is_file() or dst.stat().st_size == 0:
             return False
     return True
@@ -714,8 +516,7 @@ def _persist_cached_artifacts(
         if not src.is_file() or src.stat().st_size == 0:
             continue
         dst = cache_art_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        store.atomic_copy_file(src, dst)
 
 
 def _evaluate_task_result(
@@ -824,17 +625,20 @@ def _build_stage_b_tasks(
     if eff_profile != "spike":
         for g in base_manifest.get("gate") or []:
             gname = str(g["name"]).strip()
+            gcmd = str(g["cmd"])
             used_dag_names.add(gname)
+            explicit_deps = list(g.get("depends_on") or [])
             check_tasks.append({
                 "order_idx": len(check_tasks),
                 "dag_name": gname,
                 "kind": "gate",
                 "name": gname,
-                "cmd": str(g["cmd"]),
-                "canon_cmd": _canonicalize_cmd(str(g["cmd"])),
+                "cmd": gcmd,
+                "canon_cmd": policy.canonicalize_cmd(gcmd),
                 "covers": list(g.get("covers") or []),
-                "depends_on": list(g.get("depends_on") or []),
-                "reads_only": bool(g.get("reads_only", True)),
+                "depends_on": explicit_deps,
+                "explicit_depends_on": list(explicit_deps),
+                "reads_only": bool(g.get("reads_only", not policy.is_mutating_verify_cmd(gcmd))),
                 "timeout_s": int(g.get("timeout_s") or DEFAULT_CMD_TIMEOUT_S),
                 "extra_env": None,
                 "artifact_dir": None,
@@ -842,31 +646,27 @@ def _build_stage_b_tasks(
                 "vcr_fixture": "",
             })
 
-    # 2. Activated verify rules (preserve v6 fields even if v5 select_verify_rules omits them).
-    raw_verify_by_name = {
-        str(v["name"]).strip(): v
-        for v in (base_manifest.get("verify") or [])
-        if isinstance(v, dict) and v.get("name")
-    }
+    # 2. Activated verify rules.
     activated = policy.select_verify_rules(base_manifest.get("verify") or [], changed_files)
     art_root = store.slice_artifacts_dir(repo, str(slice_state["slice_id"])) / "verify_artifacts"
     for v in activated:
         vname = str(v["name"]).strip()
-        raw_v = raw_verify_by_name.get(vname, {})
+        vcmd = str(v["cmd"])
         rule_art_dir = art_root / _safe_rule_dir_name(vname)
-        rule_art_dir.mkdir(parents=True, exist_ok=True)
         used_dag_names.add(vname)
+        explicit_deps = list(v.get("depends_on") or [])
         check_tasks.append({
             "order_idx": len(check_tasks),
             "dag_name": vname,
             "kind": "verify",
             "name": vname,
-            "cmd": str(v["cmd"]),
-            "canon_cmd": _canonicalize_cmd(str(v["cmd"])),
+            "cmd": vcmd,
+            "canon_cmd": policy.canonicalize_cmd(vcmd),
             "covers": list(v.get("covers") or []),
-            "depends_on": list(v.get("depends_on", raw_v.get("depends_on") or [])),
-            "reads_only": bool(v.get("reads_only", raw_v.get("reads_only", True))),
-            "timeout_s": int(v.get("timeout_s") or raw_v.get("timeout_s") or DEFAULT_CMD_TIMEOUT_S),
+            "depends_on": explicit_deps,
+            "explicit_depends_on": list(explicit_deps),
+            "reads_only": bool(v.get("reads_only", not policy.is_mutating_verify_cmd(vcmd))),
+            "timeout_s": int(v.get("timeout_s") or DEFAULT_CMD_TIMEOUT_S),
             "extra_env": {"DEVLOOP_ARTIFACT_DIR": str(rule_art_dir)},
             "artifact_dir": rule_art_dir,
             "expected_artifacts": list(v.get("artifacts") or []),
@@ -874,22 +674,25 @@ def _build_stage_b_tasks(
         })
 
     # 3. Activated Tier 3 boundary rules.
-    activated_bounds = _select_boundary_rules(base_manifest.get("boundaries") or [], changed_files)
+    activated_bounds = policy.select_boundary_rules(base_manifest.get("boundaries") or [], changed_files)
     for b in activated_bounds:
         bname = str(b["name"]).strip()
+        bcmd = str(b["cmd"])
         vcr_fixture = str(b.get("vcr_fixture") or "").strip()
         b_env = {"DEVLOOP_VCR_FIXTURE": str(repo / vcr_fixture)} if vcr_fixture else None
         used_dag_names.add(bname)
+        explicit_deps = list(b.get("depends_on") or [])
         check_tasks.append({
             "order_idx": len(check_tasks),
             "dag_name": bname,
             "kind": "boundary",
             "name": bname,
-            "cmd": str(b["cmd"]),
-            "canon_cmd": _canonicalize_cmd(str(b["cmd"])),
+            "cmd": bcmd,
+            "canon_cmd": policy.canonicalize_cmd(bcmd),
             "covers": list(b.get("covers") or []),
-            "depends_on": list(b.get("depends_on") or []),
-            "reads_only": bool(b.get("reads_only", True)),
+            "depends_on": explicit_deps,
+            "explicit_depends_on": list(explicit_deps),
+            "reads_only": bool(b.get("reads_only", not policy.is_mutating_verify_cmd(bcmd))),
             "timeout_s": int(b.get("timeout_s") or DEFAULT_CMD_TIMEOUT_S),
             "extra_env": b_env,
             "artifact_dir": None,
@@ -911,6 +714,7 @@ def _build_stage_b_tasks(
             })
         else:
             aid = str(acc["id"])
+            acmd = str(acc["cmd"])
             dag_name = aid if aid not in used_dag_names else f"accept:{aid}"
             used_dag_names.add(dag_name)
             check_tasks.append({
@@ -918,11 +722,12 @@ def _build_stage_b_tasks(
                 "dag_name": dag_name,
                 "kind": kind,
                 "name": aid,
-                "cmd": str(acc["cmd"]),
-                "canon_cmd": _canonicalize_cmd(str(acc["cmd"])),
+                "cmd": acmd,
+                "canon_cmd": policy.canonicalize_cmd(acmd),
                 "covers": [],
                 "depends_on": [],
-                "reads_only": True,
+                "explicit_depends_on": [],
+                "reads_only": not policy.is_mutating_verify_cmd(acmd),
                 "timeout_s": DEFAULT_CMD_TIMEOUT_S,
                 "extra_env": None,
                 "artifact_dir": None,
@@ -941,15 +746,32 @@ def _plan_task_waves(
         return []
     task_by_dag_name = {t["dag_name"]: t for t in check_tasks}
     scheduled_names = set(task_by_dag_name)
+    scheduled_gates = [t["dag_name"] for t in check_tasks if t["kind"] == "gate"]
     dag_nodes: list[dict[str, Any]] = []
     for t in check_tasks:
+        raw_deps = list(t.get("depends_on") or [])
+        # Legacy v5 manifests omit `depends_on` on `verify`/`boundaries`; schedule `gate` waves
+        # strictly before `verify`/`boundaries` waves by default to prevent build-vs-E2E races.
+        if not raw_deps and t["kind"] in ("verify", "boundary") and scheduled_gates:
+            raw_deps = list(scheduled_gates)
         eff_deps = [
-            d for d in (t.get("depends_on") or [])
+            d for d in raw_deps
             if d in scheduled_names or d not in all_manifest_names
         ]
+        t["_eff_deps"] = list(eff_deps)
         dag_nodes.append({"name": t["dag_name"], "depends_on": eff_deps, "reads_only": t["reads_only"]})
-    raw_waves = _plan_verify_waves(dag_nodes)
+    raw_waves = policy.plan_verify_waves(dag_nodes)
     return [[task_by_dag_name[str(node["name"])] for node in wave] for wave in raw_waves]
+
+
+def _run_task_shell(repo: Path, task: dict[str, Any]) -> dict[str, Any]:
+    _prepare_clean_artifact_dir(task.get("artifact_dir"))
+    return _run_shell(
+        task["cmd"],
+        repo,
+        timeout_s=task["timeout_s"],
+        env=task["extra_env"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1087,9 +909,19 @@ def run_verify(
     boundary_warnings_by_idx: dict[int, dict[str, Any]] = {}
     executed_by_canon: dict[str, tuple[str, dict[str, Any]]] = {}
     pending_cache_saves: list[tuple[str, dict[str, Any], Path | None, list[str]]] = []
+    failed_dag_names: set[str] = set()
+    resolved_dep_fingerprints: dict[str, str] = {}
 
     serial_mode = _is_serial_mode()
     max_workers = 1 if serial_mode else _max_verify_workers()
+
+    def _record_task_fingerprint(task: dict[str, Any]) -> None:
+        if task.get("_cache_key"):
+            resolved_dep_fingerprints[task["dag_name"]] = f"cache:{task['_cache_key']}"
+        elif task.get("_covers_hash"):
+            resolved_dep_fingerprints[task["dag_name"]] = f"covers:{task['_covers_hash']}"
+        else:
+            resolved_dep_fingerprints[task["dag_name"]] = f"tree:{candidate_tree}:{task['canon_cmd']}"
 
     def _queue_cache_save(task: dict[str, Any], result_entry: dict[str, Any]) -> None:
         if not result_entry.get("ok"):
@@ -1123,13 +955,35 @@ def run_verify(
         wave_canon_owner: dict[str, str] = {}
 
         for task in wave:
+            # 0) Skip downstream tasks when an upstream dependency in an earlier wave failed.
+            failed_up = next((d for d in (task.get("_eff_deps") or []) if d in failed_dag_names), None)
+            if failed_up is not None:
+                results_by_idx[task["order_idx"]] = {
+                    "kind": task["kind"],
+                    "name": task["name"],
+                    "cmd": task["cmd"],
+                    "rc": -1,
+                    "timed_out": False,
+                    "elapsed_s": 0.0,
+                    "ok": False,
+                    "skipped_due_to_dependency": failed_up,
+                    "output_tail": f"skipped because upstream dependency `{failed_up}` failed",
+                }
+                failed_dag_names.add(task["dag_name"])
+                continue
+
             # 1) Merkle Subtree Incremental Cache lookup (for gate/verify rules declaring `covers`).
             if task["kind"] in ("gate", "verify") and task["covers"]:
                 covers_hash = store.compute_covers_hash(
                     repo, candidate_tree, task["covers"], tree_blobs=tree_blobs
                 )
+                dep_fps = {
+                    dep: resolved_dep_fingerprints[dep]
+                    for dep in sorted(task.get("explicit_depends_on") or [])
+                    if dep in resolved_dep_fingerprints
+                }
                 cache_key = _compute_check_cache_key(
-                    task["cmd"], covers_hash, manifest_hash, task["expected_artifacts"]
+                    task["cmd"], covers_hash, manifest_hash, task["expected_artifacts"], dep_fps
                 )
                 task["_covers_hash"] = covers_hash
                 task["_cache_key"] = cache_key
@@ -1154,6 +1008,7 @@ def run_verify(
                             "cache_key": cache_key,
                             "output_tail": "",
                         }
+                        _record_task_fingerprint(task)
                         continue
 
             # 2) Command Canonicalization & Deduplication (only against commands that ACTUALLY run).
@@ -1166,6 +1021,9 @@ def run_verify(
                     results_by_idx[task["order_idx"]] = entry
                     if warn is not None:
                         boundary_warnings_by_idx[task["order_idx"]] = warn
+                    if not entry["ok"]:
+                        failed_dag_names.add(task["dag_name"])
+                    _record_task_fingerprint(task)
                     _queue_cache_save(task, entry)
                     continue
                 if canon in wave_canon_owner:
@@ -1189,13 +1047,7 @@ def run_verify(
         if max_workers > 1 and total_concurrent > 1:
             with ThreadPoolExecutor(max_workers=min(max_workers, total_concurrent)) as pool:
                 check_futs = {
-                    pool.submit(
-                        _run_shell,
-                        t["cmd"],
-                        repo,
-                        timeout_s=t["timeout_s"],
-                        env=t["extra_env"],
-                    ): t
+                    pool.submit(_run_task_shell, repo, t): t
                     for t in concurrent_tasks
                 }
                 spec_futs = {
@@ -1210,17 +1062,13 @@ def run_verify(
                     specimens_by_idx[sp["order_idx"]] = fut.result()
         else:
             for t in concurrent_tasks:
-                raw_results_by_order[t["order_idx"]] = _run_shell(
-                    t["cmd"], repo, timeout_s=t["timeout_s"], env=t["extra_env"]
-                )
+                raw_results_by_order[t["order_idx"]] = _run_task_shell(repo, t)
             for sp in wave_specimens:
                 specimens_by_idx[sp["order_idx"]] = _run_specimen(repo, sp)
 
         # 4) Run `reads_only=False` tasks sequentially in deterministic order.
         for t in serial_tasks:
-            raw_results_by_order[t["order_idx"]] = _run_shell(
-                t["cmd"], repo, timeout_s=t["timeout_s"], env=t["extra_env"]
-            )
+            raw_results_by_order[t["order_idx"]] = _run_task_shell(repo, t)
 
         # 5) Finalize executed tasks in deterministic wave order and publish dedupe records.
         for t in [*concurrent_tasks, *serial_tasks]:
@@ -1229,8 +1077,11 @@ def run_verify(
             results_by_idx[t["order_idx"]] = entry
             if warn is not None:
                 boundary_warnings_by_idx[t["order_idx"]] = warn
+            if not entry["ok"]:
+                failed_dag_names.add(t["dag_name"])
             if not _has_exclusive_io_context(t):
                 executed_by_canon.setdefault(t["canon_cmd"], (f"{t['kind']}:{t['name']}", raw_res))
+            _record_task_fingerprint(t)
             _queue_cache_save(t, entry)
 
         # 6) Resolve same-wave command duplicates.
@@ -1240,6 +1091,9 @@ def run_verify(
             results_by_idx[dup_task["order_idx"]] = entry
             if warn is not None:
                 boundary_warnings_by_idx[dup_task["order_idx"]] = warn
+            if not entry["ok"]:
+                failed_dag_names.add(dup_task["dag_name"])
+            _record_task_fingerprint(dup_task)
             _queue_cache_save(dup_task, entry)
 
     # If there were no check waves (e.g., `spike` profile with only `show:` specimens), run specimens now.
@@ -1269,10 +1123,11 @@ def run_verify(
     # Verify working tree was not mutated by gates or concurrent edits during Stage B.
     _, post_tree = store.compute_candidate_tree(repo)
     tree_clean = post_tree == candidate_tree
-    if tree_clean:
-        for cache_key, cache_rec, art_dir, exp_arts in pending_cache_saves:
-            _persist_cached_artifacts(repo, cache_key, art_dir, exp_arts)
-            store.save_check_cache(repo, cache_key, cache_rec)
+    if tree_clean and all_passed and pending_cache_saves:
+        with store.SharedLock(repo):
+            for cache_key, cache_rec, art_dir, exp_arts in pending_cache_saves:
+                _persist_cached_artifacts(repo, cache_key, art_dir, exp_arts)
+                store.save_check_cache(repo, cache_key, cache_rec)
 
     mutated_tree = all_passed and not tree_clean
     if mutated_tree:

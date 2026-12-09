@@ -229,11 +229,20 @@ def _pid_is_alive(pid: int) -> bool:
         return True
 
 
-def _is_dirty_worktree(wt_path: Path) -> bool:
+def _is_dirty_worktree(wt_path: Path, *, ignore_untracked: set[str] | None = None) -> bool:
     proc = store.run_git(wt_path, "status", "--porcelain")
     if proc.returncode != 0:
         return True
-    return bool(proc.stdout.strip())
+    ignored = {p.strip("/") for p in (ignore_untracked or set()) if p.strip("/")}
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("?? ") and ignored:
+            rel = line[3:].strip().strip('"').rstrip("/")
+            if any(rel == ig or rel.startswith(ig + "/") for ig in ignored):
+                continue
+        return True
+    return False
 
 
 def _archived_slice_phase_for_branch(repo_root: Path, branch: str) -> str | None:
@@ -361,8 +370,12 @@ def cleanup_worktree(
     wt_path: Path,
     *,
     delete_branch: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Remove a provisioned worktree cleanly and optionally delete its feature branch."""
+    """Remove a registered dev-loop managed worktree cleanly and optionally delete its `feat/dl-*` branch.
+
+    Refuses main/unregistered/non-dev-loop paths and dirty worktrees (unless `force=True`).
+    """
     repo_root = store.resolve_repo_root(Path(repo))
     target = Path(wt_path).resolve()
 
@@ -371,22 +384,54 @@ def cleanup_worktree(
     if target == repo_root or target == main_wt:
         raise store.StoreError("CANNOT_REMOVE_MAIN_WORKTREE", f"Refusing to remove primary repository worktree: {target}")
 
+    matched_entry = next((e for e in wt_entries[1:] if e.get("path") == target), None)
+    if matched_entry is None:
+        raise store.StoreError(
+            "UNMANAGED_WORKTREE",
+            f"Refusing to remove unregistered path (not a linked git worktree): {target}",
+        )
+
     meta = _read_worktree_meta(target) if target.exists() else None
-    branch = str((meta or {}).get("branch") or "")
-    if not branch:
-        for entry in wt_entries:
-            if entry.get("path") == target and entry.get("branch"):
-                branch = str(entry["branch"])
-                break
+    if target.exists() and meta is None:
+        raise store.StoreError(
+            "UNMANAGED_WORKTREE",
+            f"Refusing to remove non-dev-loop worktree (missing {_META_FILENAME}): {target}",
+        )
+    hydrated_paths = {
+        str(d.get("path") or "").strip("/")
+        for d in ((meta or {}).get("cloned_deps") or [])
+        if isinstance(d, dict) and d.get("path")
+    }
+    if target.exists() and not force and _is_dirty_worktree(target, ignore_untracked=hydrated_paths):
+        raise store.StoreError(
+            "DIRTY_WORKTREE",
+            f"Refusing to remove dirty worktree with uncommitted changes (pass force=True / --force to override): {target}",
+        )
+
+    meta_branch = str((meta or {}).get("branch") or "")
+    entry_branch = str(matched_entry.get("branch") or "")
+    branch = meta_branch or entry_branch
 
     if target.exists():
-        store.run_git(repo_root, "worktree", "remove", "--force", str(target), check=False)
-    if target.exists():
+        # Unlink hydrated dependency symlinks first so removal never follows links into source repo.
+        for dep_rel in hydrated_paths:
+            dep_p = target / dep_rel
+            if dep_p.is_symlink():
+                dep_p.unlink()
+        rm_proc = store.run_git(repo_root, "worktree", "remove", "--force", str(target), check=False)
+        if rm_proc.returncode != 0 and force:
+            store.run_git(repo_root, "worktree", "remove", "--force", "--force", str(target), check=False)
+    if target.exists() and meta is not None:
         shutil.rmtree(target, ignore_errors=True)
     store.run_git(repo_root, "worktree", "prune", check=False)
 
     branch_deleted = False
-    if delete_branch and branch and branch not in ("main", "master"):
+    branch_allowed = (
+        bool(branch)
+        and branch.startswith(_BRANCH_PREFIX)
+        and (not meta_branch or branch == meta_branch)
+    )
+    if delete_branch and branch_allowed:
         del_proc = store.run_git(repo_root, "branch", "-D", branch, check=False)
         branch_deleted = del_proc.returncode == 0
 
@@ -443,11 +488,17 @@ def list_managed_worktrees(repo: Path) -> list[dict[str, Any]]:
     return managed
 
 
-def prune_stale_worktrees(repo: Path, *, max_age_hours: float = 24.0) -> list[str]:
-    """Prune clean dev-loop worktrees whose slice is DONE/ABORTED, holder PID is dead, or age exceeds limit.
+def prune_stale_worktrees(
+    repo: Path,
+    *,
+    max_age_hours: float = 24.0,
+    min_idle_grace_s: float = 300.0,
+) -> list[str]:
+    """Prune clean dev-loop worktrees whose slice is DONE/ABORTED, holder PID is dead past grace period, or age exceeds limit.
 
-    Never deletes dirty worktrees (any uncommitted staged, unstaged, or untracked changes) and never
-    touches non-dev-loop or main worktrees.
+    Never deletes dirty worktrees (any uncommitted staged, unstaged, or untracked changes), never
+    prunes freshly provisioned worktrees within `min_idle_grace_s`, and never touches non-dev-loop
+    or main worktrees.
     """
     repo_root = store.resolve_repo_root(Path(repo))
     entries = _parse_worktree_list(repo_root)
@@ -471,7 +522,12 @@ def prune_stale_worktrees(repo: Path, *, max_age_hours: float = 24.0) -> list[st
         meta = _read_worktree_meta(wt_path)
         if meta is None:
             continue
-        if _is_dirty_worktree(wt_path):
+        hydrated_paths = {
+            str(d.get("path") or "").strip("/")
+            for d in (meta.get("cloned_deps") or [])
+            if isinstance(d, dict) and d.get("path")
+        }
+        if _is_dirty_worktree(wt_path, ignore_untracked=hydrated_paths):
             continue
 
         branch = str(meta.get("branch") or entry.get("branch") or "")
@@ -494,11 +550,13 @@ def prune_stale_worktrees(repo: Path, *, max_age_hours: float = 24.0) -> list[st
         creator_pid = meta.get("creator_pid")
         pid_dead = isinstance(creator_pid, int) and not isinstance(creator_pid, bool) and not _pid_is_alive(creator_pid)
         age_hours = _meta_age_hours(meta, now_epoch)
+        age_s = age_hours * 3600.0
         age_expired = age_hours >= max_age_hours if max_age_hours <= 0 else age_hours > max_age_hours
 
-        # Active slices created by short-lived CLI commands (e.g. `loop.py start --isolate`)
-        # have an exited creator_pid; keep them alive until closed or expired past max_age_hours.
-        stale_idle = (not has_active_slice) and (pid_dead or age_expired)
+        # Short-lived CLI commands (`loop.py worktree provision` / `loop.py start --isolate`) exit
+        # immediately; keep newly provisioned worktrees alive during `min_idle_grace_s` and keep
+        # active slices alive until closed or expired past `max_age_hours`.
+        stale_idle = (not has_active_slice) and ((pid_dead and age_s >= max(0.0, min_idle_grace_s)) or age_expired)
         abandoned_active = has_active_slice and pid_dead and age_expired
 
         if slice_closed or stale_idle or abandoned_active:
@@ -678,6 +736,8 @@ def preflight_merge_branches(
             current_tree = tree_oid or current_tree
             current_commit = store.git_out(
                 repo_root,
+                "-c", "user.name=dev-loop",
+                "-c", "user.email=dev-loop@local",
                 "commit-tree", current_tree,
                 "-p", current_commit,
                 "-p", b_sha,
@@ -748,6 +808,7 @@ def _build_cli() -> argparse.ArgumentParser:
     p_clean = sub.add_parser("cleanup", help="Remove a provisioned worktree.")
     p_clean.add_argument("wt_path", help="Worktree path to remove.")
     p_clean.add_argument("--delete-branch", action="store_true", help="Also delete the worktree branch.")
+    p_clean.add_argument("--force", action="store_true", help="Force removal even if the worktree has uncommitted changes.")
 
     p_prune = sub.add_parser("prune", help="Prune clean stale/finished worktrees.")
     p_prune.add_argument("--max-age-hours", type=float, default=24.0, help="Max idle age in hours (default: 24).")
@@ -774,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "cleanup":
-        out = cleanup_worktree(repo, Path(args.wt_path), delete_branch=bool(args.delete_branch))
+        out = cleanup_worktree(repo, Path(args.wt_path), delete_branch=bool(args.delete_branch), force=bool(args.force))
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "prune":

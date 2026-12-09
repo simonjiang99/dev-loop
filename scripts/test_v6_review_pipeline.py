@@ -470,17 +470,17 @@ class TestV6TieredTimeoutsAndIdleWatchdog(unittest.TestCase):
     def test_live_roles_tiered_timeouts_and_env_overrides(self) -> None:
         live_roles = json.loads((REPO_ROOT / "roles.json").read_text(encoding="utf-8"))
         rpol = live_roles["review_policy"]
-        self.assertEqual(rpol["primary_timeout_s"], 300)
-        self.assertEqual(rpol["secondary_timeout_s"], 180)
-        self.assertEqual(rpol["idle_timeout_s"], 150)
+        self.assertEqual(rpol["primary_timeout_s"], 360)
+        self.assertEqual(rpol["secondary_timeout_s"], 240)
+        self.assertEqual(rpol["idle_timeout_s"], 0)
         self.assertTrue(rpol["degrade_strict_on_secondary_failure"])
 
         with _EnvPatch({"DEV_LOOP_REVIEW_TIMEOUT_S": None, "DEV_LOOP_REVIEW_IDLE_TIMEOUT_S": None}):
-            self.assertEqual(runner._resolve_slot_timeouts(live_roles, is_secondary=False), (300.0, 150.0))
-            self.assertEqual(runner._resolve_slot_timeouts(live_roles, is_secondary=True), (180.0, 150.0))
+            self.assertEqual(runner._resolve_slot_timeouts(live_roles, is_secondary=False), (360.0, 0.0))
+            self.assertEqual(runner._resolve_slot_timeouts(live_roles, is_secondary=True), (240.0, 0.0))
 
-        with _EnvPatch({"DEV_LOOP_REVIEW_TIMEOUT_S": "42", "DEV_LOOP_REVIEW_IDLE_TIMEOUT_S": "0"}):
-            self.assertEqual(runner._resolve_slot_timeouts(live_roles, is_secondary=True), (42.0, 0.0))
+        with _EnvPatch({"DEV_LOOP_REVIEW_TIMEOUT_S": "42", "DEV_LOOP_REVIEW_IDLE_TIMEOUT_S": "15"}):
+            self.assertEqual(runner._resolve_slot_timeouts(live_roles, is_secondary=True), (42.0, 15.0))
 
 
 class TestV6SmartDiffFolding(unittest.TestCase):

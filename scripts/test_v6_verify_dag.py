@@ -18,7 +18,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from devloop import state as st, store, verify as verify_mod
+from devloop import policy, state as st, store, verify as verify_mod
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -195,9 +195,9 @@ class TestV6VerifyDagEngine(unittest.TestCase):
             self.assertNotIn("deduped_from", by_key[("verify", "v-art")])
 
             # Directory context `cd ... && ...` must remain distinct when canonicalizing
-            c1 = verify_mod._canonicalize_cmd("cd web && rm -rf dist && npm run check")
-            c2 = verify_mod._canonicalize_cmd("cd api && rm -rf dist && npm run check")
-            c3 = verify_mod._canonicalize_cmd("cd web && npm   run   check")
+            c1 = policy.canonicalize_cmd("cd web && rm -rf dist && npm run check")
+            c2 = policy.canonicalize_cmd("cd api && rm -rf dist && npm run check")
+            c3 = policy.canonicalize_cmd("cd web && npm   run   check")
             self.assertNotEqual(c1, c2)
             self.assertEqual(c1, c3)
 
@@ -287,7 +287,12 @@ class TestV6VerifyDagEngine(unittest.TestCase):
             self.assertEqual(res2b["status"], "OK", msg=res2b)
             self.assertEqual(gate_counter.read_text(encoding="utf-8"), "g")
             self.assertEqual(verify_counter.read_text(encoding="utf-8"), "v")
-            restored_art = store.slice_artifacts_dir(repo, "sl-merkle-2") / "verify_artifacts" / "web-art" / "report.json"
+            restored_art = (
+                store.slice_artifacts_dir(repo, "sl-merkle-2")
+                / "verify_artifacts"
+                / verify_mod._safe_rule_dir_name("web-art")
+                / "report.json"
+            )
             self.assertTrue(restored_art.is_file())
             self.assertIn('"ok":true', restored_art.read_text(encoding="utf-8"))
 
@@ -413,12 +418,12 @@ class TestV6VerifyDagEngine(unittest.TestCase):
             self.assertIn("cycle", cyc_ctx.exception.message.lower())
 
             with self.assertRaises(ValueError):
-                verify_mod._plan_verify_waves([
+                policy.plan_verify_waves([
                     {"name": "a", "depends_on": ["b"]},
                     {"name": "b", "depends_on": ["a"]},
                 ])
             with self.assertRaises(ValueError):
-                verify_mod._plan_verify_waves([{"name": "x", "depends_on": ["missing"]}])
+                policy.plan_verify_waves([{"name": "x", "depends_on": ["missing"]}])
 
     def test_monotonic_manifest_auto_pass_vs_weakened_pause(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v6-mono-") as td:

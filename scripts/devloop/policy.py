@@ -208,13 +208,41 @@ def _validate_depends_on_field(raw: Any, *, label: str, errs: list[str]) -> list
     return list(dict.fromkeys(d.strip() for d in raw))
 
 
-def _validate_reads_only_field(entry: dict[str, Any], *, label: str, errs: list[str]) -> bool:
+_MUTATING_CMD_RX = re.compile(
+    r"(?:^|[;&|]\s*|\s)(?:"
+    r"rm\s+-[a-zA-Z]*[rf]"
+    r"|rimraf\b"
+    r"|shutil\.rmtree\b"
+    r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b"
+    r"|(?:npm|pnpm|yarn|bun)\s+run\s+[a-zA-Z0-9_:-]*build[a-zA-Z0-9_:-]*\b"
+    r"|(?:npm|pnpm|yarn|bun)\s+(?:ci|install)\b"
+    r"|(?:vue-tsc|tsc)\b(?:\s+[^;&|\n]*?\s)?(?:-b|--build)\b"
+    r"|(?:vite|next|nuxt|astro|svelte|turbo|webpack|rollup|esbuild|parcel|tsup|cargo|go|make|gradle|mvn)\s+build\b"
+    r"|\b[a-zA-Z0-9_-]+:build\b"
+    r"|pip3?\s+install\b"
+    r")",
+    re.I,
+)
+
+
+def is_mutating_verify_cmd(cmd: str) -> bool:
+    """Return True when a command likely writes/deletes shared build outputs (e.g. `rm -rf`, `vite build`, `tsc -b`)."""
+    return bool(_MUTATING_CMD_RX.search(str(cmd or "")))
+
+
+def _validate_reads_only_field(
+    entry: dict[str, Any],
+    *,
+    label: str,
+    errs: list[str],
+    cmd: str = "",
+) -> bool:
     if "reads_only" not in entry:
-        return True
+        return not is_mutating_verify_cmd(cmd)
     val = entry["reads_only"]
     if not isinstance(val, bool):
         errs.append(f"{label} reads_only must be a boolean")
-        return True
+        return not is_mutating_verify_cmd(cmd)
     return val
 
 
@@ -271,7 +299,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
         glabel = f"gate {gname or '<unnamed>'!r}"
         gcovers = _validate_covers_field(g.get("covers") if "covers" in g else None, label=glabel, required=False, errs=errs)
         gdeps = _validate_depends_on_field(g.get("depends_on") if "depends_on" in g else None, label=glabel, errs=errs)
-        greads_only = _validate_reads_only_field(g, label=glabel, errs=errs)
+        greads_only = _validate_reads_only_field(g, label=glabel, errs=errs, cmd=gcmd)
         gtimeout = _validate_timeout_s_field(g, label=glabel, errs=errs)
         if gname and gcmd:
             grow: dict[str, Any] = {
@@ -345,7 +373,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
                 elif ca not in varts:
                     varts.append(ca)
         vdeps = _validate_depends_on_field(v.get("depends_on") if "depends_on" in v else None, label=vlabel, errs=errs)
-        vreads_only = _validate_reads_only_field(v, label=vlabel, errs=errs)
+        vreads_only = _validate_reads_only_field(v, label=vlabel, errs=errs, cmd=vcmd)
         vtimeout = _validate_timeout_s_field(v, label=vlabel, errs=errs)
         if vname and vcmd and vcovers:
             vrow: dict[str, Any] = {
@@ -404,7 +432,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
             errs.append(f"{blabel} on_env_unavailable must be one of {sorted(BOUNDARY_ENV_POLICIES)} (got {bon_unavail!r})")
             bon_unavail = "warn_unverified"
         bdeps = _validate_depends_on_field(b.get("depends_on") if "depends_on" in b else None, label=blabel, errs=errs)
-        breads_only = _validate_reads_only_field(b, label=blabel, errs=errs)
+        breads_only = _validate_reads_only_field(b, label=blabel, errs=errs, cmd=bcmd)
         btimeout = _validate_timeout_s_field(b, label=blabel, errs=errs)
         if bname and bcmd and bcovers:
             brow: dict[str, Any] = {

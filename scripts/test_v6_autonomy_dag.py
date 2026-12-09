@@ -223,12 +223,20 @@ class TestWorktreePool(unittest.TestCase):
             {"slice_id": "sl-arch", "phase": "ABORTED", "branch": wt_archived["branch"], "updated_at": store.utc_now_iso()},
         )
 
-        # Mark dead PIDs on wt_dead_clean and wt_dead_dirty.
+        # Mark dead PIDs on wt_dead_clean (aged past grace period) and wt_dead_dirty.
         for rec in (wt_dead_clean, wt_dead_dirty):
             mpath = Path(rec["meta_path"])
             meta = json.loads(mpath.read_text(encoding="utf-8"))
             meta["creator_pid"] = 99999999
+            meta["created_epoch"] = time.time() - 600
             store.atomic_json(mpath, meta)
+
+        # Freshly provisioned worktree with exited CLI creator PID MUST NOT be pruned within grace period!
+        wt_fresh_cli = worktree.provision_worktree(self.repo, "fresh-cli", clone_deps=False)
+        fresh_mpath = Path(wt_fresh_cli["meta_path"])
+        fresh_meta = json.loads(fresh_mpath.read_text(encoding="utf-8"))
+        fresh_meta["creator_pid"] = 99999999
+        store.atomic_json(fresh_mpath, fresh_meta)
 
         # Make wt_dead_dirty dirty with an uncommitted file!
         (Path(wt_dead_dirty["path"]) / "uncommitted.txt").write_text("do not lose me\n", encoding="utf-8")
@@ -250,6 +258,7 @@ class TestWorktreePool(unittest.TestCase):
 
         self.assertNotIn(wt_active["path"], pruned_set)
         self.assertNotIn(wt_active_cli["path"], pruned_set)
+        self.assertNotIn(wt_fresh_cli["path"], pruned_set)
         self.assertNotIn(wt_dead_dirty["path"], pruned_set)
         self.assertNotIn(str(manual_wt.resolve()), pruned_set)
 
@@ -257,6 +266,7 @@ class TestWorktreePool(unittest.TestCase):
         self.assertTrue((Path(wt_dead_dirty["path"]) / "uncommitted.txt").is_file())
         self.assertTrue(Path(wt_active["path"]).is_dir())
         self.assertTrue(Path(wt_active_cli["path"]).is_dir())
+        self.assertTrue(Path(wt_fresh_cli["path"]).is_dir())
         self.assertTrue(manual_wt.is_dir())
 
         # Branches of pruned DONE slices remain intact in git refs for merging.

@@ -112,9 +112,9 @@
     },
     "regression_recheck_line_threshold": 120,
     "allow_same_family_second_reviewer_in_strict": true,
-    "primary_timeout_s": 300,
-    "secondary_timeout_s": 180,
-    "idle_timeout_s": 150,
+    "primary_timeout_s": 360,
+    "secondary_timeout_s": 240,
+    "idle_timeout_s": 0,
     "degrade_strict_on_secondary_failure": true
   },
   "sensitive_globs": [

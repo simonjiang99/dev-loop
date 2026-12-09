@@ -14,37 +14,6 @@ from . import policy, state as st
 SPECIMEN_MAX_BYTES = 4096
 DEFAULT_DIFF_MAX_BYTES = 262144
 
-_LOCKFILE_NAMES = frozenset({
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "npm-shrinkwrap.json",
-    "poetry.lock",
-    "pipfile.lock",
-    "uv.lock",
-    "cargo.lock",
-    "go.sum",
-    "composer.lock",
-    "gemfile.lock",
-    "podfile.lock",
-    "flake.lock",
-    "bun.lock",
-    "bun.lockb",
-})
-_LOCALE_PATH_RX = re.compile(
-    r"(?:^|/)(?:i18n|locales?|translations|messages|lang)/(?:.+/)?[^/]+\.json$"
-    r"|\.(?:po|mo|xlf|xliff)$",
-    re.I,
-)
-_ASSET_EXTS = frozenset({
-    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
-    ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".eot",
-    ".mp3", ".mp4", ".wav", ".webm", ".ogg",
-    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".wasm",
-    ".pyc", ".so", ".dylib", ".dll", ".exe", ".map",
-})
-_MINIFIED_SUFFIXES = (".min.js", ".min.css", ".min.mjs", ".min.cjs", ".bundle.js", ".chunk.js")
-_BULK_DATA_EXTS = frozenset({".snap", ".csv", ".tsv", ".ndjson", ".jsonl", ".parquet", ".sqlite", ".db"})
 _DIFF_SPLIT_RX = re.compile(r"(?m)(?=^diff --git )")
 _BINARY_FILES_RX = re.compile(r"^Binary files .+ and (.+) differ$")
 _DIFF_GIT_B_RX = re.compile(r'\s+"?b/(.+?)"?$')
@@ -104,26 +73,7 @@ def _clip_utf8_bytes(text: str, max_bytes: int) -> str:
 def _classify_diff_path(path: str, section_text: str = "") -> str:
     if "\nBinary files " in section_text or "\nGIT binary patch" in section_text:
         return "asset"
-    norm = policy.norm_path(path)
-    pol_classifier = getattr(policy, "classify_diff_path_kind", None)
-    if callable(pol_classifier):
-        kind = str(pol_classifier(norm) or "code")
-        if kind != "code":
-            return kind
-    low = norm.lower()
-    base = low.rsplit("/", 1)[-1]
-    if base in _LOCKFILE_NAMES or base.endswith(".lock"):
-        return "lockfile"
-    if _LOCALE_PATH_RX.search(low):
-        return "locale"
-    if any(base.endswith(suf) for suf in _MINIFIED_SUFFIXES):
-        return "asset"
-    ext = "." + base.rsplit(".", 1)[-1] if "." in base else ""
-    if ext in _ASSET_EXTS:
-        return "asset"
-    if ext in _BULK_DATA_EXTS or "/__snapshots__/" in f"/{low}/":
-        return "bulk_data"
-    return "code"
+    return policy.classify_diff_path_kind(path)
 
 
 def _extract_section_path(section: str) -> str:
@@ -270,7 +220,14 @@ def build_review_prompt(
     profile = slice_state.get("effective_profile", "standard")
     max_k = resolve_k_cap(profile, roles)
     verify = slice_state.get("verify") or {}
-    examiner = verify.get("examiner_changes") or {}
+    precheck = slice_state.get("precheck") or {}
+    target_tree = str(candidate_tree or verify.get("tree_sha") or precheck.get("tree_sha") or "")
+    if target_tree and verify.get("tree_sha") == target_tree and isinstance(verify.get("examiner_changes"), dict):
+        examiner = verify["examiner_changes"]
+    elif target_tree and precheck.get("tree_sha") == target_tree and isinstance(precheck.get("examiner_changes"), dict):
+        examiner = precheck["examiner_changes"]
+    else:
+        examiner = verify.get("examiner_changes") or precheck.get("examiner_changes") or {}
 
     non_goals = contract.get("non_goals") or []
     non_goals_block = "\n".join(f"- {ng}" for ng in non_goals) if non_goals else "- (none declared)"
@@ -607,7 +564,7 @@ def render_final_report(
     ex_any = list(examiner.get("config_changed") or []) + list(examiner.get("modified_or_renamed") or []) + list(examiner.get("deleted_tests") or [])
     if ex_any:
         label = "Examiner/test files modified (disclosed"
-        label += " to reviewers" if rev_status == "COMPLETED" else ", NOT LLM-reviewed"
+        label += " to reviewers" if (rev_status == "COMPLETED" and rev.get("examiner_disclosed") is not False) else ", NOT LLM-reviewed"
         label += "): " + ", ".join(f"`{p}`" for p in sorted(set(ex_any)))
         unverified.append(label)
     if del_reasons := slice_state.get("deleted_test_reasons"):
