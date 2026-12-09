@@ -1,4 +1,4 @@
-"""Pure v5.1 policy: manifest validation, suppression scanning, examiner disclosure, K-cap, and contract parsing.
+"""Pure v6 policy: manifest validation, monotonicity, DAG waves, boundaries, diff folding, suppression scanning, and contract parsing.
 
 Deterministic and side-effect free: stdlib only, zero file/subprocess/clock I/O.
 """
@@ -9,6 +9,7 @@ import ast
 import hashlib
 import io
 import json
+import math
 import re
 import shlex
 import tokenize
@@ -36,7 +37,72 @@ _GLOB_TOK = re.compile(r"\*\*/|/\*\*|\*\*|\*|\?|[^*?]+")
 _GLOB_MAP = {"**/": "(?:.*/)?", "/**": "(?:/.*)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 DEFAULT_PYTEST = ["python3", "-m", "pytest"]
-MANIFEST_KEYS = {"schema", "gate", "protect", "pytest", "suppressions", "verify", "repro", "examiner_configs"}
+MANIFEST_KEYS = {
+    "schema", "gate", "protect", "pytest", "suppressions",
+    "verify", "boundaries", "repro", "examiner_configs",
+}
+BOUNDARY_MODES = frozenset({"read_only_live", "sandbox_live", "container_smoke"})
+BOUNDARY_ENV_POLICIES = frozenset({"warn_unverified", "fail"})
+_GATE_KEYS = frozenset({"name", "cmd", "covers", "depends_on", "reads_only", "timeout_s"})
+_VERIFY_KEYS = frozenset({"name", "cmd", "covers", "artifacts", "depends_on", "reads_only", "timeout_s"})
+_BOUNDARY_KEYS = frozenset({
+    "name", "cmd", "covers", "mode", "vcr_fixture", "max_staleness_hours",
+    "on_env_unavailable", "timeout_s", "depends_on", "reads_only",
+})
+_CLEAN_BUILD_DIRS = frozenset({
+    "dist", "build", "out", ".next", ".nuxt", ".output", ".svelte-kit", ".vite",
+    ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "coverage", "__pycache__", "htmlcov", "target",
+})
+_CLEAN_RM_FLAGS = frozenset({"-r", "-f", "-rf", "-fr", "--recursive", "--force"})
+_LOCKFILE_NAMES = frozenset({
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    "bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock",
+    "conda-lock.yml", "cargo.lock", "go.sum", "gemfile.lock", "composer.lock",
+    "pubspec.lock", "podfile.lock", "package.resolved", "flake.lock", "mix.lock",
+    "gradle.lockfile", "packages.lock.json", "paket.lock", "berksfile.lock",
+})
+_LOCALE_DIRS = frozenset({"i18n", "l10n", "locale", "locales", "translations", "lang", "langs"})
+_LOCALE_ONLY_EXTS = frozenset({".po", ".pot", ".mo", ".xlf", ".xliff", ".arb", ".ftl", ".strings"})
+_LOCALE_DATA_EXTS = frozenset({".json", ".yaml", ".yml", ".toml", ".properties"})
+_LOCALE_FILE_RX = re.compile(
+    r"^(?:messages|translations|locale|strings)[._-][a-z]{2}(?:[_-][a-z0-9]+)?\.(?:json|ya?ml|properties)$",
+    re.I,
+)
+_ASSET_EXTS = frozenset({
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp", ".tif", ".tiff",
+    ".psd", ".ai", ".sketch", ".fig", ".icns", ".heic",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".mp4", ".webm", ".mov", ".avi", ".mkv",
+    ".pdf", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".wasm", ".bin", ".exe", ".dll", ".so", ".dylib", ".pyc", ".pyo", ".class", ".jar", ".whl", ".egg", ".dmg", ".pkg",
+    ".map",
+})
+_MINIFIED_SUFFIXES = (".min.js", ".min.css", ".min.mjs", ".min.cjs", ".bundle.js", ".chunk.js")
+_BULK_DATA_EXTS = frozenset({
+    ".csv", ".tsv", ".jsonl", ".ndjson", ".parquet", ".avro", ".arrow", ".feather", ".orc",
+    ".sqlite", ".sqlite3", ".db", ".dump", ".snap", ".har",
+})
+_BULK_DATA_DIRS = frozenset({
+    "__snapshots__", "snapshots", "fixtures", "cassettes", "vcr",
+    "testdata", "seed_data", "seeds", "datasets", "recordings",
+})
+_BULK_DIR_DATA_EXTS = frozenset({".json", ".xml", ".sql"})
+_DOC_EXTS = frozenset({".md", ".mdx", ".txt", ".rst", ".adoc"})
+_BOUNDARY_PATH_RX = re.compile(
+    r"(?:^|[/._-])(?:"
+    r"payments?|billing|checkout|stripe|xorpay|alipay|wechat[_-]?pay|paypal|paddle"
+    r"|webhooks?|callbacks?"
+    r"|http[_-]?clients?|api[_-]?clients?|fetch[_-]?clients?|rest[_-]?clients?|rpc[_-]?clients?|sdk[_-]?clients?|external[_-]?apis?|third[_-]?party|upstream"
+    r"|crawlers?|scrapers?|spiders?|harvesters?"
+    r")(?:$|[/._-])",
+    re.I,
+)
+_DOCKER_FILE_RX = re.compile(
+    r"(?:^|/)(?:dockerfile(?:\.[^/]+)?|[^/]+\.dockerfile|containerfile(?:\.[^/]+)?|(?:docker-)?compose(?:\.[^/]+)?\.ya?ml)$"
+    r"|(?:^|/)docker/",
+    re.I,
+)
 TOKEN_KINDS = {
     "noqa", "file-noqa", "type-ignore", "pyright-ignore", "pylint-disable", "nosec", "no-cover",
     "ts-ignore", "ts-nocheck", "ts-expect-error", "eslint-disable-next-line", "eslint-disable-line",
@@ -105,6 +171,63 @@ def is_blanket(token: str) -> bool:
     return (token.endswith(":*") or token.startswith("test-skip:") or token == "silent-except:bare") and token != "ts-expect-error:*"
 
 
+def _is_valid_rel_file_path(raw: str) -> bool:
+    ca = raw.strip()
+    if not ca or "\\" in ca or ca.startswith("/"):
+        return False
+    if any(seg in ("", ".", "..") for seg in ca.split("/")):
+        return False
+    return not any(ch in ca for ch in "*?[")
+
+
+def _validate_covers_field(raw: Any, *, label: str, required: bool, errs: list[str]) -> list[str]:
+    if raw is None and not required:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(c, str) and c.strip() for c in raw):
+        errs.append(f"{label} covers must be a {'non-empty ' if required else ''}list of globs")
+        return []
+    if required and not raw:
+        errs.append(f"{label} needs a non-empty list of covers globs")
+        return []
+    out: list[str] = []
+    for c in raw:
+        cg = norm_path(c)
+        if ce := validate_scope_glob(cg):
+            errs.append(f"{label} covers: {ce}")
+        elif cg not in out:
+            out.append(cg)
+    return out
+
+
+def _validate_depends_on_field(raw: Any, *, label: str, errs: list[str]) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(d, str) and d.strip() for d in raw):
+        errs.append(f"{label} depends_on must be a list of non-empty rule names")
+        return []
+    return list(dict.fromkeys(d.strip() for d in raw))
+
+
+def _validate_reads_only_field(entry: dict[str, Any], *, label: str, errs: list[str]) -> bool:
+    if "reads_only" not in entry:
+        return True
+    val = entry["reads_only"]
+    if not isinstance(val, bool):
+        errs.append(f"{label} reads_only must be a boolean")
+        return True
+    return val
+
+
+def _validate_timeout_s_field(entry: dict[str, Any], *, label: str, errs: list[str]) -> int | None:
+    if "timeout_s" not in entry:
+        return None
+    val = entry["timeout_s"]
+    if not (isinstance(val, int) and not isinstance(val, bool) and val > 0):
+        errs.append(f"{label} timeout_s must be a positive integer")
+        return None
+    return val
+
+
 def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
     if obj is None:
         return {
@@ -114,6 +237,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
             "pytest": list(DEFAULT_PYTEST),
             "suppressions": {"allow": []},
             "verify": [],
+            "boundaries": [],
             "repro": {},
             "examiner_configs": [],
         }, []
@@ -124,25 +248,53 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
         errs.append("schema must be 1")
     if unknown := sorted(set(obj) - MANIFEST_KEYS):
         errs.append(f"unknown top-level keys {unknown}")
-    gate, names = obj.get("gate", []), set()
-    if not isinstance(gate, list):
+
+    gate_raw, names = obj.get("gate", []), set()
+    gate_out: list[dict[str, Any]] = []
+    if not isinstance(gate_raw, list):
         errs.append("gate must be a list")
-        gate = []
-    for g in gate:
-        if not (isinstance(g, dict) and isinstance(g.get("name"), str) and g["name"].strip() and isinstance(g.get("cmd"), str) and g["cmd"].strip()):
+        gate_raw = []
+    for g in gate_raw:
+        if not isinstance(g, dict):
+            errs.append(f"gate entry must be an object: {g!r}")
+            continue
+        if extra_gk := sorted(set(g) - _GATE_KEYS):
+            errs.append(f"gate entry has unknown keys {extra_gk}: {g!r}")
+        gname = g.get("name").strip() if isinstance(g.get("name"), str) else ""
+        gcmd = g.get("cmd").strip() if isinstance(g.get("cmd"), str) else ""
+        if not gname or not gcmd:
             errs.append(f"gate entry needs non-empty string name and cmd: {g!r}")
-        elif g["name"].strip() in names:
+        elif gname in names:
             errs.append(f"duplicate gate name {g['name']!r}")
         else:
-            names.add(g["name"].strip())
+            names.add(gname)
+        glabel = f"gate {gname or '<unnamed>'!r}"
+        gcovers = _validate_covers_field(g.get("covers") if "covers" in g else None, label=glabel, required=False, errs=errs)
+        gdeps = _validate_depends_on_field(g.get("depends_on") if "depends_on" in g else None, label=glabel, errs=errs)
+        greads_only = _validate_reads_only_field(g, label=glabel, errs=errs)
+        gtimeout = _validate_timeout_s_field(g, label=glabel, errs=errs)
+        if gname and gcmd:
+            grow: dict[str, Any] = {
+                "name": gname,
+                "cmd": gcmd,
+                "covers": gcovers,
+                "depends_on": gdeps,
+                "reads_only": greads_only,
+            }
+            if gtimeout is not None:
+                grow["timeout_s"] = gtimeout
+            gate_out.append(grow)
+
     protect = obj.get("protect", [])
     if not (isinstance(protect, list) and all(isinstance(p, str) for p in protect)):
         errs.append("protect must be a list of strings")
         protect = []
     errs += [f"protect: {e}" for p in protect if (e := validate_scope_glob(p))]
+
     runner = obj.get("pytest", list(DEFAULT_PYTEST))
     if not (isinstance(runner, list) and runner and all(isinstance(x, str) and x.strip() for x in runner)):
         errs.append("pytest must be a non-empty list of strings")
+
     sup = obj.get("suppressions", {"allow": []})
     allow = sup.get("allow", []) if isinstance(sup, dict) else None
     if not isinstance(allow, list) or (isinstance(sup, dict) and set(sup) - {"allow"}):
@@ -159,6 +311,7 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
             errs.append(f"allow paths for {rule!r} must be a non-empty list of exact file paths")
         if not (isinstance(a, dict) and isinstance(a.get("reason"), str) and a["reason"].strip()):
             errs.append(f"allow entry for {rule!r} needs a non-empty reason")
+
     verify_raw = obj.get("verify", [])
     verify_out: list[dict[str, Any]] = []
     if not isinstance(verify_raw, list) or not isinstance(obj.get("repro", {}), dict):
@@ -168,27 +321,18 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
         if not isinstance(v, dict):
             errs.append(f"verify entry must be an object: {v!r}")
             continue
-        if extra_vk := sorted(set(v) - {"name", "cmd", "covers", "artifacts"}):
+        if extra_vk := sorted(set(v) - _VERIFY_KEYS):
             errs.append(f"verify entry has unknown keys {extra_vk}: {v!r}")
         vname = v.get("name").strip() if isinstance(v.get("name"), str) else ""
-        vcmd = v.get("cmd") if isinstance(v.get("cmd"), str) and v.get("cmd", "").strip() else ""
+        vcmd = v.get("cmd").strip() if isinstance(v.get("cmd"), str) else ""
         if not vname or not vcmd:
             errs.append(f"verify entry needs non-empty string name and cmd: {v!r}")
         elif vname in names:
             errs.append(f"duplicate gate/verify name {v['name']!r}")
         else:
             names.add(vname)
-        vcovers_raw = v.get("covers")
-        vcovers: list[str] = []
-        if not (isinstance(vcovers_raw, list) and vcovers_raw and all(isinstance(c, str) and c.strip() for c in vcovers_raw)):
-            errs.append(f"verify entry {vname or '<unnamed>'!r} needs a non-empty list of covers globs")
-        else:
-            for c in vcovers_raw:
-                cg = norm_path(c)
-                if ce := validate_scope_glob(cg):
-                    errs.append(f"verify covers: {ce}")
-                elif cg not in vcovers:
-                    vcovers.append(cg)
+        vlabel = f"verify {vname or '<unnamed>'!r}"
+        vcovers = _validate_covers_field(v.get("covers"), label=vlabel, required=True, errs=errs)
         varts_raw = v.get("artifacts", [])
         varts: list[str] = []
         if not isinstance(varts_raw, list) or not all(isinstance(a, str) for a in varts_raw):
@@ -196,28 +340,451 @@ def validate_manifest(obj: Any) -> tuple[dict[str, Any] | None, list[str]]:
         else:
             for a in varts_raw:
                 ca = a.strip()
-                if not ca or "\\" in ca or ca.startswith("/") or any(seg in ("", ".", "..") for seg in ca.split("/")) or any(ch in ca for ch in "*?["):
+                if not _is_valid_rel_file_path(ca):
                     errs.append(f"verify artifact {a!r} must be a normalized relative file path")
                 elif ca not in varts:
                     varts.append(ca)
+        vdeps = _validate_depends_on_field(v.get("depends_on") if "depends_on" in v else None, label=vlabel, errs=errs)
+        vreads_only = _validate_reads_only_field(v, label=vlabel, errs=errs)
+        vtimeout = _validate_timeout_s_field(v, label=vlabel, errs=errs)
         if vname and vcmd and vcovers:
-            verify_out.append({"name": vname, "cmd": vcmd, "covers": vcovers, "artifacts": varts})
+            vrow: dict[str, Any] = {
+                "name": vname,
+                "cmd": vcmd,
+                "covers": vcovers,
+                "artifacts": varts,
+                "depends_on": vdeps,
+                "reads_only": vreads_only,
+            }
+            if vtimeout is not None:
+                vrow["timeout_s"] = vtimeout
+            verify_out.append(vrow)
+
+    boundaries_raw = obj.get("boundaries", [])
+    boundaries_out: list[dict[str, Any]] = []
+    if not isinstance(boundaries_raw, list):
+        errs.append("boundaries must be a list")
+        boundaries_raw = []
+    for b in boundaries_raw:
+        if not isinstance(b, dict):
+            errs.append(f"boundary entry must be an object: {b!r}")
+            continue
+        if extra_bk := sorted(set(b) - _BOUNDARY_KEYS):
+            errs.append(f"boundary entry has unknown keys {extra_bk}: {b!r}")
+        bname = b.get("name").strip() if isinstance(b.get("name"), str) else ""
+        bcmd = b.get("cmd").strip() if isinstance(b.get("cmd"), str) else ""
+        if not bname or not bcmd:
+            errs.append(f"boundary entry needs non-empty string name and cmd: {b!r}")
+        elif bname in names:
+            errs.append(f"duplicate gate/verify/boundary name {b['name']!r}")
+        else:
+            names.add(bname)
+        blabel = f"boundary {bname or '<unnamed>'!r}"
+        bcovers = _validate_covers_field(b.get("covers"), label=blabel, required=True, errs=errs)
+        bmode = b.get("mode", "read_only_live")
+        if not isinstance(bmode, str) or bmode not in BOUNDARY_MODES:
+            errs.append(f"{blabel} mode must be one of {sorted(BOUNDARY_MODES)} (got {bmode!r})")
+            bmode = "read_only_live"
+        bvcr: str | None = None
+        if "vcr_fixture" in b:
+            raw_vcr = b["vcr_fixture"]
+            if not isinstance(raw_vcr, str) or not _is_valid_rel_file_path(raw_vcr):
+                errs.append(f"{blabel} vcr_fixture {raw_vcr!r} must be a normalized relative file path")
+            else:
+                bvcr = raw_vcr.strip()
+        bstaleness: float | None = None
+        if "max_staleness_hours" in b:
+            raw_st = b["max_staleness_hours"]
+            if not (isinstance(raw_st, (int, float)) and not isinstance(raw_st, bool) and math.isfinite(raw_st) and raw_st > 0):
+                errs.append(f"{blabel} max_staleness_hours must be a positive number")
+            else:
+                bstaleness = float(raw_st)
+        bon_unavail = b.get("on_env_unavailable", "warn_unverified")
+        if not isinstance(bon_unavail, str) or bon_unavail not in BOUNDARY_ENV_POLICIES:
+            errs.append(f"{blabel} on_env_unavailable must be one of {sorted(BOUNDARY_ENV_POLICIES)} (got {bon_unavail!r})")
+            bon_unavail = "warn_unverified"
+        bdeps = _validate_depends_on_field(b.get("depends_on") if "depends_on" in b else None, label=blabel, errs=errs)
+        breads_only = _validate_reads_only_field(b, label=blabel, errs=errs)
+        btimeout = _validate_timeout_s_field(b, label=blabel, errs=errs)
+        if bname and bcmd and bcovers:
+            brow: dict[str, Any] = {
+                "name": bname,
+                "cmd": bcmd,
+                "covers": bcovers,
+                "mode": bmode,
+                "on_env_unavailable": bon_unavail,
+                "depends_on": bdeps,
+                "reads_only": breads_only,
+            }
+            if bvcr is not None:
+                brow["vcr_fixture"] = bvcr
+            if bstaleness is not None:
+                brow["max_staleness_hours"] = bstaleness
+            if btimeout is not None:
+                brow["timeout_s"] = btimeout
+            boundaries_out.append(brow)
+
     ex_cfg = obj.get("examiner_configs", [])
     if not (isinstance(ex_cfg, list) and all(isinstance(x, str) and x.strip() for x in ex_cfg)):
         errs.append("examiner_configs must be a list of glob strings")
         ex_cfg = []
+
+    all_rules = gate_out + verify_out + boundaries_out
+    if not errs and all_rules:
+        try:
+            plan_verify_waves(all_rules)
+        except ValueError as exc:
+            errs.append(f"depends_on: {exc}")
+
     if errs:
         return None, errs
     return {
         "schema": 1,
-        "gate": [{"name": g["name"].strip(), "cmd": g["cmd"].strip()} for g in gate],
+        "gate": gate_out,
         "protect": list(protect),
         "pytest": list(runner),
         "suppressions": {"allow": allow},
         "verify": verify_out,
+        "boundaries": boundaries_out,
         "repro": obj.get("repro", {}),
         "examiner_configs": list(ex_cfg),
     }, []
+
+
+def _missing_covers(base_covers: list[str], cand_covers: list[str]) -> list[str]:
+    cand_set = set(cand_covers)
+    broad_prefixes = [
+        cg[:-2]
+        for cg in cand_covers
+        if cg.endswith("/**") and not any(ch in cg[:-3] for ch in "*?[")
+    ]
+    missing: list[str] = []
+    for bg in base_covers:
+        if bg in cand_set:
+            continue
+        if any(bg.startswith(pref) for pref in broad_prefixes):
+            continue
+        if not any(ch in bg for ch in "*?[") and match_globs([bg], cand_covers):
+            continue
+        missing.append(bg)
+    return missing
+
+
+def is_monotonic_manifest_change(
+    base_manifest: dict[str, Any] | None,
+    cand_manifest: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    """Return (True, []) iff cand_manifest is valid and only preserves or strengthens base_manifest."""
+    base_norm, base_errs = validate_manifest(base_manifest)
+    if base_norm is None or base_errs:
+        return False, [f"invalid base manifest: {e}" for e in base_errs]
+    cand_norm, cand_errs = validate_manifest(cand_manifest)
+    if cand_norm is None or cand_errs:
+        return False, [f"invalid candidate manifest: {e}" for e in cand_errs]
+
+    reasons: list[str] = []
+
+    cand_gates = {g["name"]: g for g in cand_norm["gate"]}
+    for bg in base_norm["gate"]:
+        name = bg["name"]
+        cg = cand_gates.get(name)
+        if cg is None:
+            reasons.append(f"gate {name!r} was removed")
+            continue
+        if cg["cmd"] != bg["cmd"]:
+            reasons.append(f"gate {name!r} cmd changed")
+        base_cov = bg["covers"]
+        cand_cov = cg["covers"]
+        if not base_cov and cand_cov:
+            reasons.append(f"gate {name!r} added covers restriction {cand_cov}")
+        elif base_cov and cand_cov:
+            if miss := _missing_covers(base_cov, cand_cov):
+                reasons.append(f"gate {name!r} covers narrowed (missing {miss})")
+
+    cand_verify = {v["name"]: v for v in cand_norm["verify"]}
+    for bv in base_norm["verify"]:
+        name = bv["name"]
+        cv = cand_verify.get(name)
+        if cv is None:
+            reasons.append(f"verify rule {name!r} was removed")
+            continue
+        if cv["cmd"] != bv["cmd"]:
+            reasons.append(f"verify rule {name!r} cmd changed")
+        if miss := _missing_covers(bv["covers"], cv["covers"]):
+            reasons.append(f"verify rule {name!r} covers weakened (missing {miss})")
+        if miss_arts := sorted(set(bv["artifacts"]) - set(cv["artifacts"])):
+            reasons.append(f"verify rule {name!r} removed artifacts {miss_arts}")
+
+    base_protect = {norm_path(p) for p in base_norm["protect"]}
+    cand_protect = {norm_path(p) for p in cand_norm["protect"]}
+    if dropped_prot := sorted(base_protect - cand_protect):
+        reasons.append(f"protect globs removed: {dropped_prot}")
+
+    cand_bounds = {b["name"]: b for b in cand_norm["boundaries"]}
+    for bb in base_norm["boundaries"]:
+        name = bb["name"]
+        cb = cand_bounds.get(name)
+        if cb is None:
+            reasons.append(f"boundary rule {name!r} was removed")
+            continue
+        if cb["cmd"] != bb["cmd"]:
+            reasons.append(f"boundary rule {name!r} cmd changed")
+        if miss := _missing_covers(bb["covers"], cb["covers"]):
+            reasons.append(f"boundary rule {name!r} covers weakened (missing {miss})")
+        if cb["mode"] != bb["mode"]:
+            reasons.append(f"boundary rule {name!r} mode changed ({bb['mode']!r} -> {cb['mode']!r})")
+        if bb["on_env_unavailable"] == "fail" and cb["on_env_unavailable"] != "fail":
+            reasons.append(f"boundary rule {name!r} weakened on_env_unavailable from 'fail' to {cb['on_env_unavailable']!r}")
+        if "vcr_fixture" in bb and cb.get("vcr_fixture") != bb["vcr_fixture"]:
+            reasons.append(f"boundary rule {name!r} vcr_fixture changed or removed")
+        if "max_staleness_hours" in bb:
+            cand_st = cb.get("max_staleness_hours")
+            if cand_st is None or cand_st > bb["max_staleness_hours"]:
+                reasons.append(f"boundary rule {name!r} weakened max_staleness_hours")
+
+    base_allow_pairs = {
+        (a["rule"], norm_path(p))
+        for a in (base_norm["suppressions"].get("allow") or [])
+        for p in (a.get("paths") or [])
+    }
+    cand_allow_pairs = {
+        (a["rule"], norm_path(p))
+        for a in (cand_norm["suppressions"].get("allow") or [])
+        for p in (a.get("paths") or [])
+    }
+    if added_allow := sorted(cand_allow_pairs - base_allow_pairs):
+        formatted = [f"{rule}@{path}" for rule, path in added_allow]
+        reasons.append(f"suppressions.allow expanded: {formatted}")
+
+    if cand_norm["pytest"] != base_norm["pytest"]:
+        reasons.append(f"pytest command changed ({base_norm['pytest']!r} -> {cand_norm['pytest']!r})")
+
+    base_ex = {norm_path(g) for g in base_norm["examiner_configs"]}
+    cand_ex = {norm_path(g) for g in cand_norm["examiner_configs"]}
+    if dropped_ex := sorted(base_ex - cand_ex):
+        reasons.append(f"examiner_configs globs removed: {dropped_ex}")
+
+    return (len(reasons) == 0), reasons
+
+
+def _split_and_segments(cmd: str) -> list[str]:
+    """Split a shell command on top-level `&&` outside quotes and parentheses."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    paren_depth = 0
+    i, n = 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0 and ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+            segments.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    return segments
+
+
+def _normalize_segment_whitespace(segment: str) -> str:
+    """Collapse unquoted whitespace runs to single spaces while preserving quoted strings."""
+    out: list[str] = []
+    quote: str | None = None
+    pending_space = False
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                out.append(segment[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in " \t\r\n":
+            if out:
+                pending_space = True
+            i += 1
+            continue
+        if pending_space:
+            out.append(" ")
+            pending_space = False
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(segment[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_harmless_build_clean_segment(segment: str) -> bool:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return False
+    if len(tokens) < 2 or tokens[0] != "rm":
+        return False
+    targets: list[str] = []
+    for tok in tokens[1:]:
+        if tok == "--":
+            continue
+        if tok.startswith("-"):
+            if tok not in _CLEAN_RM_FLAGS:
+                return False
+            continue
+        targets.append(tok)
+    if not targets:
+        return False
+    for raw_target in targets:
+        if raw_target.startswith("/") or any(ch in raw_target for ch in "*?[$`~"):
+            return False
+        cleaned = raw_target.replace("\\", "/")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        cleaned = cleaned.rstrip("/")
+        if not cleaned or ".." in cleaned.split("/"):
+            return False
+        if cleaned.rsplit("/", 1)[-1] not in _CLEAN_BUILD_DIRS:
+            return False
+    return True
+
+
+def _normalize_cd_segment(segment: str) -> str:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return segment
+    if len(tokens) != 2 or tokens[0] != "cd":
+        return segment
+    target = tokens[1]
+    if target in (".", "..", "/") or target.startswith("/") or any(ch in target for ch in "$`~*?"):
+        return segment
+    norm_t = target.replace("\\", "/")
+    while norm_t.startswith("./") and len(norm_t) > 2:
+        norm_t = norm_t[2:]
+    norm_t = norm_t.rstrip("/") or "."
+    quoted = shlex.quote(norm_t) if any(c in norm_t for c in " \t'\"") else norm_t
+    return f"cd {quoted}"
+
+
+def canonicalize_cmd(cmd: str) -> str:
+    """Normalize whitespace and harmless leading build-clean prefixes while preserving `cd` context."""
+    raw = str(cmd or "").strip()
+    if not raw:
+        return ""
+    raw_segments = [_normalize_segment_whitespace(seg) for seg in _split_and_segments(raw)]
+    segments = [_normalize_cd_segment(seg) for seg in raw_segments if seg]
+    if not segments:
+        return ""
+    cd_prefix: list[str] = []
+    idx = 0
+    while idx < len(segments) - 1:
+        seg = segments[idx]
+        if seg.startswith("cd "):
+            cd_prefix.append(seg)
+            idx += 1
+            continue
+        if _is_harmless_build_clean_segment(seg):
+            idx += 1
+            continue
+        break
+    return " && ".join(cd_prefix + segments[idx:])
+
+
+def plan_verify_waves(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Topological sort of check items by `depends_on` into concurrent waves.
+
+    Preserves deterministic input order, isolates `reads_only=False` checks into solo waves,
+    and raises ValueError on invalid/duplicate names, unknown dependencies, or cycles.
+    """
+    if not items:
+        return []
+    by_name: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError(f"verify wave item must be a dict: {item!r}")
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"verify wave item missing non-empty name: {item!r}")
+        name = raw_name.strip()
+        if name in by_name:
+            raise ValueError(f"duplicate verify item name {name!r}")
+        by_name[name] = item
+        order.append(name)
+
+    in_degree: dict[str, int] = {name: 0 for name in order}
+    dependents: dict[str, list[str]] = {name: [] for name in order}
+    for name in order:
+        raw_deps = by_name[name].get("depends_on") or []
+        if not isinstance(raw_deps, (list, tuple)):
+            raise ValueError(f"depends_on for {name!r} must be a list")
+        deps = list(dict.fromkeys(str(d).strip() for d in raw_deps if str(d).strip()))
+        for dep in deps:
+            if dep == name:
+                raise ValueError(f"dependency cycle: {name!r} depends on itself")
+            if dep not in by_name:
+                raise ValueError(f"unknown dependency {dep!r} referenced by {name!r}")
+            dependents[dep].append(name)
+            in_degree[name] += 1
+
+    remaining = set(order)
+    waves: list[list[dict[str, Any]]] = []
+    while remaining:
+        ready = [name for name in order if name in remaining and in_degree[name] == 0]
+        if not ready:
+            raise ValueError(f"dependency cycle detected among: {', '.join(sorted(remaining))}")
+        if bool(by_name[ready[0]].get("reads_only", True)):
+            batch = [name for name in ready if bool(by_name[name].get("reads_only", True))]
+        else:
+            batch = [ready[0]]
+        waves.append([by_name[name] for name in batch])
+        for name in batch:
+            remaining.remove(name)
+            for child in dependents[name]:
+                in_degree[child] -= 1
+    return waves
 
 
 def select_verify_rules(verify_rules: Iterable[dict[str, Any]], changed_files: Iterable[str]) -> list[dict[str, Any]]:
@@ -226,14 +793,96 @@ def select_verify_rules(verify_rules: Iterable[dict[str, Any]], changed_files: I
     for v in verify_rules:
         norm_covers = list(dict.fromkeys(norm_path(c) for c in (v.get("covers") or []) if str(c).strip()))
         if matched := match_globs(files, norm_covers):
-            out.append({
+            row: dict[str, Any] = {
                 "name": v["name"],
                 "cmd": v["cmd"],
                 "covers": norm_covers,
                 "artifacts": list(v.get("artifacts") or []),
+                "depends_on": list(v.get("depends_on") or []),
+                "reads_only": bool(v.get("reads_only", True)),
                 "matched": matched,
-            })
+            }
+            if v.get("timeout_s") is not None:
+                row["timeout_s"] = v["timeout_s"]
+            out.append(row)
     return out
+
+
+def select_boundary_rules(boundary_rules: Iterable[dict[str, Any]], changed_files: Iterable[str]) -> list[dict[str, Any]]:
+    files = list(changed_files)
+    out: list[dict[str, Any]] = []
+    for b in boundary_rules:
+        norm_covers = list(dict.fromkeys(norm_path(c) for c in (b.get("covers") or []) if str(c).strip()))
+        if matched := match_globs(files, norm_covers):
+            row: dict[str, Any] = {
+                "name": b["name"],
+                "cmd": b["cmd"],
+                "covers": norm_covers,
+                "mode": str(b.get("mode") or "read_only_live"),
+                "on_env_unavailable": str(b.get("on_env_unavailable") or "warn_unverified"),
+                "depends_on": list(b.get("depends_on") or []),
+                "reads_only": bool(b.get("reads_only", True)),
+                "matched": matched,
+            }
+            if b.get("vcr_fixture"):
+                row["vcr_fixture"] = str(b["vcr_fixture"])
+            if b.get("max_staleness_hours") is not None:
+                row["max_staleness_hours"] = b["max_staleness_hours"]
+            if b.get("timeout_s") is not None:
+                row["timeout_s"] = b["timeout_s"]
+            out.append(row)
+    return out
+
+
+def detect_unconfigured_boundaries(
+    changed_files: Iterable[str],
+    boundary_rules: Iterable[dict[str, Any]],
+) -> list[str]:
+    """Flag changed files matching external boundary heuristics not covered by any boundary rule."""
+    files = sorted({norm_path(f) for f in changed_files if norm_path(f)})
+    if not files:
+        return []
+    covered_globs = [
+        norm_path(c)
+        for b in boundary_rules
+        for c in (b.get("covers") or [])
+        if str(c).strip()
+    ]
+    covered_files = set(match_globs(files, covered_globs)) if covered_globs else set()
+    flagged: list[str] = []
+    for path in files:
+        if path in covered_files:
+            continue
+        base = path.rsplit("/", 1)[-1]
+        ext = "." + base.rsplit(".", 1)[-1].lower() if "." in base else ""
+        if ext in _DOC_EXTS or _TEST_PATH_RX.search(path):
+            continue
+        if _DOCKER_FILE_RX.search(path) or _BOUNDARY_PATH_RX.search(path):
+            flagged.append(path)
+    return flagged
+
+
+def classify_diff_path_kind(path: str) -> str:
+    """Classify a diff path for smart review diff folding: lockfile|locale|asset|bulk_data|code."""
+    p = norm_path(path)
+    low = p.lower()
+    base = low.rsplit("/", 1)[-1]
+    dir_parts = set(low.split("/")[:-1])
+    ext = "." + base.rsplit(".", 1)[-1] if "." in base else ""
+
+    if base in _LOCKFILE_NAMES or base.endswith(".lock"):
+        return "lockfile"
+    if ext in _LOCALE_ONLY_EXTS:
+        return "locale"
+    if ext in _LOCALE_DATA_EXTS and (bool(dir_parts & _LOCALE_DIRS) or bool(_LOCALE_FILE_RX.match(base))):
+        return "locale"
+    if ext in _ASSET_EXTS or any(base.endswith(suf) for suf in _MINIFIED_SUFFIXES):
+        return "asset"
+    if ext in _BULK_DATA_EXTS:
+        return "bulk_data"
+    if ext in _BULK_DIR_DATA_EXTS and bool(dir_parts & _BULK_DATA_DIRS):
+        return "bulk_data"
+    return "code"
 
 
 def check_protect_hits(changed_files: Iterable[str], manifest_protect: Iterable[str]) -> list[str]:

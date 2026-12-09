@@ -1,4 +1,4 @@
-"""Pure v5.1 slice state machine, profile boundaries, and invariants.
+"""Pure v6 slice state machine, profile boundaries, risk tiers, and invariants.
 
 Deterministic and side-effect free: stdlib only, zero file/subprocess/clock I/O.
 """
@@ -11,9 +11,11 @@ from . import policy
 
 SCHEMA_VERSION = 5
 
-PROFILES = ("smoke", "standard", "strict")
-PROFILE_RANK = {"smoke": 0, "standard": 1, "strict": 2}
+PROFILES = ("spike", "smoke", "standard", "strict")
+PROFILE_RANK = {"spike": 0, "smoke": 0, "standard": 1, "strict": 2}
 PROFILE_ALIASES = {
+    "spike": "spike",
+    "plan": "spike",
     "l0": "smoke",
     "smoke": "smoke",
     "l1": "standard",
@@ -23,9 +25,89 @@ PROFILE_ALIASES = {
     "strict": "strict",
     "high": "strict",
 }
-PROFILE_K = {"smoke": 3, "standard": 5, "strict": 8}
-PROFILE_REVIEWERS = {"smoke": 0, "standard": 1, "strict": 2}
-PROFILE_PLAN_REVIEWERS = {"smoke": 0, "standard": 0, "strict": 1}
+PROFILE_K = {"spike": 5, "smoke": 3, "standard": 5, "strict": 8}
+PROFILE_REVIEWERS = {"spike": 1, "smoke": 0, "standard": 1, "strict": 2}
+PROFILE_PLAN_REVIEWERS = {"spike": 1, "smoke": 0, "standard": 0, "strict": 1}
+
+_SPIKE_DOC_EXTS = frozenset({
+    ".md", ".mdx", ".txt", ".rst", ".adoc", ".org",
+    ".mmd", ".mermaid", ".puml", ".dot",
+    ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf",
+})
+_IN_FLIGHT_REVIEWER_STATUSES = frozenset({"RUNNING", "EXTERNAL_PENDING"})
+
+_GREEN_PAUSE_REASONS = frozenset({
+    "MONOTONIC_MANIFEST_ENHANCEMENT",
+    "MONOTONIC_MANIFEST_AUTO_APPROVED",
+    "SECONDARY_REVIEWER_DEGRADED",
+    "PARTIAL_QUORUM_DEGRADED",
+    "BOUNDARY_ENV_UNAVAILABLE",
+    "UNCONFIGURED_BOUNDARY_WARN",
+    "SKIPPED_QUOTA",
+    "SKIPPED_SMOKE",
+    "SKIPPED_PROFILE",
+    "VERIFY_REQUIRED",
+    "VERIFY_STALE",
+    "REVIEW_REQUIRED",
+    "REVIEW_PROFILE_UPGRADED",
+    "STRICT_DELTA_REVIEW_REQUIRED",
+    "DELETED_TEST_REASON_REQUIRED",
+    "CHECKS_FAILED",
+    "VERIFY_MUTATED_TREE",
+    "ACCEPTANCE_NOT_RED_AT_BASE",
+    "ACCEPTANCE_REQUIRED_FOR_PROFILE",
+})
+_YELLOW_PAUSE_REASONS = frozenset({
+    "BRANCH_BUDGET_EXCEEDED",
+    "INSUFFICIENT_STRICT_REVIEWERS",
+    "NO_ELIGIBLE_REVIEWER_FAMILY",
+    "ALL_REVIEWERS_FAILED",
+    "WORKTREE_LOCKED",
+    "SLICE_ALREADY_ACTIVE",
+    "BRANCH_MISMATCH",
+    "SLICE_ALREADY_CLOSED",
+    "NO_ACTIVE_SLICE",
+    "AUTHOR_FAMILY_REQUIRED",
+    "INVALID_ACCEPTANCE",
+    "INVALID_PROFILE",
+    "INVALID_DISPOSITION",
+    "UNKNOWN_FINDING",
+    "UNKNOWN_DELETED_TEST",
+    "MISSING_TARGET",
+    "NOTE_REQUIRED",
+    "USER_SAID_REQUIRED",
+    "BOUNDARY_DRIFT_WARN",
+    "VLM_REVIEW_NEEDED",
+})
+_RED_PAUSE_REASONS = frozenset({
+    "PROTECT_APPROVAL_REQUIRED",
+    "STRICT_BLOCKER_DECISION_REQUIRED",
+    "SUPPRESSION_APPROVAL_REQUIRED",
+    "UNAUTHORIZED_SUPPRESSIONS",
+    "MAIN_BRANCH_FORBIDDEN",
+    "INVALID_BASE_MANIFEST",
+    "MANIFEST_WEAKENED",
+    "PROTECTED_PATH_MODIFIED",
+    "DESTRUCTIVE_ACTION_REQUIRED",
+    "SECRET_EXPOSURE_DETECTED",
+})
+
+
+def risk_tier_for_pause(reason: str) -> str:
+    """Map a pause/halt reason to Risk-Budget Autonomy tier: 'green' | 'yellow' | 'red'.
+
+    Unknown or empty pause reasons fail closed to 'red'.
+    """
+    key = str(reason or "").strip().upper()
+    if not key:
+        return "red"
+    if key in _RED_PAUSE_REASONS:
+        return "red"
+    if key in _GREEN_PAUSE_REASONS:
+        return "green"
+    if key in _YELLOW_PAUSE_REASONS:
+        return "yellow"
+    return "red"
 
 
 def normalize_profile(raw: str | None) -> str:
@@ -33,7 +115,7 @@ def normalize_profile(raw: str | None) -> str:
         return "standard"
     key = str(raw).strip().lower()
     if key not in PROFILE_ALIASES:
-        raise ValueError(f"Unsupported profile {raw!r}; expected smoke|standard|strict (or L0|L1|L2)")
+        raise ValueError(f"Unsupported profile {raw!r}; expected spike|smoke|standard|strict (or plan|L0|L1|L2)")
     return PROFILE_ALIASES[key]
 
 
@@ -61,6 +143,8 @@ def compute_effective_profile(
     Rules:
     - Any touch of manifest.protect, .devloop/manifest.json, or sensitive_globs -> strict (L2).
     - Explicit user_requested_strict -> strict (L2).
+    - spike (plan/doc/research) eligibility: diff ONLY touches doc/plan/diagram files (no code,
+      tests, or harness configs). Otherwise auto-elevate to standard (L1).
     - smoke (L0) eligibility: diff ONLY adds new files ('A') or modifies '*.md', AND no file
       hits examiner config globs (.devloop/manifest.json / HARNESS_CONFIG_GLOBS / sensitive / protect).
       Otherwise auto-elevate to standard (L1) without error.
@@ -89,6 +173,21 @@ def compute_effective_profile(
         return "standard", reasons
 
     config_globs = list(policy.HARNESS_CONFIG_GLOBS) + list(extra_config_globs) + [".devloop/manifest.json"]
+    if norm_req == "spike":
+        for _, path in entries:
+            if policy.match_globs([path], config_globs):
+                reasons.append(f"spike_ineligible_config:{path}")
+                return "standard", reasons
+            if policy._TEST_PATH_RX.search(path):
+                reasons.append(f"spike_ineligible_test:{path}")
+                return "standard", reasons
+            base = path.rsplit("/", 1)[-1]
+            ext = ("." + base.rsplit(".", 1)[-1].lower()) if "." in base else ""
+            if ext not in _SPIKE_DOC_EXTS:
+                reasons.append(f"spike_ineligible_non_doc:{path}")
+                return "standard", reasons
+        return "spike", reasons
+
     for code, path in entries:
         if policy.match_globs([path], config_globs):
             reasons.append(f"smoke_ineligible_config:{path}")
@@ -263,6 +362,8 @@ def unresolved_strict_blockers(
 
 def check_acceptance_floor(state: dict[str, Any], *, has_base_gates: bool) -> str | None:
     eff = state.get("effective_profile", "standard")
+    if eff == "spike":
+        return None
     kinds = {str(a.get("kind") or "").lower() for a in (state.get("contract") or {}).get("acceptance") or []}
     if eff == "smoke" and not (kinds & {"pass", "show"}):
         return "Profile `smoke` (L0) requires at least one `pass:` or `show:` acceptance check."
@@ -275,10 +376,37 @@ def review_required(state: dict[str, Any]) -> bool:
     return PROFILE_REVIEWERS.get(state.get("effective_profile", "standard"), 1) > 0
 
 
+def _primary_only_degrade_ok(state: dict[str, Any], rev: dict[str, Any]) -> bool:
+    """True when >=1 cross-family reviewer succeeded and the 2nd reviewer finished in a non-OK state."""
+    reviewers = rev.get("reviewers") or {}
+    if not isinstance(reviewers, dict) or not reviewers:
+        return False
+    author_family = str((state.get("contract") or {}).get("author_family") or "").strip().lower()
+    ok_cross = 0
+    failed_other = 0
+    for info in reviewers.values():
+        if not isinstance(info, dict):
+            continue
+        status = str(info.get("status") or "").strip().upper()
+        if status in _IN_FLIGHT_REVIEWER_STATUSES:
+            return False
+        if status == "OK":
+            fam = str(info.get("family") or "").strip().lower()
+            is_same_family = bool(info.get("same_family_blind")) or (bool(author_family) and fam == author_family)
+            if fam and not is_same_family:
+                ok_cross += 1
+        elif status:
+            failed_other += 1
+    if ok_cross < 1:
+        return False
+    return failed_other >= 1 or bool(rev.get("partial_quorum"))
+
+
 def _code_review_gap(
     state: dict[str, Any],
     *,
     strict_delta_required: bool = False,
+    allow_primary_only_on_secondary_failure: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     """Check whether code review satisfies current effective_profile. Returns (reason_code, detail)."""
     if not review_required(state):
@@ -304,13 +432,20 @@ def _code_review_gap(
             }
         return None, {}
 
+    degraded_ok = (
+        eff == "strict"
+        and allow_primary_only_on_secondary_failure
+        and _primary_only_degrade_ok(state, rev)
+    )
+
     if rev_status != "COMPLETED":
         if eff == "strict" and waived and rev_status in ("PAUSED_QUOTA", "FAILED", "INSUFFICIENT"):
             return None, {}
-        return "REVIEW_REQUIRED", {
-            "review_status": rev_status,
-            "hint": "Run `loop.py review` before finishing.",
-        }
+        if not (rev_status == "INSUFFICIENT" and degraded_ok):
+            return "REVIEW_REQUIRED", {
+                "review_status": rev_status,
+                "hint": "Run `loop.py review` before finishing.",
+            }
 
     rev_prof = str(rev.get("profile") or "standard")
     if PROFILE_RANK.get(rev_prof, 1) < PROFILE_RANK.get(eff, 1) and not waived:
@@ -322,7 +457,7 @@ def _code_review_gap(
 
     needed = PROFILE_REVIEWERS.get(eff, 1)
     ok_fams = ok_reviewer_families(rev)
-    if len(ok_fams) < needed and not waived:
+    if len(ok_fams) < needed and not waived and not degraded_ok:
         return "INSUFFICIENT_STRICT_REVIEWERS" if eff == "strict" else "REVIEW_REQUIRED", {
             "needed": needed,
             "completed_families": ok_fams,
@@ -347,6 +482,7 @@ def can_finish(
     has_base_gates: bool = False,
     strict_delta_required: bool = False,
     require_review: bool = True,
+    allow_primary_only_on_secondary_failure: bool = False,
 ) -> tuple[bool, str | None, dict[str, Any]]:
     """Pure pre-finish gate check. Returns (ok, reason_code, detail)."""
     if state.get("phase") in ("DONE", "ABORTED"):
@@ -379,7 +515,11 @@ def can_finish(
             "hint": "Record a reason for each deleted existing test via `loop.py decide --deleted-test <path> --note \"...\"`.",
         }
     if require_review:
-        gap_code, gap_detail = _code_review_gap(state, strict_delta_required=strict_delta_required)
+        gap_code, gap_detail = _code_review_gap(
+            state,
+            strict_delta_required=strict_delta_required,
+            allow_primary_only_on_secondary_failure=allow_primary_only_on_secondary_failure,
+        )
         if gap_code:
             return False, gap_code, gap_detail
     if blockers := unresolved_strict_blockers(state, current_tree=current_tree):
@@ -407,6 +547,7 @@ def _pause_next_step(state: dict[str, Any], cli_cmd: str) -> dict[str, Any] | No
     if state.get("phase") != "PAUSED_FOR_DECISION":
         return None
     reason = str(state.get("pause_reason") or "")
+    tier = risk_tier_for_pause(reason)
     detail = state.get("pause_detail") if isinstance(state.get("pause_detail"), dict) else {}
     if reason == "PROTECT_APPROVAL_REQUIRED":
         paths = list(detail.get("paths") or unresolved_protect_hits(state))
@@ -414,6 +555,7 @@ def _pause_next_step(state: dict[str, Any], cli_cmd: str) -> dict[str, Any] | No
         return {
             "action": "PAUSED_FOR_DECISION",
             "reason": reason,
+            "risk_tier": tier,
             "command": f'{cli_cmd} approve --kind protect --target {target} --user-said "<approval>"',
             "summary": f"Protected path modified ({', '.join(paths)}); needs human approval.",
         }
@@ -423,6 +565,7 @@ def _pause_next_step(state: dict[str, Any], cli_cmd: str) -> dict[str, Any] | No
         return {
             "action": "PAUSED_FOR_DECISION",
             "reason": reason,
+            "risk_tier": tier,
             "command": f'{cli_cmd} approve --kind suppression --target "{target}" --user-said "<approval>"',
             "summary": "Suppression marker requires human waiver or removal.",
         }
@@ -430,6 +573,7 @@ def _pause_next_step(state: dict[str, Any], cli_cmd: str) -> dict[str, Any] | No
         return {
             "action": "PAUSED_FOR_DECISION",
             "reason": reason,
+            "risk_tier": tier,
             "command": f'{cli_cmd} approve --kind budget --target branch --user-said "<approval>"',
             "summary": f"Branch review budget reached ({detail.get('error') or 'limit exceeded'}); needs human approval.",
         }
@@ -437,6 +581,7 @@ def _pause_next_step(state: dict[str, Any], cli_cmd: str) -> dict[str, Any] | No
         return {
             "action": "PAUSED_FOR_DECISION",
             "reason": reason,
+            "risk_tier": tier,
             "command": f'{cli_cmd} approve --kind review --target {reason.lower()} --user-said "<approval>"',
             "summary": f"Strict (L2) review paused ({reason}); retry `review` or record human waiver via `approve --kind review`.",
         }
@@ -446,12 +591,14 @@ def _pause_next_step(state: dict[str, Any], cli_cmd: str) -> dict[str, Any] | No
         return {
             "action": "PAUSED_FOR_DECISION",
             "reason": reason,
+            "risk_tier": tier,
             "command": f'{cli_cmd} approve --kind strict_blocker --target {first_id} --user-said "<approval>"',
             "summary": f"Strict (L2) Blocker `{first_id}` requires human decision or code fix.",
         }
     return {
         "action": "PAUSED_FOR_DECISION",
         "reason": reason or "PAUSED",
+        "risk_tier": tier,
         "command": f"{cli_cmd} status",
         "summary": f"Slice paused for decision ({reason or 'unknown'}).",
     }
@@ -477,6 +624,7 @@ def next_step(
     *,
     cli_cmd: str = "python3 scripts/loop.py",
     strict_delta_required: bool = False,
+    allow_primary_only_on_secondary_failure: bool = False,
 ) -> dict[str, Any]:
     """Compute the deterministic next command and concise handoff guidance."""
     phase = state.get("phase")
@@ -499,6 +647,7 @@ def next_step(
             return {
                 "action": "PAUSED_FOR_DECISION",
                 "reason": "PROTECT_APPROVAL_REQUIRED",
+                "risk_tier": risk_tier_for_pause("PROTECT_APPROVAL_REQUIRED"),
                 "command": f'{cli_cmd} approve --kind protect --target {prot[0]} --user-said "<approval>"',
                 "summary": f"Protected path modified ({', '.join(prot)}); needs human approval.",
             }
@@ -509,6 +658,11 @@ def next_step(
             and (state.get("plan_review") or {}).get("status") == "NOT_STARTED"
         ):
             plan_hint = " (optional before coding: `review --phase plan`)"
+        elif (
+            state.get("effective_profile") == "spike"
+            and (state.get("plan_review") or {}).get("status") == "NOT_STARTED"
+        ):
+            plan_hint = " (optional: `review --phase plan`)"
         return {
             "action": "VERIFY",
             "command": f"{cli_cmd} verify",
@@ -526,12 +680,17 @@ def next_step(
     if code_wait := _in_flight_review_step(rev, "code", cli_cmd):
         return code_wait
 
-    gap_code, _ = _code_review_gap(state, strict_delta_required=strict_delta_required)
+    gap_code, _ = _code_review_gap(
+        state,
+        strict_delta_required=strict_delta_required,
+        allow_primary_only_on_secondary_failure=allow_primary_only_on_secondary_failure,
+    )
     if gap_code:
         if gap_code == "INSUFFICIENT_STRICT_REVIEWERS":
             return {
                 "action": "PAUSED_FOR_DECISION",
                 "reason": gap_code,
+                "risk_tier": risk_tier_for_pause(gap_code),
                 "command": f'{cli_cmd} approve --kind review --target insufficient_strict_reviewers --user-said "<approval>"',
                 "summary": "Strict (L2) requires 2 reviewers; re-run `review` or record human waiver via `approve --kind review`.",
             }
@@ -558,6 +717,7 @@ def next_step(
         return {
             "action": "PAUSED_FOR_DECISION",
             "reason": "STRICT_BLOCKER_DECISION_REQUIRED",
+            "risk_tier": risk_tier_for_pause("STRICT_BLOCKER_DECISION_REQUIRED"),
             "command": f'{cli_cmd} approve --kind strict_blocker --target {first_id} --user-said "<approval>"',
             "summary": f"Strict (L2) slice has {len(blockers)} unresolved Blocker(s) awaiting code fix or human decision.",
         }
