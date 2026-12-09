@@ -398,7 +398,7 @@ class TestV6VerifyDagEngine(unittest.TestCase):
             ro_events = serial_log.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(ro_events, ["m1:start", "m1:end", "m2:start", "m2:end"])
 
-            # Cycle in depends_on fails cleanly with INVALID_VERIFY_DAG
+            # Cycle in depends_on is rejected early at manifest validation AND in wave planner
             manifest_cyc = {
                 "schema": 1,
                 "gate": [
@@ -407,10 +407,16 @@ class TestV6VerifyDagEngine(unittest.TestCase):
                 ],
             }
             repo_cyc = _init_repo(root / "cyc", manifest=manifest_cyc)
-            res_cyc = verify_mod.run_verify(repo_cyc, _make_slice(repo_cyc, slice_id="sl-cyc"))
-            self.assertEqual(res_cyc["status"], "FAIL", msg=res_cyc)
-            self.assertEqual(res_cyc["reason"], "INVALID_VERIFY_DAG")
+            with self.assertRaises(store.StoreError) as cyc_ctx:
+                verify_mod.run_verify(repo_cyc, _make_slice(repo_cyc, slice_id="sl-cyc"))
+            self.assertEqual(cyc_ctx.exception.code, "INVALID_BASE_MANIFEST")
+            self.assertIn("cycle", cyc_ctx.exception.message.lower())
 
+            with self.assertRaises(ValueError):
+                verify_mod._plan_verify_waves([
+                    {"name": "a", "depends_on": ["b"]},
+                    {"name": "b", "depends_on": ["a"]},
+                ])
             with self.assertRaises(ValueError):
                 verify_mod._plan_verify_waves([{"name": "x", "depends_on": ["missing"]}])
 

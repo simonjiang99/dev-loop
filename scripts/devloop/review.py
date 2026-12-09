@@ -654,13 +654,19 @@ def render_status_handoff(
     *,
     cli_cmd: str = "python3 scripts/loop.py",
     strict_delta_required: bool = False,
+    allow_primary_only_on_secondary_failure: bool = False,
 ) -> dict[str, Any]:
     """Build compact status + handoff payload for `status` (replaces separate `handoff` command)."""
     contract = slice_state.get("contract") or {}
     verify = slice_state.get("verify") or {}
     rev = slice_state.get("review") or {}
     plan_rev = slice_state.get("plan_review") or {}
-    nxt = st.next_step(slice_state, cli_cmd=cli_cmd, strict_delta_required=strict_delta_required)
+    nxt = st.next_step(
+        slice_state,
+        cli_cmd=cli_cmd,
+        strict_delta_required=strict_delta_required,
+        allow_primary_only_on_secondary_failure=allow_primary_only_on_secondary_failure,
+    )
     return {
         "slice_id": slice_state.get("slice_id"),
         "phase": slice_state.get("phase"),

@@ -1279,6 +1279,11 @@ def run_verify(
         all_passed = False
         failed_stage = "tree_mutated"
 
+    unconfigured_boundaries = policy.detect_unconfigured_boundaries(
+        changed_files,
+        base_manifest.get("boundaries") or [],
+    )
+
     slice_state["cost"]["verify_runs"] = int(slice_state["cost"].get("verify_runs", 0)) + 1
     record = {
         "tree_sha": candidate_tree,
@@ -1295,6 +1300,7 @@ def run_verify(
         "results": results,
         "specimens": specimens,
         "boundary_warnings": boundary_warnings,
+        "unconfigured_boundaries": unconfigured_boundaries,
     }
     slice_state["verify"] = record
     if all_passed:

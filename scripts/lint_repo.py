@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic repository architecture, compatibility, suppression, and contract linter (v5).
+"""Deterministic repository architecture, compatibility, suppression, and contract linter (v6).
 
 Replaces unenforceable prose rules with AST, schema, runtime-import, and contract checks.
 Runs cleanly under Python 3.9+ with stdlib only.
@@ -26,7 +26,9 @@ DEVLOOP_FORBIDDEN_IMPORTS = frozenset({
     "anthropic", "openai", "google", "litellm",
 })
 DEVLOOP_FORBIDDEN_SUBMODULES = frozenset({"urllib.request", "urllib.error"})
-DEVLOOP_IO_MODULES = frozenset({"store.py", "verify.py", "runner.py"})
+DEVLOOP_IO_MODULES = frozenset({
+    "store.py", "verify.py", "runner.py", "probe.py", "boundary.py", "worktree.py", "dag.py",
+})
 PURE_FORBIDDEN_IMPORTS = frozenset({"os", "pathlib", "tempfile", "glob", "sys", "time", "random", "fcntl", "signal"})
 PURE_FORBIDDEN_BUILTINS = frozenset({"open", "print", "input", "eval", "exec", "__import__"})
 PURE_FORBIDDEN_ATTR_CALLS = frozenset({"now", "utcnow", "today", "system", "popen"})
@@ -187,7 +189,7 @@ def check_py39_compat(repo_root: Path, *, run_py39_import: bool = True) -> list[
             "sdir = pathlib.Path(sys.argv[1]); "
             "[ast.parse(p.read_text(encoding='utf-8'), filename=str(p)) for p in sorted(sdir.rglob('*.py')) if '__pycache__' not in p.parts]; "
             "sys.path.insert(0, str(sdir)); "
-            "import devloop.state, devloop.policy, devloop.review, devloop.quota, devloop.store, devloop.verify, devloop.runner, loop, lint_repo, verify_report, lessons_hook",
+            "import devloop.state, devloop.policy, devloop.review, devloop.quota, devloop.store, devloop.verify, devloop.runner, devloop.probe, devloop.boundary, devloop.worktree, devloop.dag, loop, lint_repo, verify_report, lessons_hook",
             str(scripts_dir),
         ]
         res = subprocess.run(probe_cmd, capture_output=True, text=True)
@@ -519,7 +521,7 @@ def lint_all(repo_root: Path, *, run_py39_import: bool = True) -> list[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Deterministic repository invariant linter for dev-loop v5")
+    ap = argparse.ArgumentParser(description="Deterministic repository invariant linter for dev-loop v6")
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent), help="Repository root path")
     ap.add_argument("--skip-py39-import", action="store_true", help="Skip /usr/bin/python3 runtime import probe")
     args = ap.parse_args()
