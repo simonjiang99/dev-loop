@@ -105,12 +105,17 @@
   },
   "review_policy": {
     "k_caps": {
+      "spike": 5,
       "smoke": 3,
       "standard": 5,
       "strict": 8
     },
     "regression_recheck_line_threshold": 120,
-    "allow_same_family_second_reviewer_in_strict": true
+    "allow_same_family_second_reviewer_in_strict": true,
+    "primary_timeout_s": 300,
+    "secondary_timeout_s": 180,
+    "idle_timeout_s": 150,
+    "degrade_strict_on_secondary_failure": true
   },
   "sensitive_globs": [
     "**/auth/**",
