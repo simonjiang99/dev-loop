@@ -622,11 +622,597 @@ def install_hook_config(target_kind: str, config_path: str, script_path: str, *,
     return merged
 
 
+def _normalize_repo_path(raw: object) -> str:
+    if raw is None:
+        return ""
+    s = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    cleaned = s.strip()
+    if not cleaned:
+        return ""
+    return os.path.realpath(os.path.abspath(os.path.expanduser(cleaned)))
+
+
+def _resolve_git_common_dir(repo_root: str) -> str | None:
+    """Resolve `<git-common-dir>` purely from `.git` metadata (zero subprocesses)."""
+    if not repo_root:
+        return None
+    dot_git = os.path.join(repo_root, ".git")
+    if os.path.isdir(dot_git):
+        return os.path.realpath(dot_git)
+    if not os.path.isfile(dot_git):
+        return None
+    try:
+        with open(dot_git, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw.startswith("gitdir:"):
+        return None
+    gitdir_raw = raw[len("gitdir:"):].strip()
+    gitdir = gitdir_raw if os.path.isabs(gitdir_raw) else os.path.normpath(os.path.join(repo_root, gitdir_raw))
+    commondir_file = os.path.join(gitdir, "commondir")
+    if os.path.isfile(commondir_file):
+        try:
+            with open(commondir_file, "r", encoding="utf-8") as fh:
+                rel = fh.read().strip()
+            if rel:
+                common = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(gitdir, rel))
+                return os.path.realpath(common)
+        except OSError:
+            return os.path.realpath(gitdir)
+    return os.path.realpath(gitdir)
+
+
+def default_runbook_path(repo_root: str | os.PathLike[str] | None, *, in_tree: bool = False) -> str:
+    """Return default runbook path (off-tree `<git-common-dir>/dev-loop/v5/runbook.json` or `.devloop/runbook.json`)."""
+    norm_repo = _normalize_repo_path(repo_root)
+    if not norm_repo:
+        return os.path.abspath(os.path.expanduser("~/.local/state/devloop/runbook.json"))
+    if in_tree:
+        return os.path.join(norm_repo, ".devloop", "runbook.json")
+    common = _resolve_git_common_dir(norm_repo)
+    if common:
+        return os.path.join(common, "dev-loop", "v5", "runbook.json")
+    return os.path.join(norm_repo, ".devloop", "runbook.json")
+
+
+def _normalize_lesson_signature(record: dict[str, object]) -> str:
+    signal = _clean_str(record.get("signal")) or "unknown"
+    raw = (
+        _clean_str(record.get("error_signature"))
+        or _clean_str(record.get("error_sig"))
+        or _clean_str(record.get("user_text"))
+    )
+    if not raw:
+        return f"{signal}:empty"
+    if signal == "repeated_tool_error":
+        sig = normalize_error_signature(raw)
+        if sig:
+            return sig
+    sig = _ISO_TS_RE.sub("<ts>", raw)
+    sig = _UUID_RE.sub("<uuid>", sig)
+    sig = _HEX_RE.sub("<hex>", sig)
+    return _norm_ws(sig).lower().rstrip(".,!?;:。！？；：")[:160]
+
+
+def _proposal_id(source: str, kind: str, repo: str, signature: str) -> str:
+    import hashlib
+
+    digest = hashlib.sha256(f"{source}|{kind}|{repo}|{signature}".encode("utf-8")).hexdigest()[:10]
+    return f"prop-{digest}"
+
+
+def _classify_lesson_proposal(signal: str, signature: str, examples: list[str]) -> tuple[str, str]:
+    blob = (signature + " " + " ".join(examples)).lower()
+    boundary_keys = (
+        "http://", "https://", "webhook", "boundary", "endpoint", "payment",
+        "crawler", "schema drift", "contract", "api response", "502", "503",
+        "401", "403", "cors", "live api", "vcr", "external api", "docker",
+        "sandbox", "接口", "回调", "支付", "契约",
+    )
+    if any(k in blob for k in boundary_keys):
+        return (
+            "boundary_probe",
+            "Add a Tier 3 boundary check in `.devloop/manifest.json` (`boundaries`) with a VCR golden schema fixture.",
+        )
+
+    lint_keys = (
+        "lint", "lint_repo", "ruff", "eslint", "flake8", "mypy", "pyright",
+        "typecheck", "type error", "py39", "python 3.9", "tomllib", "noqa",
+        "type: ignore", "bare except", "hardcode", "syntaxerror", "syntax error",
+        "format", "unused import", "protected", "规范", "格式", "语法", "类型",
+    )
+    if any(k in blob for k in lint_keys):
+        return (
+            "lint_rule",
+            "Encode this recurring invariant as a deterministic rule in `scripts/lint_repo.py` or repository linter config.",
+        )
+
+    verify_keys = (
+        "pytest", "unittest", "vitest", "jest", "playwright", "compileall",
+        "verify", "gate", "build failed", "test failed", "assertionerror",
+        "modulenotfounderror", "importerror", "exit:", "e2e", "单测", "测试", "构建", "验证",
+    )
+    if any(k in blob for k in verify_keys):
+        return (
+            "manifest_verify",
+            "Add or narrow a covered `verify` / `gate` command in `.devloop/manifest.json` to catch this automatically.",
+        )
+
+    roles_keys = (
+        "reviewer", "review timeout", "idle_timeout", "quota", "roles.json",
+        "strict waiver", "waiver", "partial_quorum", "审查", "配额", "超时",
+    )
+    if any(k in blob for k in roles_keys):
+        return (
+            "roles_tuning",
+            "Tune reviewer timeouts, model fallback order, or strict policy in `roles.json`.",
+        )
+
+    if signal == "repeated_tool_error":
+        return (
+            "manifest_verify",
+            "Promote this recurring tool error into an automated check in `.devloop/manifest.json`.",
+        )
+    return (
+        "runbook_note",
+        "Persist this recurring quirk/preference in the repo runbook so future slices follow it automatically.",
+    )
+
+
+def _read_jsonl_records(path: str | None) -> list[dict[str, object]]:
+    if not path or not os.path.isfile(path):
+        return []
+    rows: list[dict[str, object]] = []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except OSError:
+        return []
+    return rows
+
+
+def _analyze_stats_jsonl(
+    stats_path: str | None,
+    repo_label: str,
+    *,
+    min_occurrences: int,
+    slow_reviewer_s: float,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    summary: dict[str, object] = {
+        "total_rows": 0,
+        "slice_rows": 0,
+        "reviewer_rows": 0,
+        "failing_reviewers": {},
+        "slow_reviewers": {},
+        "high_verify_run_slices": [],
+        "strict_waivers": 0,
+        "strict_aborts": 0,
+    }
+    proposals: list[dict[str, object]] = []
+    rows = _read_jsonl_records(stats_path)
+    if not rows:
+        return summary, proposals
+
+    fail_by_rev: dict[str, list[dict[str, object]]] = {}
+    slow_by_rev: dict[str, list[float]] = {}
+    noisy_by_rev: dict[str, int] = {}
+    high_verify_slices: list[dict[str, object]] = []
+    strict_waiver_slices: list[str] = []
+    strict_abort_slices: list[str] = []
+    total_rows = 0
+    slice_rows = 0
+    reviewer_rows = 0
+
+    for row in rows:
+        total_rows += 1
+        rtype = _clean_str(row.get("row"))
+
+        if rtype == "reviewer":
+            reviewer_rows += 1
+            fam = _clean_str(row.get("family")) or "unknown"
+            model = _clean_str(row.get("model"))
+            rev_key = f"{fam}/{model}" if model else fam
+            st = _clean_str(row.get("status")).upper()
+            if st and st != "OK":
+                fail_by_rev.setdefault(rev_key, []).append({
+                    "slice_id": _clean_str(row.get("slice_id")),
+                    "status": st,
+                })
+            elapsed = row.get("elapsed_s")
+            if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and float(elapsed) >= slow_reviewer_s:
+                slow_by_rev.setdefault(rev_key, []).append(float(elapsed))
+            raised = row.get("raised")
+            fixed = row.get("fixed")
+            if _is_int(raised) and _is_int(fixed) and raised >= 5 and fixed == 0:
+                noisy_by_rev[rev_key] = noisy_by_rev.get(rev_key, 0) + 1
+            continue
+
+        if rtype in ("waiver", "approval") or _clean_str(row.get("kind")) in ("review", "strict_blocker", "protect", "suppression"):
+            prof = _clean_str(row.get("profile")).lower()
+            kind = _clean_str(row.get("kind")).lower()
+            if prof == "strict" or kind in ("review", "strict_blocker") or bool(row.get("strict_waiver")):
+                strict_waiver_slices.append(_clean_str(row.get("slice_id")) or _clean_str(row.get("target")) or "waiver")
+            continue
+
+        if rtype == "slice":
+            slice_rows += 1
+            sid = _clean_str(row.get("slice_id")) or f"slice-{slice_rows}"
+            vruns = row.get("verify_runs")
+            if _is_int(vruns) and vruns >= 3:
+                high_verify_slices.append({"slice_id": sid, "verify_runs": vruns})
+            prof = _clean_str(row.get("profile")).lower()
+            term = _clean_str(row.get("terminal_state")).upper()
+            waived_flag = bool(
+                row.get("strict_waiver")
+                or row.get("review_waived")
+                or row.get("waived")
+                or (isinstance(row.get("waivers"), list) and len(row["waivers"]) > 0)
+                or (isinstance(row.get("approvals"), list) and len(row["approvals"]) > 0)
+            )
+            if prof == "strict" and waived_flag:
+                strict_waiver_slices.append(sid)
+            if prof == "strict" and term == "ABORTED":
+                strict_abort_slices.append(sid)
+
+    summary["total_rows"] = total_rows
+    summary["slice_rows"] = slice_rows
+    summary["reviewer_rows"] = reviewer_rows
+    summary["failing_reviewers"] = {k: len(v) for k, v in sorted(fail_by_rev.items())}
+    summary["slow_reviewers"] = {
+        k: {"count": len(v), "max_s": round(max(v), 1), "avg_s": round(sum(v) / len(v), 1)}
+        for k, v in sorted(slow_by_rev.items())
+    }
+    summary["high_verify_run_slices"] = high_verify_slices
+    summary["strict_waivers"] = len(strict_waiver_slices)
+    summary["strict_aborts"] = len(strict_abort_slices)
+
+    for rev_key, fails in sorted(fail_by_rev.items()):
+        if len(fails) >= min_occurrences:
+            statuses = sorted({str(f["status"]) for f in fails})
+            sig = f"reviewer_failure:{rev_key}"
+            proposals.append({
+                "id": _proposal_id("stats_jsonl", "roles_tuning", repo_label, sig),
+                "kind": "roles_tuning",
+                "source": "stats_jsonl",
+                "signal": "failing_reviewer",
+                "count": len(fails),
+                "signature": sig,
+                "summary": f"Reviewer `{rev_key}` failed {len(fails)} times ({', '.join(statuses)}).",
+                "action": f"Adjust timeout, CLI args, or reviewer priority for `{rev_key}` in `roles.json`.",
+                "examples": [f"{f['slice_id']}:{f['status']}" for f in fails[:3]],
+                "repo": repo_label,
+            })
+
+    for rev_key, durations in sorted(slow_by_rev.items()):
+        if len(durations) >= min_occurrences:
+            avg_s = round(sum(durations) / len(durations), 1)
+            sig = f"reviewer_slow:{rev_key}"
+            proposals.append({
+                "id": _proposal_id("stats_jsonl", "roles_tuning", repo_label, sig),
+                "kind": "roles_tuning",
+                "source": "stats_jsonl",
+                "signal": "slow_reviewer",
+                "count": len(durations),
+                "signature": sig,
+                "summary": f"Reviewer `{rev_key}` exceeded {slow_reviewer_s:.0f}s in {len(durations)} rounds (avg {avg_s}s).",
+                "action": f"Lower `secondary_timeout_s` / `idle_timeout_s` or demote `{rev_key}` in `roles.json`.",
+                "examples": [f"{round(d, 1)}s" for d in durations[:3]],
+                "repo": repo_label,
+            })
+
+    for rev_key, cnt in sorted(noisy_by_rev.items()):
+        if cnt >= min_occurrences:
+            sig = f"reviewer_low_yield:{rev_key}"
+            proposals.append({
+                "id": _proposal_id("stats_jsonl", "roles_tuning", repo_label, sig),
+                "kind": "roles_tuning",
+                "source": "stats_jsonl",
+                "signal": "noisy_reviewer",
+                "count": cnt,
+                "signature": sig,
+                "summary": f"Reviewer `{rev_key}` raised >=5 findings with 0 adopted in {cnt} rounds.",
+                "action": f"Tighten review calibration or adjust weight/order for `{rev_key}` in `roles.json`.",
+                "examples": [],
+                "repo": repo_label,
+            })
+
+    if len(high_verify_slices) >= min_occurrences:
+        sig = "repeated_verify_runs"
+        proposals.append({
+            "id": _proposal_id("stats_jsonl", "manifest_verify", repo_label, sig),
+            "kind": "manifest_verify",
+            "source": "stats_jsonl",
+            "signal": "repeated_verify_runs",
+            "count": len(high_verify_slices),
+            "signature": sig,
+            "summary": f"{len(high_verify_slices)} slices required >=3 verify runs before completion.",
+            "action": "Add targeted `covers` globs and fast precheck commands in `.devloop/manifest.json` to enable incremental caching.",
+            "examples": [f"{s['slice_id']} ({s['verify_runs']} runs)" for s in high_verify_slices[:3]],
+            "repo": repo_label,
+        })
+
+    if len(strict_waiver_slices) >= min_occurrences:
+        sig = "frequent_strict_waivers"
+        proposals.append({
+            "id": _proposal_id("stats_jsonl", "roles_tuning", repo_label, sig),
+            "kind": "roles_tuning",
+            "source": "stats_jsonl",
+            "signal": "frequent_strict_waivers",
+            "count": len(strict_waiver_slices),
+            "signature": sig,
+            "summary": f"Strict (L2) waivers occurred {len(strict_waiver_slices)} times.",
+            "action": "Audit `protect` / `sensitive_globs` scope and ensure `degrade_strict_on_secondary_failure` is enabled in `roles.json`.",
+            "examples": strict_waiver_slices[:3],
+            "repo": repo_label,
+        })
+
+    if len(strict_abort_slices) >= min_occurrences:
+        sig = "frequent_strict_aborts"
+        proposals.append({
+            "id": _proposal_id("stats_jsonl", "runbook_note", repo_label, sig),
+            "kind": "runbook_note",
+            "source": "stats_jsonl",
+            "signal": "frequent_strict_aborts",
+            "count": len(strict_abort_slices),
+            "signature": sig,
+            "summary": f"{len(strict_abort_slices)} strict (L2) slices ended ABORTED.",
+            "action": "Split strict work into smaller DAG slices and run `plan` review before coding; document recurring blockers in runbook.",
+            "examples": strict_abort_slices[:3],
+            "repo": repo_label,
+        })
+
+    return summary, proposals
+
+
+def write_runbook(digest: dict[str, object], out_path: str | os.PathLike[str]) -> str:
+    """Atomically write the compact runbook JSON from a digest payload and return its resolved path."""
+    target = os.path.abspath(os.path.expanduser(os.fspath(out_path)))
+    runbook = digest.get("runbook")
+    if not isinstance(runbook, dict):
+        raise ValueError("digest payload missing `runbook` object")
+    _write_json_atomic(target, runbook)
+    return target
+
+
+def digest_lessons(
+    inbox_path: str | os.PathLike[str] | None,
+    repo_root: str | os.PathLike[str] | None,
+    stats_path: str | os.PathLike[str] | None = None,
+    *,
+    min_occurrences: int = 2,
+    out_path: str | os.PathLike[str] | None = None,
+    slow_reviewer_s: float = 120.0,
+) -> dict[str, object]:
+    """Aggregate lessons.inbox.jsonl + optional stats.jsonl into grouped signals, Promotion Proposals, and runbook."""
+    threshold = max(1, int(min_occurrences))
+    resolved_inbox = os.path.abspath(
+        os.path.expanduser(
+            os.fspath(inbox_path) if inbox_path is not None else (os.environ.get("DEVLOOP_LESSONS_INBOX") or DEFAULT_INBOX_PATH)
+        )
+    )
+    norm_repo = _normalize_repo_path(repo_root)
+
+    resolved_stats: str | None = None
+    if stats_path is not None:
+        resolved_stats = os.path.abspath(os.path.expanduser(os.fspath(stats_path)))
+    elif norm_repo:
+        common = _resolve_git_common_dir(norm_repo)
+        if common:
+            cand_stats = os.path.join(common, "dev-loop", "stats.jsonl")
+            if os.path.isfile(cand_stats):
+                resolved_stats = cand_stats
+
+    clusters: list[dict[str, object]] = []
+    exact_index: dict[tuple[str, str, str], int] = {}
+    by_signal: dict[str, int] = {}
+    matched_records = 0
+
+    for rec in _read_jsonl_records(resolved_inbox):
+        rec_repo = _normalize_repo_path(rec.get("repo"))
+        if norm_repo and rec_repo != norm_repo and not rec_repo.startswith(norm_repo + os.sep):
+            continue
+
+        matched_records += 1
+        signal = _clean_str(rec.get("signal")) or "unknown"
+        by_signal[signal] = by_signal.get(signal, 0) + 1
+        sig = _normalize_lesson_signature(rec)
+        bucket_repo = norm_repo or rec_repo or "global"
+        user_text = _clean_str(rec.get("user_text"))
+        conv_id = _clean_str(rec.get("conversation_id"))
+        harness = _clean_str(rec.get("harness"))
+        ts = _clean_str(rec.get("ts"))
+
+        key = (bucket_repo, signal, sig)
+        cluster_idx = exact_index.get(key)
+        if cluster_idx is None:
+            for idx, existing in enumerate(clusters):
+                if existing["repo"] == bucket_repo and existing["signal"] == signal:
+                    if jaccard_3gram(sig, str(existing["signature"])) >= REPHRASE_JACCARD_THRESHOLD:
+                        cluster_idx = idx
+                        break
+        if cluster_idx is None:
+            cluster: dict[str, object] = {
+                "repo": bucket_repo,
+                "signal": signal,
+                "signature": sig,
+                "count": 1,
+                "conversations": [conv_id] if conv_id else [],
+                "harnesses": [harness] if harness else [],
+                "examples": [user_text] if user_text else [],
+                "first_ts": ts,
+                "last_ts": ts,
+            }
+            exact_index[key] = len(clusters)
+            clusters.append(cluster)
+        else:
+            cluster = clusters[cluster_idx]
+            cluster["count"] = int(cluster["count"]) + 1
+            convs = cluster["conversations"]
+            if isinstance(convs, list) and conv_id and conv_id not in convs:
+                convs.append(conv_id)
+            harns = cluster["harnesses"]
+            if isinstance(harns, list) and harness and harness not in harns:
+                harns.append(harness)
+            ex = cluster["examples"]
+            if isinstance(ex, list) and user_text and user_text not in ex and len(ex) < 3:
+                ex.append(user_text)
+            if ts:
+                if not cluster["first_ts"] or ts < str(cluster["first_ts"]):
+                    cluster["first_ts"] = ts
+                if not cluster["last_ts"] or ts > str(cluster["last_ts"]):
+                    cluster["last_ts"] = ts
+
+    clusters.sort(key=lambda c: (-int(c["count"]), str(c["repo"]), str(c["signal"]), str(c["signature"])))
+
+    proposals: list[dict[str, object]] = []
+    for cl in clusters:
+        cnt = int(cl["count"])
+        if cnt < threshold:
+            continue
+        signal = str(cl["signal"])
+        sig = str(cl["signature"])
+        repo_label = str(cl["repo"])
+        examples = [str(x) for x in (cl.get("examples") or [])] if isinstance(cl.get("examples"), list) else []
+        kind, action = _classify_lesson_proposal(signal, sig, examples)
+        sample_label = examples[0] if examples else sig
+        proposals.append({
+            "id": _proposal_id("lessons_inbox", kind, repo_label, f"{signal}:{sig}"),
+            "kind": kind,
+            "source": "lessons_inbox",
+            "signal": signal,
+            "count": cnt,
+            "signature": sig,
+            "summary": f"Recurring `{signal}` ({cnt}x): {sample_label[:120]}",
+            "action": action,
+            "examples": examples,
+            "repo": repo_label,
+        })
+
+    stats_summary, stats_proposals = _analyze_stats_jsonl(
+        resolved_stats,
+        norm_repo or "global",
+        min_occurrences=threshold,
+        slow_reviewer_s=slow_reviewer_s,
+    )
+    proposals.extend(stats_proposals)
+    proposals.sort(key=lambda p: (-int(p["count"]), str(p["kind"]), str(p["id"])))
+
+    generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    runbook: dict[str, object] = {
+        "schema_version": 1,
+        "generated_at": generated_at,
+        "repo": norm_repo or "global",
+        "quirks": [
+            {
+                "id": p["id"],
+                "kind": p["kind"],
+                "source": p["source"],
+                "signal": p["signal"],
+                "count": p["count"],
+                "summary": p["summary"],
+                "action": p["action"],
+            }
+            for p in proposals
+        ],
+    }
+
+    result: dict[str, object] = {
+        "schema_version": 1,
+        "generated_at": generated_at,
+        "repo": norm_repo or "global",
+        "inbox_path": resolved_inbox,
+        "stats_path": resolved_stats,
+        "min_occurrences": threshold,
+        "totals": {
+            "inbox_records": matched_records,
+            "signal_groups": len(clusters),
+            "by_signal": by_signal,
+            "stats_rows": int(stats_summary.get("total_rows", 0)),
+            "proposals": len(proposals),
+        },
+        "groups": clusters,
+        "stats_summary": stats_summary,
+        "proposals": proposals,
+        "runbook": runbook,
+        "runbook_path": None,
+    }
+
+    if out_path is not None:
+        result["runbook_path"] = write_runbook(result, out_path)
+
+    return result
+
+
+def _run_digest(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Aggregate lessons.inbox.jsonl + stats.jsonl into Promotion Proposals and optional runbook.json."
+    )
+    parser.add_argument("--digest", action="store_true", help="Run closed-loop lessons & stats digest.")
+    parser.add_argument(
+        "--inbox",
+        default=None,
+        metavar="PATH",
+        help=f"Path to lessons.inbox.jsonl (default: $DEVLOOP_LESSONS_INBOX or {DEFAULT_INBOX_PATH})",
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        metavar="PATH",
+        help="Repository root to filter inbox records and auto-discover stats.jsonl.",
+    )
+    parser.add_argument(
+        "--stats",
+        default=None,
+        metavar="PATH",
+        help="Optional path to dev-loop stats.jsonl.",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="Optional output path for compact runbook JSON (pass `auto` for off-tree <git-common-dir>/dev-loop/v5/runbook.json).",
+    )
+    parser.add_argument(
+        "--min-count",
+        type=int,
+        default=2,
+        help="Minimum occurrences required to emit a Promotion Proposal (default: 2).",
+    )
+    args = parser.parse_args(argv)
+
+    repo_root = derive_repo_root(args.repo) if args.repo else None
+    out_target: str | None = args.out
+    if out_target == "auto":
+        out_target = default_runbook_path(repo_root)
+
+    digest = digest_lessons(
+        args.inbox,
+        repo_root,
+        stats_path=args.stats,
+        min_occurrences=args.min_count,
+        out_path=out_target,
+    )
+    print(json.dumps(digest, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _run_installer(argv: list[str]) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Idempotent hook installer for devloop lessons_hook.py (or pipe Stop JSON to stdin with no args)."
+        description="Idempotent hook installer and --digest telemetry consumer for devloop lessons_hook.py (or pipe Stop JSON to stdin with no args)."
     )
     parser.add_argument(
         "--install-agy",
@@ -673,7 +1259,7 @@ def _run_installer(argv: list[str]) -> int:
         targets.append(("codex", args.install_codex))
 
     if not targets:
-        parser.error("specify at least one of --install-agy, --install-claude, or --install-codex")
+        parser.error("specify at least one of --install-agy, --install-claude, or --install-codex (or --digest)")
 
     results: dict[str, object] = {}
     for kind, path in targets:
@@ -716,6 +1302,8 @@ def _run_hook_stdin() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args:
+        if "--digest" in args:
+            return _run_digest(args)
         return _run_installer(args)
     return _run_hook_stdin()
 
